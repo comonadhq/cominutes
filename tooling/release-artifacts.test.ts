@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { builderArgs } from "./pack-desktop";
+import { builderArgs, resolvePackVersion } from "./pack-desktop";
 import { collectDistributables } from "./collect-release-artifacts";
 
 const root = join(import.meta.dir, "..");
@@ -85,6 +85,36 @@ test("publish pack builds distributable artifacts [control:release-distributable
     ].sort(),
   );
   expect(readdirSync(outDir).sort()).toEqual(copied.sort());
+});
+
+test("pack version uses RELEASE_VERSION or desktop manifest [control:release-pack-version]", () => {
+  const desktopVersion = (
+    JSON.parse(
+      readFileSync(join(root, "apps", "desktop", "package.json"), "utf8"),
+    ) as { version: string }
+  ).version;
+
+  expect(
+    resolvePackVersion({ RELEASE_VERSION: "0.1.1-nightly.20270101.abc1234" }),
+  ).toBe("0.1.1-nightly.20270101.abc1234");
+  expect(resolvePackVersion({ RELEASE_VERSION: "v0.2.0" })).toBe("0.2.0");
+  expect(resolvePackVersion({})).toBe(desktopVersion);
+  expect(resolvePackVersion({ RELEASE_VERSION: "" })).toBe(desktopVersion);
+
+  const pack = readFileSync(join(root, "tooling", "pack-desktop.ts"), "utf8");
+  expect(pack).toContain("resolvePackVersion");
+  expect(pack).not.toContain('version: "0.1.0"');
+
+  const nightly = readFileSync(
+    join(root, ".github", "workflows", "nightly.yml"),
+    "utf8",
+  );
+  const release = readFileSync(
+    join(root, ".github", "workflows", "release.yml"),
+    "utf8",
+  );
+  expect(nightly).toContain("RELEASE_VERSION:");
+  expect(release).toContain("RELEASE_VERSION:");
 });
 
 test("nightly release create pins the built commit [control:nightly-release-target]", () => {

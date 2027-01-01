@@ -40,6 +40,7 @@ jobs:
       - name: Build desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           bun run --cwd apps/desktop pack
           mkdir -p dist-release
