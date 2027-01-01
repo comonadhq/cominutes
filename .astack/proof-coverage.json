@@ -3,7 +3,10 @@
   "specs": ["docs/bootstrap-spec.md"],
   "tests": [
     "tooling/boundaries.test.ts",
-    "packages/core/tests/invariants.test.ts"
+    "packages/core/tests/invariants.test.ts",
+    "apps/desktop/tests/security.test.ts",
+    "apps/desktop/tests/bundle.test.ts",
+    "tooling/release-workflow.test.ts"
   ],
   "links": [
     {
