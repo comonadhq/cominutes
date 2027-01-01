@@ -1,0 +1,10 @@
+{
+  "expo": {
+    "name": "CoMinutes",
+    "slug": "cominutes",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "scheme": "cominutes",
+    "userInterfaceStyle": "automatic"
+  }
+}

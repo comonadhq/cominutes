@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "specs": ["docs/bootstrap-spec.md"],
+  "tests": [
+    "tooling/boundaries.test.ts",
+    "packages/core/tests/invariants.test.ts"
+  ],
+  "links": [
+    {
+      "criterion": "BOUNDARIES-1",
+      "controls": ["boundaries-reject-runtime"]
+    },
+    {
+      "criterion": "LOCALONLY-1",
+      "controls": ["local-only-barrier"]
+    },
+    {
+      "criterion": "FENCING-1",
+      "controls": ["fencing-stale-reject"]
+    },
+    {
+      "criterion": "HUB-1",
+      "controls": ["single-hub"]
+    }
+  ],
+  "exemptions": [
+    {
+      "control": "default-local-only",
+      "kind": "shared",
+      "reason": "Default visibility supports the LocalOnly barrier."
+    }
+  ]
+}

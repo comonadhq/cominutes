@@ -1,0 +1,85 @@
+{
+  "models": [
+    {
+      "name": "HubHandover",
+      "model": {
+        "module": "formal/HubHandover.tla",
+        "config": "formal/HubHandover.cfg",
+        "dependencies": [],
+        "bounds": ["Two devices", "One hubs set"],
+        "fairness": [],
+        "invariants": ["TypeOK", "SingleHub", "HandoverRequiresVerified"],
+        "properties": []
+      },
+      "negative": {
+        "file": "formal/HubHandover.tla",
+        "action": "Activate",
+        "original": "/\\ hubs = {}",
+        "replacement": "/\\ TRUE",
+        "defect": "Activation ignores an already designated hub.",
+        "expect": {
+          "kind": "invariant",
+          "name": "SingleHub"
+        }
+      },
+      "records": ["formal/bootstrap.md"],
+      "covers": ["packages/core/src/index.ts", "formal/HubHandover.tla"],
+      "text": ["formal/bootstrap.md"]
+    },
+    {
+      "name": "WorkerFencing",
+      "model": {
+        "module": "formal/WorkerFencing.tla",
+        "config": "formal/WorkerFencing.cfg",
+        "dependencies": [],
+        "bounds": ["Tokens 1 to 3"],
+        "fairness": [],
+        "invariants": ["TypeOK", "NoStaleCommit"],
+        "properties": []
+      },
+      "negative": {
+        "file": "formal/WorkerFencing.tla",
+        "action": "Commit",
+        "original": "/\\ presented = token",
+        "replacement": "/\\ TRUE",
+        "defect": "A stale fencing token can commit.",
+        "expect": {
+          "kind": "invariant",
+          "name": "NoStaleCommit"
+        }
+      },
+      "records": ["formal/bootstrap.md"],
+      "covers": ["packages/core/src/index.ts", "formal/WorkerFencing.tla"],
+      "text": ["formal/bootstrap.md"]
+    },
+    {
+      "name": "LocalOnlyBarrier",
+      "model": {
+        "module": "formal/LocalOnlyBarrier.tla",
+        "config": "formal/LocalOnlyBarrier.cfg",
+        "dependencies": [],
+        "bounds": ["Four visibility values"],
+        "fairness": [],
+        "invariants": ["TypeOK", "LocalOnlyBarrier"],
+        "properties": []
+      },
+      "negative": {
+        "file": "formal/LocalOnlyBarrier.tla",
+        "action": "SendCloud",
+        "original": "/\\ visibility \\in CloudOk",
+        "replacement": "/\\ TRUE",
+        "defect": "LocalOnly data can reach a cloud worker.",
+        "expect": {
+          "kind": "invariant",
+          "name": "LocalOnlyBarrier"
+        }
+      },
+      "records": ["formal/bootstrap.md"],
+      "covers": ["packages/core/src/index.ts", "formal/LocalOnlyBarrier.tla"],
+      "text": ["formal/bootstrap.md"]
+    }
+  ],
+  "failClosed": ["packages/core/src/index.ts", "tooling/boundaries.ts"],
+  "contractOnly": ["CONTEXT.md", "docs/adr/README.md"],
+  "unmodelled": []
+}

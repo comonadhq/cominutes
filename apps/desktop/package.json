@@ -1,0 +1,22 @@
+{
+  "name": "@cominutes/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "bun build src/main.ts src/preload.ts --outdir dist --target node",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "oxlint --deny-warnings src tests",
+    "pack": "bun run build && electron-builder --dir --publish never"
+  },
+  "dependencies": {
+    "@cominutes/core": "workspace:*",
+    "@cominutes/hub": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "catalog:",
+    "electron-builder": "catalog:"
+  }
+}

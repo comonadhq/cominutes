@@ -1,0 +1,6 @@
+LICENSE
+bun.lock
+.cursor/astack/**
+.cursor/skills/**
+docs/plans/**
+CHANGELOG.md

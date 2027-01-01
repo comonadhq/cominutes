@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.turbo/
+.expo/
+out/
+release/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+*.tsbuildinfo
+apps/desktop/native/macos-capture/.build/
+formal/states/
