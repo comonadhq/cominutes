@@ -32,9 +32,26 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
     ]);
     expect(
       findForbiddenImports(
+        'import { registerRootComponent } from "expo/build/launch/registerRootComponent";',
+      ),
+    ).toEqual(["expo/build/launch/registerRootComponent"]);
+    expect(
+      findForbiddenImports('import { app } from "electron/main";'),
+    ).toEqual(["electron/main"]);
+    expect(
+      findForbiddenImports('import { Database } from "bun/sqlite";'),
+    ).toEqual(["bun/sqlite"]);
+    expect(
+      findForbiddenImports(
         'import { WorkerEntrypoint } from "cloudflare:workers";',
       ),
     ).toEqual(["cloudflare:workers"]);
+    expect(
+      findForbiddenImports('import { getPlatformProxy } from "wrangler";'),
+    ).toEqual(["wrangler"]);
+    expect(
+      findForbiddenImports('import { unstable_dev } from "wrangler/unstable";'),
+    ).toEqual(["wrangler/unstable"]);
   });
 
   test("rejects side-effect Electron and Bun imports", () => {

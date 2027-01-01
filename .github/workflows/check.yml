@@ -127,6 +127,7 @@ jobs:
       - name: Pack desktop dir
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          PACK_UNPACKED: "1"
         run: bun run --cwd apps/desktop pack
 
   check-complete:

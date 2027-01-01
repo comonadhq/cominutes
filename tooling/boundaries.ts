@@ -7,7 +7,7 @@ export type BoundaryFinding = {
 };
 
 const FORBIDDEN =
-  /^(?:bun(?::|$)|electron(?:\/|$)|expo(?:-|$)|@expo\/|react-native(?:\/|$)|cloudflare:|@cloudflare\/|wrangler$)/;
+  /^(?:bun(?::|\/|$)|electron(?:\/|$)|expo(?:$|[-/])|@expo\/|react-native(?:\/|$)|cloudflare:|@cloudflare\/|wrangler(?:\/|$))/;
 
 const IMPORT_RE =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']([^"']+)["']/g;

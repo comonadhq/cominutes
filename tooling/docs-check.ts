@@ -12,7 +12,15 @@ const FORBIDDEN = [
   "Vetro",
 ];
 
-const SKIP = new Set(["node_modules", ".git", ".cursor", "dist", ".turbo"]);
+const SKIP = new Set([
+  "node_modules",
+  ".git",
+  ".cursor",
+  "dist",
+  ".turbo",
+  "pack-stage",
+  "release",
+]);
 
 function walk(dir: string, files: string[]): void {
   for (const entry of readdirSync(dir)) {

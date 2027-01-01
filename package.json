@@ -19,7 +19,7 @@
       "@types/react": "19.2.7",
       "effect": "4.2.0",
       "electron": "39.2.7",
-      "electron-builder": "26.0.12",
+      "electron-builder": "26.18.0",
       "expo": "54.0.0",
       "lefthook": "2.2.4",
       "oxlint": "1.96.0",

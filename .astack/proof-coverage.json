@@ -6,7 +6,8 @@
     "packages/core/tests/invariants.test.ts",
     "apps/desktop/tests/security.test.ts",
     "apps/desktop/tests/bundle.test.ts",
-    "tooling/release-workflow.test.ts"
+    "tooling/release-workflow.test.ts",
+    "tooling/release-artifacts.test.ts"
   ],
   "links": [
     {
@@ -51,6 +52,16 @@
       "control": "release-checkout-tag",
       "kind": "regression",
       "reason": "Keeps manual releases on the requested tag."
+    },
+    {
+      "control": "release-distributable-pack",
+      "kind": "regression",
+      "reason": "Keeps published desktop builds on distributable artifacts."
+    },
+    {
+      "control": "nightly-release-target",
+      "kind": "regression",
+      "reason": "Pins nightly tags to the commit that was built."
     }
   ]
 }

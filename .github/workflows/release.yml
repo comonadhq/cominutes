@@ -72,7 +72,7 @@ jobs:
           fi
           bun run --cwd apps/desktop pack
           mkdir -p dist-release
-          find apps/desktop/release -type f -maxdepth 3 -print -exec cp {} dist-release/ \;
+          bun tooling/collect-release-artifacts.ts apps/desktop/release dist-release
           tar -czf "dist-release/CoMinutes-${{ steps.meta.outputs.version }}-workspace.tar.gz" packages apps
           (cd dist-release && sha256sum * > SHA256SUMS.txt)
       - name: Publish
@@ -81,6 +81,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           notes="Release ${VERSION}"
           if [ -f CHANGELOG.md ]; then
@@ -93,5 +94,6 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-release/* --clobber
           else
+            args+=(--target "$TARGET_SHA")
             gh "${args[@]}"
           fi
