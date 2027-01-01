@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "astack": {
+      "source": {
+        "source": "github",
+        "repo": "vahaah/astack"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "astack@astack": true
+  }
+}

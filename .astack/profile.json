@@ -1,0 +1,26 @@
+{
+  "tracker": {
+    "kind": "github",
+    "requirePartOf": false
+  },
+  "merge": {
+    "authority": "turn",
+    "requireChecks": true
+  },
+  "hooks": {
+    "profile": "strict"
+  },
+  "ste": {
+    "mode": "deny",
+    "headerFields": ["docs/adr/*.md"]
+  },
+  "plan": {
+    "dir": "docs/plans",
+    "glossary": "CONTEXT.md",
+    "adr": "docs/adr"
+  },
+  "commentKeep": ["\\bADR[- ]\\d{4}\\b", "^Source: \\S"],
+  "proof": {
+    "minRung": "R4"
+  }
+}

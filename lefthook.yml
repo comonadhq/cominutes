@@ -1,0 +1,15 @@
+pre-commit:
+  piped: true
+  jobs:
+    - name: format
+      glob: "*.{ts,tsx,js,jsx,json,jsonc,css,md,yml,yaml,toml}"
+      exclude:
+        - LICENSE
+        - docs/plans/**
+        - .cursor/astack/**
+        - .cursor/skills/**
+      run: bun fmt --no-script --ignore-path .gitignore --ignore-path .formatignore -- {staged_files}
+      stage_fixed: true
+    - name: oxlint
+      glob: "*.{ts,tsx,js,jsx,mts,cts}"
+      run: bunx --no-install oxlint --deny-warnings --no-error-on-unmatched-pattern -- {staged_files}

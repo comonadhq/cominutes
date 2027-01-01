@@ -1,0 +1,22 @@
+appId: org.comonadhq.cominutes
+productName: CoMinutes
+directories:
+  output: release
+files:
+  - dist/**
+  - package.json
+asar: true
+forceCodeSigning: false
+electronVersion: 39.2.7
+mac:
+  target:
+    - dmg
+    - zip
+  identity: null
+win:
+  target:
+    - nsis
+linux:
+  target:
+    - AppImage
+    - deb

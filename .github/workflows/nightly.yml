@@ -1,0 +1,61 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+      - name: Resolve version
+        id: meta
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          shortsha="$(git rev-parse --short=7 HEAD)"
+          commit="$(git rev-parse HEAD)"
+          date="$(date -u +%Y%m%d)"
+          version="0.1.1-nightly.${date}.g${shortsha}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+      - name: Verify
+        run: bun run check && bun run formal:check
+      - name: Build desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          bun run --cwd apps/desktop pack
+          mkdir -p dist-release
+          bun tooling/collect-release-artifacts.ts apps/desktop/release dist-release
+          tar -czf "dist-release/CoMinutes-${{ steps.meta.outputs.version }}-workspace.tar.gz" packages apps/desktop/dist
+          (cd dist-release && sha256sum * > SHA256SUMS.txt)
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* --prerelease --target "$COMMIT_SHA" --title "CoMinutes ${VERSION}" --notes "Nightly prerelease ${VERSION}. Unsigned because signing secrets are optional."
+          fi

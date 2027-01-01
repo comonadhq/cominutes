@@ -1,0 +1,143 @@
+{
+  "version": 1,
+  "change": "bootstrap",
+  "base": "18c507865dea0e9250d72e7d171087f60f727e27",
+  "scope": [{ "path": "**", "obligation": "BOUNDARIES-1" }],
+  "domain": {
+    "context": "Workspace",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/core/src/index.ts",
+      "symbol": "HubState"
+    },
+    "terms": ["Scaffold", "Vault Hub", "LocalOnly", "Fencing token"],
+    "invariants": [
+      {
+        "name": "At most one designated hub",
+        "modelRef": "SingleHub"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-storage-sync-and-hub-topology.md",
+        "decision": "D2"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": ["BOUNDARIES-1", "LOCALONLY-1", "FENCING-1", "HUB-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "HubState",
+        "link": {
+          "path": "packages/core/src/index.ts",
+          "symbol": "HubState"
+        }
+      },
+      {
+        "name": "McpVisibility",
+        "link": {
+          "path": "packages/core/src/index.ts",
+          "symbol": "McpVisibility"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "scanCore",
+        "from": "HubState",
+        "to": "HubState",
+        "link": {
+          "path": "tooling/boundaries.ts",
+          "symbol": "scanCore"
+        },
+        "effects": []
+      },
+      {
+        "name": "designateHub",
+        "from": "HubState",
+        "to": "HubState",
+        "link": {
+          "path": "packages/core/src/index.ts",
+          "symbol": "designateHub"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["designateHub", "scanCore"],
+        "op": "o"
+      }
+    ],
+    "equality": "structural equality of returned values",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:single-hub"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:single-hub"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:single-hub"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "runtime adapters behind the core boundary",
+    "callersKnow": [
+      "packages/core imports no Bun, Electron, Expo or Cloudflare API"
+    ],
+    "deletionTest": "each app would reimplement the runtime import ban",
+    "alternatives": [
+      {
+        "name": "lint only",
+        "rejectedBecause": "a unit test must prove the checker rejects a leak"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/core/src/index.ts",
+          "symbol": "designateHub"
+        },
+        "modelAction": "Activate"
+      }
+    ],
+    "omitted": ["storage and sync"]
+  },
+  "model": {
+    "module": "formal/HubHandover.tla",
+    "config": "formal/HubHandover.cfg",
+    "dependencies": [],
+    "bounds": ["two devices"],
+    "fairness": [],
+    "invariants": ["TypeOK", "SingleHub", "HandoverRequiresVerified"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/HubHandover.tla",
+    "action": "Activate",
+    "original": "/\\ hubs = {}",
+    "replacement": "/\\ TRUE",
+    "defect": "activation skips the empty-hub guard",
+    "expect": {
+      "kind": "invariant",
+      "name": "SingleHub"
+    }
+  },
+  "limits": ["the model does not prove Electron packaging"]
+}

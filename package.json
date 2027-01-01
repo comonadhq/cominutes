@@ -1,0 +1,59 @@
+{
+  "name": "cominutes",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "workspaces": {
+    "packages": [
+      "apps/*",
+      "packages/*",
+      "tooling"
+    ],
+    "catalog": {
+      "@manypkg/cli": "0.25.1",
+      "@types/bun": "1.4.5",
+      "@types/node": "22.19.1",
+      "@types/react": "19.2.7",
+      "effect": "4.2.0",
+      "electron": "39.2.7",
+      "electron-builder": "26.18.0",
+      "expo": "54.0.0",
+      "lefthook": "2.2.4",
+      "oxlint": "1.96.0",
+      "react": "19.2.3",
+      "react-native": "0.81.5",
+      "turbo": "2.11.13",
+      "typescript": "7.0.2"
+    }
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "format": "bun fmt --no-script --ignore-path .gitignore --ignore-path .formatignore .",
+    "format:check": "bun fmt --no-script --check --ignore-path .gitignore --ignore-path .formatignore .",
+    "lint": "bun tooling/gates.ts \"oxlint=bunx --no-install oxlint --deny-warnings .\" \"manypkg=bunx --no-install manypkg check\"",
+    "typecheck": "turbo run typecheck && bunx --no-install tsc --noEmit -p tsconfig.json",
+    "test": "bun test",
+    "test:e2e:ui": "bun tooling/e2e-ui.ts",
+    "boundaries:check": "bun tooling/boundaries.ts",
+    "schema:drift": "bun tooling/schema-drift.ts",
+    "licenses:check": "bun tooling/licenses.ts --check",
+    "parity:doors": "bun tooling/parity-doors.ts",
+    "docs:check": "bun tooling/docs-check.ts",
+    "formal:check": "bun tooling/formal-check.ts",
+    "binaries:check": "bun tooling/check-binaries.ts",
+    "check": "bun tooling/gates.ts \"format=bun run format:check\" \"lint=bun run lint\" \"typecheck=bun run typecheck\" \"boundaries=bun run boundaries:check\" \"licenses=bun run licenses:check\" \"schema-drift=bun run schema:drift\" \"parity=bun run parity:doors\" \"docs=bun run docs:check\" \"binaries=bun run binaries:check\" \"test=bun run test\" \"build=bun run build\""
+  },
+  "devDependencies": {
+    "@manypkg/cli": "catalog:",
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "lefthook": "catalog:",
+    "oxlint": "catalog:",
+    "turbo": "catalog:",
+    "typescript": "catalog:"
+  }
+}
