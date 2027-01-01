@@ -8,7 +8,7 @@
   "type": "module",
   "main": "dist/main.js",
   "scripts": {
-    "build": "bun build src/main.ts src/preload.ts --outdir dist --target node",
+    "build": "bun build src/main.ts --outdir dist --target node --external electron && bun build src/preload.ts --outdir dist --target node --external electron --format cjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "oxlint --deny-warnings src tests",
     "pack": "bun ../../tooling/pack-desktop.ts"

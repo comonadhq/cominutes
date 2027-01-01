@@ -37,6 +37,13 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
     ).toEqual(["cloudflare:workers"]);
   });
 
+  test("rejects side-effect Electron and Bun imports", () => {
+    expect(findForbiddenImports('import "electron";')).toEqual(["electron"]);
+    expect(findForbiddenImports('import "bun:sqlite";')).toEqual([
+      "bun:sqlite",
+    ]);
+  });
+
   test("allows Effect and relative imports", () => {
     expect(
       findForbiddenImports(

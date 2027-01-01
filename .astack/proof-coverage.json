@@ -28,6 +28,26 @@
       "control": "default-local-only",
       "kind": "shared",
       "reason": "Default visibility supports the LocalOnly barrier."
+    },
+    {
+      "control": "desktop-secure-defaults",
+      "kind": "regression",
+      "reason": "Keeps Electron sandbox defaults from the bootstrap shell."
+    },
+    {
+      "control": "desktop-electron-external",
+      "kind": "regression",
+      "reason": "Keeps the Electron runtime import external in desktop bundles."
+    },
+    {
+      "control": "desktop-preload-cjs",
+      "kind": "regression",
+      "reason": "Keeps the sandboxed preload on CommonJS."
+    },
+    {
+      "control": "release-checkout-tag",
+      "kind": "regression",
+      "reason": "Keeps manual releases on the requested tag."
     }
   ]
 }

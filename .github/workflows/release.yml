@@ -27,6 +27,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
       - uses: ./.github/actions/setup
       - name: Resolve tag
         id: meta

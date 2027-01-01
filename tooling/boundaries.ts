@@ -9,7 +9,8 @@ export type BoundaryFinding = {
 const FORBIDDEN =
   /^(?:bun(?::|$)|electron(?:\/|$)|expo(?:-|$)|@expo\/|react-native(?:\/|$)|cloudflare:|@cloudflare\/|wrangler$)/;
 
-const IMPORT_RE = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;
+const IMPORT_RE =
+  /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']([^"']+)["']/g;
 
 export function findForbiddenImports(source: string): string[] {
   const found: string[] = [];
