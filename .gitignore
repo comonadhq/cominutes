@@ -12,4 +12,6 @@ coverage/
 .DS_Store
 *.tsbuildinfo
 apps/desktop/native/macos-capture/.build/
+apps/desktop/pack-stage/
+apps/desktop/release/
 formal/states/
