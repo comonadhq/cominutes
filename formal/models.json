@@ -23,7 +23,11 @@
         }
       },
       "records": ["formal/bootstrap.md"],
-      "covers": ["packages/core/src/index.ts", "formal/HubHandover.tla"],
+      "covers": [
+        "packages/core/src/index.ts",
+        "tooling/boundaries.ts",
+        "formal/HubHandover.tla"
+      ],
       "text": ["formal/bootstrap.md"]
     },
     {

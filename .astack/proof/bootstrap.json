@@ -2,9 +2,7 @@
   "version": 1,
   "change": "bootstrap",
   "base": "18c507865dea0e9250d72e7d171087f60f727e27",
-  "scope": [
-    { "path": "**", "obligation": "BOUNDARIES-1" }
-  ],
+  "scope": [{ "path": "**", "obligation": "BOUNDARIES-1" }],
   "domain": {
     "context": "Workspace",
     "glossary": "CONTEXT.md",
@@ -100,7 +98,9 @@
   },
   "abstraction": {
     "hides": "runtime adapters behind the core boundary",
-    "callersKnow": ["packages/core imports no Bun, Electron, Expo or Cloudflare API"],
+    "callersKnow": [
+      "packages/core imports no Bun, Electron, Expo or Cloudflare API"
+    ],
     "deletionTest": "each app would reimplement the runtime import ban",
     "alternatives": [
       {
@@ -124,7 +124,7 @@
     "config": "formal/HubHandover.cfg",
     "dependencies": [],
     "bounds": ["two devices"],
-    "fairness": ["weak fairness on Next"],
+    "fairness": [],
     "invariants": ["TypeOK", "SingleHub", "HandoverRequiresVerified"],
     "properties": []
   },
