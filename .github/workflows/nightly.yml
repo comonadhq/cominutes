@@ -31,7 +31,7 @@ jobs:
           shortsha="$(git rev-parse --short=7 HEAD)"
           commit="$(git rev-parse HEAD)"
           date="$(date -u +%Y%m%d)"
-          version="0.1.1-nightly.${date}.${shortsha}"
+          version="0.1.1-nightly.${date}.g${shortsha}"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=v${version}" >> "$GITHUB_OUTPUT"
           echo "commit=${commit}" >> "$GITHUB_OUTPUT"

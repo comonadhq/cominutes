@@ -3,7 +3,7 @@
 ## Channels
 
 - Stable: tag `vX.Y.Z`. The release workflow publishes a GitHub Release and marks it latest.
-- Nightly: daily schedule and `workflow_dispatch`. The tag is `vX.Y.(Z+1)-nightly.YYYYMMDD.<shortsha>`. Nightlies are prereleases and never become latest.
+- Nightly: daily schedule and `workflow_dispatch`. The tag is `vX.Y.(Z+1)-nightly.YYYYMMDD.g<shortsha>`. The `g` prefix keeps a digit-only SHA a valid SemVer identifier. Nightlies are prereleases and never become latest.
 - Preview: manual `workflow_dispatch` on a branch. Preview builds stay drafts.
 
 The nightly schedule is once daily. A run skips when `main` has no new commit since the last nightly.

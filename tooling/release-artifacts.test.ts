@@ -97,6 +97,11 @@ test("pack version uses RELEASE_VERSION or desktop manifest [control:release-pac
   expect(
     resolvePackVersion({ RELEASE_VERSION: "0.1.1-nightly.20270101.abc1234" }),
   ).toBe("0.1.1-nightly.20270101.abc1234");
+  expect(
+    resolvePackVersion({
+      RELEASE_VERSION: "0.1.1-nightly.20270101.g0123456",
+    }),
+  ).toBe("0.1.1-nightly.20270101.g0123456");
   expect(resolvePackVersion({ RELEASE_VERSION: "v0.2.0" })).toBe("0.2.0");
   expect(resolvePackVersion({})).toBe(desktopVersion);
   expect(resolvePackVersion({ RELEASE_VERSION: "" })).toBe(desktopVersion);
@@ -114,6 +119,7 @@ test("pack version uses RELEASE_VERSION or desktop manifest [control:release-pac
     "utf8",
   );
   expect(nightly).toContain("RELEASE_VERSION:");
+  expect(nightly).toContain("0.1.1-nightly.${date}.g${shortsha}");
   expect(release).toContain("RELEASE_VERSION:");
 });
 
