@@ -246,17 +246,72 @@ export async function bootDesktopApp(
     }
   };
 
-  const closeServicesOnce = async (
+  const logQuitError = (step: string, cause: unknown): void => {
+    logError(
+      `[cominutes:desktop] ${step} on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  };
+
+  const shutdownMoments = async (services: DesktopRuntimeServices) => {
+    try {
+      await services.moments.shutdownForQuit(deps.quitShutdownTimeoutMs);
+    } catch (cause) {
+      logQuitError("moment shutdown", cause);
+    }
+  };
+
+  const shutdownCapture = async (services: DesktopRuntimeServices) => {
+    try {
+      await services.capture.shutdownForQuit(deps.quitShutdownTimeoutMs);
+    } catch (cause) {
+      logQuitError("capture shutdown", cause);
+    }
+  };
+
+  const waitForClose = async (closing: Promise<void>) => {
+    try {
+      await closing;
+    } catch (cause) {
+      logQuitError("vault close", cause);
+    }
+  };
+
+  const closeServicesOnce = (
     services: DesktopRuntimeServices,
-  ): Promise<void> => {
+  ): void | Promise<void> => {
     if (servicesClosed) return;
     servicesClosed = true;
     try {
-      await services.close();
+      const result = services.close();
+      if (
+        typeof result === "object" &&
+        result !== null &&
+        typeof result.then === "function"
+      ) {
+        return waitForClose(result);
+      }
     } catch (cause) {
-      logError(
-        `[cominutes:desktop] vault close on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      logQuitError("vault close", cause);
+    }
+  };
+
+  const finishQuit = (): void => {
+    disposeShellChrome();
+    shutdownState = "done";
+    deps.app.quit();
+  };
+
+  const shutdownServices = async (
+    services: DesktopRuntimeServices,
+    rendererFlush?: Promise<void>,
+  ) => {
+    try {
+      await shutdownMoments(services);
+      await shutdownCapture(services);
+    } finally {
+      await rendererFlush;
+      await closeServicesOnce(services);
+      finishQuit();
     }
   };
 
@@ -281,80 +336,41 @@ export async function bootDesktopApp(
             !servicesRef.moments.hasPendingMomentWork() &&
             !servicesRef.capture.hasActiveOrPendingCapture()
           ) {
-            shutdownState = "done";
-            disposeShellChrome();
-            void servicesRef.moments.shutdownForQuit();
-            void servicesRef.capture.shutdownForQuit();
-            void closeServicesOnce(servicesRef);
+            shutdownState = "shutting-down";
+            void shutdownMoments(servicesRef);
+            void shutdownCapture(servicesRef);
+            const closing = closeServicesOnce(servicesRef);
+            if (closing === undefined) {
+              shutdownState = "done";
+              disposeShellChrome();
+              return;
+            }
+            event.preventDefault();
+            shutdownPromise = closing.then(finishQuit);
             return;
           }
           event.preventDefault();
           shutdownState = "shutting-down";
-          shutdownPromise = (async () => {
-            const rendererFlush = needsRendererFlush
-              ? flushRendererBeforeQuit(
-                  deps.ipcMain,
-                  win,
-                  deps.beforeQuitFlushTimeoutMs ?? 2_000,
-                ).catch(() => {
-                  logError("[cominutes:desktop] renderer flush on quit failed");
-                })
-              : undefined;
-            try {
-              await servicesRef.moments.shutdownForQuit(
-                deps.quitShutdownTimeoutMs,
-              );
-              await servicesRef.capture.shutdownForQuit(
-                deps.quitShutdownTimeoutMs,
-              );
-            } catch (cause) {
-              logError(
-                `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-              );
-            } finally {
-              await rendererFlush;
-              await closeServicesOnce(servicesRef);
-              disposeShellChrome();
-              shutdownState = "done";
-              deps.app.quit();
-            }
-          })();
+          const rendererFlush = needsRendererFlush
+            ? flushRendererBeforeQuit(
+                deps.ipcMain,
+                win,
+                deps.beforeQuitFlushTimeoutMs ?? 2_000,
+              ).catch(() => {
+                logError("[cominutes:desktop] renderer flush on quit failed");
+              })
+            : undefined;
+          shutdownPromise = shutdownServices(servicesRef, rendererFlush);
           return;
         }
 
         if (servicesPromise !== undefined) {
           event.preventDefault();
           shutdownState = "shutting-down";
-          const pendingServices = servicesPromise;
-          shutdownPromise = (async () => {
-            let resolvedServices: DesktopRuntimeServices | undefined;
-            try {
-              resolvedServices = await pendingServices;
-            } catch {
-              resolvedServices = undefined;
-            }
-            try {
-              if (resolvedServices !== undefined) {
-                await resolvedServices.moments.shutdownForQuit(
-                  deps.quitShutdownTimeoutMs,
-                );
-                await resolvedServices.capture.shutdownForQuit(
-                  deps.quitShutdownTimeoutMs,
-                );
-              }
-            } catch (cause) {
-              logError(
-                `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-              );
-            } finally {
-              disposeShellChrome();
-              if (resolvedServices !== undefined) {
-                await closeServicesOnce(resolvedServices);
-              }
-              shutdownState = "done";
-              deps.app.quit();
-            }
-          })();
+          shutdownPromise = servicesPromise.then(
+            (services) => shutdownServices(services),
+            finishQuit,
+          );
           return;
         }
 

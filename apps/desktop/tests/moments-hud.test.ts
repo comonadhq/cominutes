@@ -961,18 +961,24 @@ test("deletion and a fresh start remove stale staged moments", async () => {
   }
 });
 
-async function bootForQuit(
+function launchForQuit(
   dir: string,
   timeoutMs: number,
   snapshot: Promise<void> = Promise.resolve(),
   onError: (message: string) => void = console.error,
+  createServices: typeof createDesktopServices = (opts) =>
+    createDesktopServices({
+      ...opts,
+      captureRunner: createSyntheticTestCaptureRunner(),
+    }),
 ) {
   const quit = Promise.withResolvers<void>();
+  const appQuit = jest.fn(() => quit.resolve());
   const listeners: Array<(e: { preventDefault(): void }) => void> = [];
-  const boot = await bootDesktopApp({
+  const boot = bootDesktopApp({
     app: {
       requestSingleInstanceLock: () => true,
-      quit: () => quit.resolve(),
+      quit: appQuit,
       async whenReady() {},
       getPath: () => dir,
       on(
@@ -1001,15 +1007,11 @@ async function bootForQuit(
     },
     quitShutdownTimeoutMs: timeoutMs,
     onError,
-    createServices: (opts) =>
-      createDesktopServices({
-        ...opts,
-        captureRunner: createSyntheticTestCaptureRunner(),
-      }),
+    createServices,
   });
-  if (boot.status !== "started") throw new Error("Boot failed");
   return {
-    services: boot.services,
+    boot,
+    appQuit,
     quit: quit.promise,
     requestQuit() {
       let prevented = false;
@@ -1023,6 +1025,178 @@ async function bootForQuit(
     },
   };
 }
+
+async function bootForQuit(
+  dir: string,
+  timeoutMs: number,
+  snapshot?: Promise<void>,
+  onError?: (message: string) => void,
+) {
+  const launch = launchForQuit(dir, timeoutMs, snapshot, onError);
+  const boot = await launch.boot;
+  if (boot.status !== "started") throw new Error("Boot failed");
+  return { ...launch, services: boot.services };
+}
+
+async function expectNoUnhandledRejections(run: () => Promise<void>) {
+  const rejections: unknown[] = [];
+  const record = (cause: unknown) => rejections.push(cause);
+  process.on("unhandledRejection", record);
+  try {
+    await run();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(rejections).toEqual([]);
+  } finally {
+    process.off("unhandledRejection", record);
+  }
+}
+
+test.each(["active", "pending"])(
+  "before-quit seals capture when moment pin cleanup fails (%s services)",
+  async (phase) => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-quit-pins-"));
+    const services = await createDesktopServices({
+      userDataDir: dir,
+      safeStorage,
+      captureRunner: createSyntheticTestCaptureRunner(),
+      screenSnapshotProvider: async () => ({
+        png,
+        width: 1,
+        height: 1,
+        sourceLabel: "Display",
+      }),
+    });
+    const { api } = createInProcessPreloadApi(services);
+    const errors: string[] = [];
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    try {
+      expect((await api.capture.start(start)).ok).toBe(true);
+      expect((await api.moments.captureScreenshot({})).ok).toBe(true);
+      expect(
+        (
+          await services.sql.run(
+            "CREATE TRIGGER fail_pin_cleanup BEFORE DELETE ON moment_pin_owners BEGIN SELECT RAISE(ABORT, 'synthetic pin failure'); END",
+          )
+        ).ok,
+      ).toBe(true);
+      const launch = launchForQuit(
+        dir,
+        2000,
+        undefined,
+        (message) => errors.push(message),
+        async () => {
+          entered.resolve();
+          await release.promise;
+          return services;
+        },
+      );
+      await entered.promise;
+      if (phase === "active") {
+        release.resolve();
+        expect((await launch.boot).status).toBe("started");
+      }
+      await expectNoUnhandledRejections(async () => {
+        expect(launch.requestQuit()).toBe(true);
+        release.resolve();
+        await launch.quit;
+        if (phase === "pending")
+          expect((await launch.boot).status).toBe("quitting");
+        expect(services.capture.getState().status).toBe("Sealed");
+        expect(errors).toEqual([
+          "[cominutes:desktop] moment shutdown on quit failed: synthetic pin failure",
+        ]);
+        expect(services.sql.journalMode()).toBe("closed");
+        expect(launch.appQuit).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      release.resolve();
+      await services.capture.simulateCrashForTest();
+      await services.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each(["resolve", "reject"])(
+  "idle before-quit waits for a delayed vault close (%s)",
+  async (outcome) => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-idle-close-"));
+    const errors: string[] = [];
+    const boot = await bootForQuit(dir, 2000, undefined, (message) =>
+      errors.push(message),
+    );
+    const close = boot.services.close;
+    const closed = Promise.withResolvers<void>();
+    const delayed = spyOn(boot.services, "close").mockImplementation(
+      async () => {
+        await Bun.sleep(50);
+        await close();
+        closed.resolve();
+        if (outcome === "reject") throw new Error("synthetic close failure");
+      },
+    );
+    try {
+      await expectNoUnhandledRejections(async () => {
+        const prevented = boot.requestQuit();
+        const repeated = boot.requestQuit();
+        await closed.promise;
+        expect(boot.appQuit).toHaveBeenCalledTimes(0);
+        expect(prevented).toBe(true);
+        expect(repeated).toBe(true);
+        await boot.quit;
+        expect(boot.services.sql.journalMode()).toBe("closed");
+        expect(boot.appQuit).toHaveBeenCalledTimes(1);
+        expect(boot.requestQuit()).toBe(false);
+        expect(delayed).toHaveBeenCalledTimes(1);
+        expect(errors).toEqual(
+          outcome === "reject"
+            ? [
+                "[cominutes:desktop] vault close on quit failed: synthetic close failure",
+              ]
+            : [],
+        );
+      });
+    } finally {
+      delayed.mockRestore();
+      await close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("idle before-quit permits immediate native exit and logs shutdown rejections", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cm-idle-sync-"));
+  const errors: string[] = [];
+  const boot = await bootForQuit(dir, 2000, undefined, (message) =>
+    errors.push(message),
+  );
+  const moments = spyOn(
+    boot.services.moments,
+    "shutdownForQuit",
+  ).mockRejectedValue(new Error("moment failure"));
+  const capture = spyOn(
+    boot.services.capture,
+    "shutdownForQuit",
+  ).mockRejectedValue(new Error("capture failure"));
+  try {
+    await expectNoUnhandledRejections(async () => {
+      expect(boot.requestQuit()).toBe(false);
+      expect(boot.services.sql.journalMode()).toBe("closed");
+      expect(boot.requestQuit()).toBe(false);
+    });
+    expect(boot.appQuit).toHaveBeenCalledTimes(0);
+    expect(errors).toEqual([
+      "[cominutes:desktop] moment shutdown on quit failed: moment failure",
+      "[cominutes:desktop] capture shutdown on quit failed: capture failure",
+    ]);
+  } finally {
+    moments.mockRestore();
+    capture.mockRestore();
+    await boot.services.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test.each(["resolve", "reject"])(
   "before-quit waits for async vault close and reports failures (%s)",
