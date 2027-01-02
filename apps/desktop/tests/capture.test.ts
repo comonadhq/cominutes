@@ -4204,6 +4204,246 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("never unlinks published desktop-session.json or competing replacements when shutdownForQuit times out after link", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-cap-shutdown-link-"),
+    );
+    const stagingDir = join(workDir, "staging");
+    const externalTarget = join(workDir, "external-target.txt");
+    await writeFile(externalTarget, "do-not-delete");
+    const desktopRoot = join(import.meta.dir, "..");
+    const replacementPayload = '{"owner":"competing-replacement"}';
+
+    const childScript = [
+      'import * as realFsp from "node:fs/promises";',
+      'import { existsSync, renameSync, symlinkSync } from "node:fs";',
+      'import { basename, join } from "node:path";',
+      'import { mock } from "bun:test";',
+      "const [stagingRootDir, sessionId, mode, replacementSourcePath, externalTargetPath] = process.argv.slice(1);",
+      "if (!stagingRootDir || !sessionId || !mode || !replacementSourcePath || !externalTargetPath) process.exit(2);",
+      "const origFsp = { ...realFsp };",
+      "const sessionDir = join(stagingRootDir, sessionId);",
+      'const metaPath = join(sessionDir, "desktop-session.json");',
+      "let linkCalls = 0;",
+      "let metaUnlinkCalls = 0;",
+      "let tmpUnlinkCalls = 0;",
+      "let paused = false;",
+      "let resolvePauseReached;",
+      "const pauseReached = new Promise((r) => { resolvePauseReached = r; });",
+      "let resolveResume;",
+      "const resumeGate = new Promise((r) => { resolveResume = r; });",
+      'mock.module("node:fs/promises", () => ({',
+      "  ...origFsp,",
+      "  async open(targetPath, flags, fileMode) {",
+      "    const handle = await origFsp.open(targetPath, flags, fileMode);",
+      "    const base = basename(String(targetPath));",
+      '    if (mode === "pre-link" && base.startsWith(".desktop-session.") && base.endsWith(".tmp")) {',
+      "      const origClose = handle.close.bind(handle);",
+      "      handle.close = async () => {",
+      "        await origClose();",
+      "        if (!paused) {",
+      "          paused = true;",
+      "          resolvePauseReached();",
+      "          await resumeGate;",
+      "        }",
+      "      };",
+      "    }",
+      "    return handle;",
+      "  },",
+      "  async link(src, dst) {",
+      "    linkCalls += 1;",
+      "    return origFsp.link(src, dst);",
+      "  },",
+      "  async unlink(targetPath) {",
+      "    const base = basename(String(targetPath));",
+      '    if (base === "desktop-session.json") {',
+      "      metaUnlinkCalls += 1;",
+      '    } else if (base.startsWith(".desktop-session.") && base.endsWith(".tmp")) {',
+      "      tmpUnlinkCalls += 1;",
+      '      if ((mode === "post-link-file" || mode === "post-link-symlink") && linkCalls > 0 && !paused) {',
+      "        paused = true;",
+      "        resolvePauseReached();",
+      "        await resumeGate;",
+      "      }",
+      "    }",
+      "    return origFsp.unlink(targetPath);",
+      "  },",
+      "}));",
+      'const { createBlobStore, createVaultRepository } = await import("@cominutes/core");',
+      'const { createDesktopCaptureSupervisor, createSyntheticTestCaptureRunner } = await import("./src/capture/index");',
+      'const { createDesktopBlobFsAdapter, createNodeSha256Adapter } = await import("./src/storage");',
+      'const { createTestSqliteAdapter } = await import("./tests/helpers");',
+      "const blobStore = createBlobStore({",
+      "  fs: createDesktopBlobFsAdapter(`${stagingRootDir}-blobs`),",
+      "  hash: createNodeSha256Adapter(),",
+      '  nextTempName: () => "tmp-1",',
+      "});",
+      'const sql = createTestSqliteAdapter(":memory:");',
+      "const vault = createVaultRepository(sql, { hash: createNodeSha256Adapter() });",
+      "const init = await vault.initialize();",
+      "if (!init.ok) throw new Error(init.error.kind);",
+      "const supervisor = createDesktopCaptureSupervisor({",
+      "  blobStore,",
+      "  vault,",
+      "  stagingRootDir,",
+      '  platform: "linux",',
+      "  runner: createSyntheticTestCaptureRunner(() => 27_000),",
+      "  nowMs: () => 27_000,",
+      "});",
+      "try {",
+      "  const startPromise = supervisor.startRecording({",
+      "    sessionId,",
+      '    title: "Shutdown Timeout During Metadata Publish",',
+      "    flushIntervalMs: 100,",
+      "  });",
+      "  await pauseReached;",
+      "  const metaExistedAtPause = existsSync(metaPath);",
+      "  await supervisor.shutdownForQuit(10);",
+      '  if (mode === "post-link-file") {',
+      "    renameSync(replacementSourcePath, metaPath);",
+      '  } else if (mode === "post-link-symlink") {',
+      "    const tmpLinkPath = join(stagingRootDir, `.competing-link-${sessionId}`);",
+      "    symlinkSync(externalTargetPath, tmpLinkPath);",
+      "    renameSync(tmpLinkPath, metaPath);",
+      "  }",
+      "  resolveResume();",
+      "  const res = await startPromise;",
+      "  process.stdout.write(JSON.stringify({",
+      "    ok: res.ok,",
+      "    errorKind: res.ok ? undefined : res.error.kind,",
+      '    errorCode: !res.ok && res.error.kind === "helper-error" ? res.error.code : undefined,',
+      "    status: supervisor.getState().status,",
+      "    linkCalls,",
+      "    metaUnlinkCalls,",
+      "    tmpUnlinkCalls,",
+      "    metaExistedAtPause,",
+      "  }));",
+      "} finally {",
+      "  sql.close();",
+      "}",
+    ].join("\n");
+
+    const runScenario = (
+      sessionId: string,
+      mode: "post-link-file" | "post-link-symlink" | "pre-link",
+      replacementSourcePath: string,
+    ) => {
+      const child = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          childScript,
+          stagingDir,
+          sessionId,
+          mode,
+          replacementSourcePath,
+          externalTarget,
+        ],
+        { cwd: desktopRoot, encoding: "utf8" },
+      );
+      expect(child.status).toBe(0);
+      const decoded: unknown = JSON.parse(child.stdout);
+      expect(typeof decoded === "object" && decoded !== null).toBe(true);
+      const record =
+        typeof decoded === "object" && decoded !== null
+          ? Object.fromEntries(Object.entries(decoded))
+          : {};
+      return {
+        ok: record["ok"],
+        errorKind: record["errorKind"],
+        errorCode: record["errorCode"],
+        status: record["status"],
+        linkCalls: record["linkCalls"],
+        metaUnlinkCalls: record["metaUnlinkCalls"],
+        tmpUnlinkCalls: record["tmpUnlinkCalls"],
+        metaExistedAtPause: record["metaExistedAtPause"],
+      };
+    };
+
+    try {
+      const replacementSourcePath = join(workDir, "replacement-timeout.json");
+      await writeFile(replacementSourcePath, replacementPayload);
+      const replacementStat = await lstat(replacementSourcePath, {
+        bigint: true,
+      });
+
+      const fileSessionId = "sess-timeout-post-link-file";
+      const fileSessionDir = join(stagingDir, fileSessionId);
+      const fileMetaPath = join(fileSessionDir, "desktop-session.json");
+      const fileAttempt = runScenario(
+        fileSessionId,
+        "post-link-file",
+        replacementSourcePath,
+      );
+      expect(fileAttempt).toEqual({
+        ok: false,
+        errorKind: "helper-error",
+        errorCode: "shutdown_timeout",
+        status: "Idle",
+        linkCalls: 1,
+        metaUnlinkCalls: 0,
+        tmpUnlinkCalls: 1,
+        metaExistedAtPause: true,
+      });
+      expect(existsSync(fileSessionDir)).toBe(true);
+      expect(await readdir(fileSessionDir)).toEqual(["desktop-session.json"]);
+      const survivingFileStat = await lstat(fileMetaPath, { bigint: true });
+      expect(survivingFileStat.isSymbolicLink()).toBe(false);
+      expect(survivingFileStat.isFile()).toBe(true);
+      expect(survivingFileStat.dev).toBe(replacementStat.dev);
+      expect(survivingFileStat.ino).toBe(replacementStat.ino);
+      expect(await readFile(fileMetaPath, "utf8")).toBe(replacementPayload);
+
+      const linkSessionId = "sess-timeout-post-link-symlink";
+      const linkSessionDir = join(stagingDir, linkSessionId);
+      const linkMetaPath = join(linkSessionDir, "desktop-session.json");
+      const linkAttempt = runScenario(
+        linkSessionId,
+        "post-link-symlink",
+        externalTarget,
+      );
+      expect(linkAttempt).toEqual({
+        ok: false,
+        errorKind: "helper-error",
+        errorCode: "shutdown_timeout",
+        status: "Idle",
+        linkCalls: 1,
+        metaUnlinkCalls: 0,
+        tmpUnlinkCalls: 1,
+        metaExistedAtPause: true,
+      });
+      expect(existsSync(linkSessionDir)).toBe(true);
+      expect(await readdir(linkSessionDir)).toEqual(["desktop-session.json"]);
+      const survivingLinkStat = await lstat(linkMetaPath);
+      expect(survivingLinkStat.isSymbolicLink()).toBe(true);
+      expect(await readlink(linkMetaPath)).toBe(externalTarget);
+      expect(await readFile(externalTarget, "utf8")).toBe("do-not-delete");
+
+      const preLinkSessionId = "sess-timeout-pre-link";
+      const preLinkSessionDir = join(stagingDir, preLinkSessionId);
+      const preLinkMetaPath = join(preLinkSessionDir, "desktop-session.json");
+      const preLinkAttempt = runScenario(
+        preLinkSessionId,
+        "pre-link",
+        externalTarget,
+      );
+      expect(preLinkAttempt).toEqual({
+        ok: false,
+        errorKind: "helper-error",
+        errorCode: "shutdown_timeout",
+        status: "Idle",
+        linkCalls: 0,
+        metaUnlinkCalls: 0,
+        tmpUnlinkCalls: 1,
+        metaExistedAtPause: false,
+      });
+      expect(existsSync(preLinkMetaPath)).toBe(false);
+      expect(existsSync(preLinkSessionDir)).toBe(false);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 

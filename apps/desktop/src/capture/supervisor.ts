@@ -691,6 +691,14 @@ export function createDesktopCaptureSupervisor(
           );
         }
 
+        if (shutdownTimedOut) {
+          return err({
+            kind: "helper-error",
+            code: "shutdown_timeout",
+            message: "Capture shutdown timed out before recording started",
+          });
+        }
+
         const metaPath = join(sessionDir, "desktop-session.json");
         const tmpMetaPath = join(
           sessionDir,
@@ -698,6 +706,7 @@ export function createDesktopCaptureSupervisor(
         );
         let createdSessionDir = false;
         let createdTmpMetaFile = false;
+        let abortedBeforePublish = false;
         try {
           await mkdir(sessionDir, { mode: 0o700 });
           createdSessionDir = true;
@@ -724,7 +733,11 @@ export function createDesktopCaptureSupervisor(
                 await metaHandle.close().catch(() => undefined);
               }
             }
-            await link(tmpMetaPath, metaPath);
+            if (shutdownTimedOut) {
+              abortedBeforePublish = true;
+            } else {
+              await link(tmpMetaPath, metaPath);
+            }
           } finally {
             if (createdTmpMetaFile) {
               await unlink(tmpMetaPath).catch(() => undefined);
@@ -747,9 +760,10 @@ export function createDesktopCaptureSupervisor(
           });
         }
 
-        if (shutdownTimedOut) {
-          await unlink(metaPath).catch(() => undefined);
-          await rmdir(sessionDir).catch(() => undefined);
+        if (abortedBeforePublish || shutdownTimedOut) {
+          if (abortedBeforePublish && createdSessionDir) {
+            await rmdir(sessionDir).catch(() => undefined);
+          }
           return err({
             kind: "helper-error",
             code: "shutdown_timeout",
