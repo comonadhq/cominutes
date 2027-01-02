@@ -36,10 +36,6 @@
       "obligation": "WEB-WAITLIST-1"
     },
     {
-      "path": "apps/web/api/waitlist.ts",
-      "obligation": "WEB-WAITLIST-1"
-    },
-    {
       "path": "apps/web/src/Waitlist.tsx",
       "obligation": "WEB-WAITLIST-1"
     },

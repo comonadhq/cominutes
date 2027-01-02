@@ -46,7 +46,7 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
     const other = commit("bun.lock");
     expect(ignored(base)).toBe(0);
     expect(ignored("")).toBe(0);
-    commit("apps/web/api/waitlist.ts");
+    commit("apps/web/src/App.tsx");
     const docs = commit("docs/guide.md");
     expect(ignored(other)).toBe(1);
     expect(ignored("")).toBe(1);

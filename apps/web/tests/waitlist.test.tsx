@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { subscribe } from "../api/waitlist";
-import endpoint from "../../../api/waitlist";
+import endpoint, { subscribe } from "../../../api/waitlist";
 import { act } from "react";
 import { mount, page } from "./dom";
 import { Waitlist } from "../src/Waitlist";
