@@ -36,7 +36,12 @@
         "module": "formal/WorkerFencing.tla",
         "config": "formal/WorkerFencing.cfg",
         "dependencies": [],
-        "bounds": ["Tokens 1 to 3"],
+        "bounds": [
+          "Two concurrent workers",
+          "Epochs 1 to 2 with reconstructed token reset",
+          "Tokens 0 to 2",
+          "Delayed inFlight message set"
+        ],
         "fairness": [],
         "invariants": ["TypeOK", "NoStaleCommit"],
         "properties": []
@@ -44,16 +49,20 @@
       "negative": {
         "file": "formal/WorkerFencing.tla",
         "action": "Commit",
-        "original": "/\\ presented = token",
+        "original": "/\\ m.token = token /\\ m.token = activeToken",
         "replacement": "/\\ TRUE",
-        "defect": "A stale fencing token can commit.",
+        "defect": "Dropping only the token guard lets a stale same-epoch lease commit.",
         "expect": {
           "kind": "invariant",
           "name": "NoStaleCommit"
         }
       },
       "records": ["formal/bootstrap.md"],
-      "covers": ["packages/core/src/index.ts", "formal/WorkerFencing.tla"],
+      "covers": [
+        "packages/core/src/index.ts",
+        "packages/core/src/queue/engine.ts",
+        "formal/WorkerFencing.tla"
+      ],
       "text": ["formal/bootstrap.md"]
     },
     {
@@ -62,26 +71,47 @@
         "module": "formal/LocalOnlyBarrier.tla",
         "config": "formal/LocalOnlyBarrier.cfg",
         "dependencies": [],
-        "bounds": ["Two stage policies per axis and four visibility values"],
-        "fairness": [],
-        "invariants": ["TypeOK", "LocalOnlyBarrier"],
-        "properties": []
+        "bounds": [
+          "Two stage policies for audio and text across generations 1 to 3",
+          "Four visibility values",
+          "In-flight cloud dispatches and weak-fairness downgrade draining"
+        ],
+        "fairness": [
+          "WF_vars(CancelInFlightCloudLease)",
+          "WF_vars(MirrorApplyTombstone)"
+        ],
+        "invariants": [
+          "TypeOK",
+          "NoForbiddenAudioCommit",
+          "NoForbiddenTextCommit",
+          "NoPostDowngradeDispatch",
+          "LocalOnlyAudioNeverInCloud",
+          "LocalOnlyTextNeverInCloud",
+          "LocalOnlyOrHubMcpNeverMirrored",
+          "PendingDowngradeConsistent",
+          "LocalOnlyBarrier"
+        ],
+        "properties": [
+          "TombstoneEventuallyDrains",
+          "CloudCancelEventuallyDrains"
+        ]
       },
       "negative": {
         "file": "formal/LocalOnlyBarrier.tla",
         "action": "SendCloudAudio",
         "original": "/\\ audioPolicy = \"CloudAllowed\"",
         "replacement": "/\\ TRUE",
-        "defect": "LocalOnly audio reaches a cloud worker.",
+        "defect": "LocalOnly audio can dispatch to a cloud worker.",
         "expect": {
           "kind": "invariant",
-          "name": "LocalOnlyBarrier"
+          "name": "NoPostDowngradeDispatch"
         }
       },
       "records": ["formal/bootstrap.md"],
       "covers": [
         "packages/core/src/index.ts",
         "packages/core/src/policy/index.ts",
+        "packages/core/src/queue/engine.ts",
         "formal/LocalOnlyBarrier.tla"
       ],
       "text": ["formal/bootstrap.md"]

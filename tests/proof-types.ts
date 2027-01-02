@@ -1,5 +1,7 @@
 import {
+  advanceHubEpoch,
   applySyncOps,
+  authoritativeProviderLocality,
   canCloudWorkerReceive,
   canLocalHubMcpServe,
   canMirrorReceive,
@@ -7,25 +9,98 @@ import {
   designateHub,
   emptySyncLogState,
   evaluateCloudWorkerEligibility,
+  isOwnerLocalOnlyStage,
   materializeVaultState,
   mergeSyncLogStates,
+  normalizeForQuoteMatch,
   parseSyncOpJson,
   parseVaultArchive,
+  parseWorkerId,
   recordingInference,
   recordingVisibility,
   serializeSyncOp,
   serializeVaultArchive,
+  stageInferenceClass,
   transitionBlob,
+  type InferenceStage,
+  type JobStage,
+  type QueueError,
+  type QueueState,
+  type Result,
   type SyncOp,
+  type TranscriptSegment,
   type VaultArchive,
+  type WorkerId,
+  type WorkerLocality,
 } from "../packages/core/src/index";
+import {
+  mergeDualTrackSegments,
+  validateCloudEndpoint,
+  validateLocalEndpoint,
+  type EndpointValidationError,
+} from "../packages/worker/src/index";
 import { scanCore, scanWorkspaceBoundaries } from "../tooling/boundaries";
+
+export type QueueStateObject = QueueState;
+export type JobStageObject = JobStage;
+export type InferenceStageObject = InferenceStage;
+export type OwnerLocalOnlyFlag = boolean;
+export type ProviderIdString = string;
+export type OptionalWorkerLocality = WorkerLocality | undefined;
+export type UnknownWorkerId = unknown;
+export type WorkerIdResult = Result<WorkerId, QueueError>;
+export type QuoteText = string;
+export type TranscriptSegmentList = readonly TranscriptSegment[];
+export type EndpointUrl = string;
+export type EndpointValidationResult = Result<string, EndpointValidationError>;
 
 export const syncOpRoundTrip = (op: SyncOp) =>
   parseSyncOpJson(serializeSyncOp(op));
 
 export const vaultArchiveRoundTrip = (archive: VaultArchive) =>
   parseVaultArchive(serializeVaultArchive(archive));
+
+export const advanceHubEpochTwice = (
+  state: QueueStateObject,
+): QueueStateObject => advanceHubEpoch(advanceHubEpoch(state));
+
+export const normalizeForQuoteMatchTwice = (text: QuoteText): QuoteText =>
+  normalizeForQuoteMatch(normalizeForQuoteMatch(text));
+
+export const mergeDualTrackSegmentsTwice = (
+  segments: TranscriptSegmentList,
+): TranscriptSegmentList =>
+  mergeDualTrackSegments(mergeDualTrackSegments(segments));
+
+export const b05Arrows = {
+  advanceHubEpoch: advanceHubEpoch satisfies (
+    state: QueueStateObject,
+  ) => QueueStateObject,
+  stageInferenceClass: stageInferenceClass satisfies (
+    stage: JobStageObject,
+  ) => InferenceStageObject,
+  isOwnerLocalOnlyStage: isOwnerLocalOnlyStage satisfies (
+    stage: JobStageObject,
+  ) => OwnerLocalOnlyFlag,
+  authoritativeProviderLocality: authoritativeProviderLocality satisfies (
+    providerId: ProviderIdString,
+  ) => OptionalWorkerLocality,
+  parseWorkerId: parseWorkerId satisfies (
+    input: UnknownWorkerId,
+  ) => WorkerIdResult,
+  normalizeForQuoteMatch: normalizeForQuoteMatch satisfies (
+    text: QuoteText,
+  ) => QuoteText,
+  mergeDualTrackSegments: mergeDualTrackSegments satisfies (
+    segments: TranscriptSegmentList,
+  ) => TranscriptSegmentList,
+  validateLocalEndpoint: validateLocalEndpoint satisfies (
+    rawUrl: EndpointUrl,
+  ) => EndpointValidationResult,
+  validateCloudEndpoint: validateCloudEndpoint satisfies (
+    rawUrl: EndpointUrl,
+  ) => EndpointValidationResult,
+};
 
 export const arrows = {
   scanCore,
@@ -49,4 +124,8 @@ export const arrows = {
   parseVaultArchive,
   syncOpRoundTrip,
   vaultArchiveRoundTrip,
+  ...b05Arrows,
+  advanceHubEpochTwice,
+  normalizeForQuoteMatchTwice,
+  mergeDualTrackSegmentsTwice,
 };
