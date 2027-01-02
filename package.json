@@ -35,7 +35,7 @@
       "react-native": "0.81.5",
       "tailwindcss": "4.3.5",
       "turbo": "2.11.13",
-      "typescript": "7.0.2",
+      "typescript": "7.1.2",
       "vite": "8.4.6"
     }
   },
