@@ -717,23 +717,58 @@ export function createDesktopMetadataStore(
           message: `Invalid track role for speaker rename: ${String(unlabeledTrackRole)}`,
         });
       }
-      if (
-        previousSpeakerLabel !== undefined &&
-        unlabeledTrackRole !== undefined
-      ) {
-        const res = await sql.run(
-          `UPDATE transcript_segments
-           SET speaker_label = ?
-           WHERE recording_id = ?
-             AND track_role = ?
-             AND (
-               speaker_label = ?
-               OR speaker_label IS NULL
-               OR TRIM(speaker_label) = ''
-             )`,
-          [nextLabel, recordingId, unlabeledTrackRole, previousSpeakerLabel],
+      if (unlabeledTrackRole !== undefined) {
+        return sql.transaction<{ readonly updatedSegments: number }, SqlError>(
+          async (tx) => {
+            const rowsRes = await tx.all(
+              `SELECT segment_id, speaker_label, track_role
+               FROM transcript_segments
+               WHERE recording_id = ?`,
+              [recordingId],
+            );
+            if (!rowsRes.ok) return rowsRes;
+            let updatedSegments = 0;
+            for (const row of rowsRes.value) {
+              const segmentId = readString(row, "segment_id");
+              const trackRole = parseTrackRole(row["track_role"]);
+              const rawLabel = row["speaker_label"];
+              if (
+                segmentId === undefined ||
+                trackRole === undefined ||
+                (rawLabel !== null &&
+                  rawLabel !== undefined &&
+                  typeof rawLabel !== "string")
+              ) {
+                return err({
+                  kind: "sql-error",
+                  message: "Corrupt transcript_segments row",
+                });
+              }
+              if (trackRole !== unlabeledTrackRole) {
+                continue;
+              }
+              const isUnlabeled =
+                rawLabel === null ||
+                rawLabel === undefined ||
+                rawLabel.trim().length === 0;
+              const matchesPrevious =
+                previousSpeakerLabel !== undefined &&
+                rawLabel === previousSpeakerLabel;
+              if (!isUnlabeled && !matchesPrevious) {
+                continue;
+              }
+              const updRes = await tx.run(
+                `UPDATE transcript_segments
+                 SET speaker_label = ?
+                 WHERE recording_id = ? AND segment_id = ?`,
+                [nextLabel, recordingId, segmentId],
+              );
+              if (!updRes.ok) return updRes;
+              updatedSegments += updRes.value.changes;
+            }
+            return ok({ updatedSegments });
+          },
         );
-        return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
       }
       if (previousSpeakerLabel !== undefined) {
         const res = await sql.run(
@@ -741,17 +776,6 @@ export function createDesktopMetadataStore(
            SET speaker_label = ?
            WHERE recording_id = ? AND speaker_label = ?`,
           [nextLabel, recordingId, previousSpeakerLabel],
-        );
-        return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
-      }
-      if (unlabeledTrackRole !== undefined) {
-        const res = await sql.run(
-          `UPDATE transcript_segments
-           SET speaker_label = ?
-           WHERE recording_id = ?
-             AND (speaker_label IS NULL OR TRIM(speaker_label) = '')
-             AND track_role = ?`,
-          [nextLabel, recordingId, unlabeledTrackRole],
         );
         return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
       }

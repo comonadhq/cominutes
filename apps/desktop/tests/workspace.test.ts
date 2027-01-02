@@ -4497,4 +4497,184 @@ describe("B04/S2 Desktop workspace IPC, scratchpad, media protocol, worker engin
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("renameSpeaker matches JS trim whitespace-only speaker labels inside a transaction", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-rename-whitespace-"),
+    );
+    let clock = 1_760_630_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+    });
+
+    try {
+      const table = createDesktopIpcHandlerTable(services);
+
+      await services.vault.createRecording({
+        recordingId: "rec-ws-speakers-1",
+        title: "Whitespace Speaker Labels",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-ws-speakers-1", [
+        {
+          segmentId: "seg-ws-tab",
+          trackRole: "local_mic",
+          speakerLabel: "\t",
+          startMs: 0,
+          endMs: 2_500,
+          text: "Tab-labeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ws-nbsp",
+          trackRole: "local_mic",
+          speakerLabel: "\u00a0",
+          startMs: 2_500,
+          endMs: 5_000,
+          text: "Non-breaking-space-labeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ws-named",
+          trackRole: "local_mic",
+          speakerLabel: "Existing Named",
+          startMs: 5_000,
+          endMs: 7_500,
+          text: "Explicitly named local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ws-sys-newline",
+          trackRole: "system_audio",
+          speakerLabel: "\n",
+          startMs: 7_500,
+          endMs: 10_000,
+          text: "Newline-labeled system audio line.",
+          revision: 1,
+        },
+      ]);
+
+      const beforeSegs =
+        await services.vault.listTranscriptSegments("rec-ws-speakers-1");
+      expect(beforeSegs.ok).toBe(true);
+      if (beforeSegs.ok) {
+        const rendered = buildTranscriptLines(beforeSegs.value);
+        expect(
+          rendered.find((line) => line.segmentId === "seg-ws-tab")
+            ?.speakerLabel,
+        ).toBe("Vault Owner");
+        expect(
+          rendered.find((line) => line.segmentId === "seg-ws-nbsp")
+            ?.speakerLabel,
+        ).toBe("Vault Owner");
+      }
+
+      const renamedWs = await table[IPC_CHANNELS.recordingsRenameSpeaker]({
+        recordingId: "rec-ws-speakers-1",
+        unlabeledTrackRole: "local_mic",
+        newSpeakerLabel: "Alice",
+      });
+      expect(renamedWs).toEqual({
+        ok: true,
+        value: {
+          recordingId: "rec-ws-speakers-1",
+          updatedSegments: 2,
+        },
+      });
+
+      const afterSegs =
+        await services.vault.listTranscriptSegments("rec-ws-speakers-1");
+      expect(afterSegs.ok).toBe(true);
+      if (afterSegs.ok) {
+        const byId = new Map(
+          afterSegs.value.map((seg) => [seg.segmentId, seg]),
+        );
+        expect(byId.get("seg-ws-tab")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ws-nbsp")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ws-named")?.speakerLabel).toBe("Existing Named");
+        expect(byId.get("seg-ws-sys-newline")?.speakerLabel).toBe("\n");
+      }
+
+      await services.vault.createRecording({
+        recordingId: "rec-ws-speakers-2",
+        title: "Whitespace Combined Fallback Rename",
+        source: "desktop_macos",
+        durationMs: 9_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-ws-speakers-2", [
+        {
+          segmentId: "seg-ws2-mic-crlf",
+          trackRole: "local_mic",
+          speakerLabel: "\r\n",
+          startMs: 0,
+          endMs: 3_000,
+          text: "CRLF-labeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ws2-mic-explicit",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 3_000,
+          endMs: 6_000,
+          text: "Explicit Vault Owner on local mic.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ws2-sys-explicit",
+          trackRole: "system_audio",
+          speakerLabel: "Vault Owner",
+          startMs: 6_000,
+          endMs: 9_000,
+          text: "Explicit Vault Owner on system audio.",
+          revision: 1,
+        },
+      ]);
+
+      const renamedCombined = await table[IPC_CHANNELS.recordingsRenameSpeaker](
+        {
+          recordingId: "rec-ws-speakers-2",
+          previousSpeakerLabel: "Vault Owner",
+          unlabeledTrackRole: "local_mic",
+          newSpeakerLabel: "Alice",
+        },
+      );
+      expect(renamedCombined).toEqual({
+        ok: true,
+        value: {
+          recordingId: "rec-ws-speakers-2",
+          updatedSegments: 2,
+        },
+      });
+
+      const afterCombined =
+        await services.vault.listTranscriptSegments("rec-ws-speakers-2");
+      expect(afterCombined.ok).toBe(true);
+      if (afterCombined.ok) {
+        const byId = new Map(
+          afterCombined.value.map((seg) => [seg.segmentId, seg]),
+        );
+        expect(byId.get("seg-ws2-mic-crlf")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ws2-mic-explicit")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ws2-sys-explicit")?.speakerLabel).toBe(
+          "Vault Owner",
+        );
+      }
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });
