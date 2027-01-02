@@ -24,6 +24,7 @@ import {
   serializeOggPage,
   verifyOggOpusBytes,
 } from "../src/capture/ogg";
+import type { SafeStorageAdapter } from "../src/credentials/index";
 import {
   createPlaudCliProcessRunner,
   createPlaudDesktopBridge,
@@ -35,7 +36,14 @@ import {
   type PlaudProcessRequest,
   type PlaudProcessRunner,
 } from "../src/plaud/index";
+import { createDesktopServices } from "../src/runtime-services";
 import { createTestVaultFixture } from "./helpers";
+
+const fakeSafeStorage: SafeStorageAdapter = {
+  isEncryptionAvailable: () => true,
+  encryptString: (text) => Buffer.from(text, "utf8"),
+  decryptString: (bytes) => bytes.toString("utf8"),
+};
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -1185,7 +1193,137 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
     }
   });
 
-  test("versions plaudRecordingId to prevent legacy deduplication collisions and preserves distinct recording IDs and pull directories", async () => {
+  test("preserves legacy SQLite upgrade deduplication for unambiguous Plaud device IDs without repulling or duplicating queued transcriptions", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-upgrade-"));
+    const userDataDir = join(workDir, "user-data");
+    const legacyOggPath = join(workDir, "legacy-plaud-note-01-s7.ogg");
+    const legacyOgg = buildSyntheticOggOpus({
+      trackRole: "plaud_mixed",
+      channelCount: 1,
+      frameCount: 60,
+      serial: 0x7701,
+    });
+
+    try {
+      await writeFile(legacyOggPath, legacyOgg);
+
+      const session1 = await createDesktopServices({
+        userDataDir,
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+        nowMs: () => 80_000,
+      });
+      try {
+        const seeded = await session1.plaud.importPlaudOggFile(legacyOggPath, {
+          recordingId: "plaud:plaud-note-01:7",
+          title: "Legacy Plaud recording 7",
+        });
+        expect(seeded.ok).toBe(true);
+        if (!seeded.ok) return;
+        expect(seeded.value.recordingId).toBe("plaud:plaud-note-01:7");
+
+        const initialRecordings = await session1.vault.listRecordings();
+        expect(initialRecordings.ok).toBe(true);
+        if (initialRecordings.ok) {
+          expect(initialRecordings.value.map((rec) => rec.recordingId)).toEqual(
+            ["plaud:plaud-note-01:7"],
+          );
+        }
+
+        const initialQueue = await session1.metadata.listQueuedTranscriptions();
+        expect(initialQueue).toEqual(
+          ok([
+            {
+              recordingId: "plaud:plaud-note-01:7",
+              status: "queued",
+              enqueuedAtMs: 80_000,
+            },
+          ]),
+        );
+      } finally {
+        session1.close();
+      }
+
+      const fake = createFakePlaudRunner(async (req) => {
+        if (req.args[0] === "list") {
+          return {
+            exitCode: 0,
+            stdout: `session=7 size=${legacyOgg.byteLength}\n`,
+            stderr: "",
+          };
+        }
+        if (req.args[0] === "pull") {
+          const outIdx = req.args.indexOf("--out");
+          const outPath = outIdx >= 0 ? req.args[outIdx + 1] : "";
+          if (outPath !== undefined && outPath.length > 0) {
+            await writeFile(outPath, legacyOgg);
+          }
+          return { exitCode: 0, stdout: "pulled\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected command" };
+      });
+
+      const session2 = await createDesktopServices({
+        userDataDir,
+        safeStorage: fakeSafeStorage,
+        plaudRunner: fake.runner,
+        disableFfmpeg: true,
+        nowMs: () => 90_000,
+      });
+      try {
+        const syncedAll =
+          await session2.plaud.syncAllNewRecordings("plaud-note-01");
+        expect(syncedAll).toEqual(
+          ok({
+            deviceId: "plaud-note-01",
+            synced: [],
+            skippedSessionIds: [7],
+            failed: [],
+          }),
+        );
+        expect(
+          fake.calls.filter((call) => call.args[0] === "pull"),
+        ).toHaveLength(0);
+
+        const syncedSingle = await session2.plaud.syncRecording(
+          "plaud-note-01",
+          7,
+        );
+        expect(syncedSingle.ok).toBe(true);
+        if (!syncedSingle.ok) return;
+        expect(syncedSingle.value.recordingId).toBe("plaud:plaud-note-01:7");
+        expect(syncedSingle.value.deduplicated).toBe(true);
+        expect(
+          fake.calls.filter((call) => call.args[0] === "pull"),
+        ).toHaveLength(0);
+
+        const finalRecordings = await session2.vault.listRecordings();
+        expect(finalRecordings.ok).toBe(true);
+        if (finalRecordings.ok) {
+          expect(finalRecordings.value.map((rec) => rec.recordingId)).toEqual([
+            "plaud:plaud-note-01:7",
+          ]);
+        }
+
+        const finalQueue = await session2.metadata.listQueuedTranscriptions();
+        expect(finalQueue).toEqual(
+          ok([
+            {
+              recordingId: "plaud:plaud-note-01:7",
+              status: "queued",
+              enqueuedAtMs: 80_000,
+            },
+          ]),
+        );
+      } finally {
+        session2.close();
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves unambiguous legacy Plaud recording IDs while isolating ambiguous legacy collisions and distinct device pull directories", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-devid-"));
     const fixture = await createTestVaultFixture(join(workDir, "vault"));
 
@@ -1193,6 +1331,8 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
     const deviceUnderscore = "AA_BB_CC_DD_EE_01";
     const deviceLower = "aa:bb:cc:dd:ee:01";
     const deviceDot = "AA.BB.CC.DD.EE.01";
+    const deviceV2 = "v2";
+    const deviceCoreBluetoothUuid = "550E8400-E29B-41D4-A716-446655440000";
     const legacyUnderscoreId = "plaud:AA_BB_CC_DD_EE_01:7";
 
     const idVariants = [
@@ -1202,6 +1342,11 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
       "AA%3ABB%3ACC%3ADD%3AEE%3A01",
       deviceDot,
       "AA-BB-CC-DD-EE-01",
+      deviceV2,
+      "v2:7",
+      "v2_7",
+      "",
+      deviceCoreBluetoothUuid,
     ].map((deviceId) => plaudRecordingId(deviceId, 7));
 
     expect(new Set(idVariants).size).toBe(idVariants.length);
@@ -1209,9 +1354,14 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
     expect(plaudRecordingId(deviceColon, 7)).not.toBe(
       plaudRecordingId(deviceUnderscore, 7),
     );
-    expect(plaudRecordingId("plaud-note-01", 7)).toBe(
-      "plaud:v2:plaud-note-01:7",
+    expect(plaudRecordingId("plaud-note-01", 7)).toBe("plaud:plaud-note-01:7");
+    expect(plaudRecordingId(deviceCoreBluetoothUuid, 7)).toBe(
+      "plaud:550E8400-E29B-41D4-A716-446655440000:7",
     );
+    expect(plaudRecordingId(deviceV2, 7)).toBe("plaud:v2:7");
+    expect(plaudRecordingId("v2:7", 7)).toBe("plaud:v2:v2%3A7:7");
+    expect(plaudRecordingId("v2_7", 7)).toBe("plaud:v2:v2_7:7");
+    expect(plaudRecordingId("", 7)).toBe("plaud:v2::7");
     expect(plaudRecordingId(deviceColon, 7)).toBe(
       "plaud:v2:AA%3ABB%3ACC%3ADD%3AEE%3A01:7",
     );
@@ -1221,7 +1371,7 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
     expect(plaudRecordingId(deviceLower, 7)).toBe(
       "plaud:v2:aa%3Abb%3Acc%3Add%3Aee%3A01:7",
     );
-    expect(plaudRecordingId(deviceDot, 7)).toBe("plaud:v2:AA.BB.CC.DD.EE.01:7");
+    expect(plaudRecordingId(deviceDot, 7)).toBe("plaud:AA.BB.CC.DD.EE.01:7");
     expect(plaudRecordingId("AA%3ABB", 7)).toBe("plaud:v2:AA%253ABB:7");
 
     expect(validatePlaudDeviceId("AA%3ABB")).toEqual({
@@ -1263,6 +1413,12 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
       frameCount: 120,
       serial: 0xdd04,
     });
+    const oggV2 = buildSyntheticOggOpus({
+      trackRole: "plaud_mixed",
+      channelCount: 1,
+      frameCount: 140,
+      serial: 0xee05,
+    });
 
     try {
       const pullPathsByDevice = new Map<string, string>();
@@ -1271,6 +1427,7 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
         [deviceUnderscore, oggUnderscore],
         [deviceLower, oggLower],
         [deviceDot, oggDot],
+        [deviceV2, oggV2],
       ]);
       const fake = createFakePlaudRunner(async (req) => {
         if (req.args[0] === "pull") {
@@ -1337,16 +1494,21 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
       const syncedColon = await bridge.syncRecording(deviceColon, 7);
       const syncedLower = await bridge.syncRecording(deviceLower, 7);
       const syncedDot = await bridge.syncRecording(deviceDot, 7);
+      const syncedV2 = await bridge.syncRecording(deviceV2, 7);
 
       expect(syncedColon.ok).toBe(true);
       expect(syncedLower.ok).toBe(true);
       expect(syncedDot.ok).toBe(true);
-      if (!syncedColon.ok || !syncedLower.ok || !syncedDot.ok) return;
+      expect(syncedV2.ok).toBe(true);
+      if (!syncedColon.ok || !syncedLower.ok || !syncedDot.ok || !syncedV2.ok) {
+        return;
+      }
 
-      expect(fake.calls).toHaveLength(4);
+      expect(fake.calls).toHaveLength(5);
       expect(syncedColon.value.deduplicated).toBe(false);
       expect(syncedLower.value.deduplicated).toBe(false);
       expect(syncedDot.value.deduplicated).toBe(false);
+      expect(syncedV2.value.deduplicated).toBe(false);
 
       expect(syncedColon.value.recordingId).toBe(
         "plaud:v2:AA%3ABB%3ACC%3ADD%3AEE%3A01:7",
@@ -1354,7 +1516,8 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
       expect(syncedLower.value.recordingId).toBe(
         "plaud:v2:aa%3Abb%3Acc%3Add%3Aee%3A01:7",
       );
-      expect(syncedDot.value.recordingId).toBe("plaud:v2:AA.BB.CC.DD.EE.01:7");
+      expect(syncedDot.value.recordingId).toBe("plaud:AA.BB.CC.DD.EE.01:7");
+      expect(syncedV2.value.recordingId).toBe("plaud:v2:7");
 
       expect(
         new Set([
@@ -1363,8 +1526,9 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
           syncedUnderscore.value.recordingId,
           syncedLower.value.recordingId,
           syncedDot.value.recordingId,
+          syncedV2.value.recordingId,
         ]).size,
-      ).toBe(5);
+      ).toBe(6);
       expect(
         new Set([
           seededLegacy.value.blobId,
@@ -1372,21 +1536,24 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
           syncedUnderscore.value.blobId,
           syncedLower.value.blobId,
           syncedDot.value.blobId,
+          syncedV2.value.blobId,
         ]).size,
-      ).toBe(5);
+      ).toBe(6);
 
       const colonOut = pullPathsByDevice.get(deviceColon) ?? "";
       const underscoreOut = pullPathsByDevice.get(deviceUnderscore) ?? "";
       const lowerOut = pullPathsByDevice.get(deviceLower) ?? "";
       const dotOut = pullPathsByDevice.get(deviceDot) ?? "";
+      const v2Out = pullPathsByDevice.get(deviceV2) ?? "";
       expect(
         new Set([
           dirname(colonOut).toLowerCase(),
           dirname(underscoreOut).toLowerCase(),
           dirname(lowerOut).toLowerCase(),
           dirname(dotOut).toLowerCase(),
+          dirname(v2Out).toLowerCase(),
         ]).size,
-      ).toBe(4);
+      ).toBe(5);
 
       const colonDiskBytes: Uint8Array = new Uint8Array(
         await readFile(colonOut),
@@ -1398,10 +1565,12 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
         await readFile(lowerOut),
       );
       const dotDiskBytes: Uint8Array = new Uint8Array(await readFile(dotOut));
+      const v2DiskBytes: Uint8Array = new Uint8Array(await readFile(v2Out));
       expect(colonDiskBytes).toEqual(oggColon);
       expect(underscoreDiskBytes).toEqual(oggUnderscore);
       expect(lowerDiskBytes).toEqual(oggLower);
       expect(dotDiskBytes).toEqual(oggDot);
+      expect(v2DiskBytes).toEqual(oggV2);
 
       const storedLegacyBlob = await fixture.blobStore.getVerifiedBlob(
         seededLegacy.value.blobId,
@@ -1418,11 +1587,15 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
       const storedDotBlob = await fixture.blobStore.getVerifiedBlob(
         syncedDot.value.blobId,
       );
+      const storedV2Blob = await fixture.blobStore.getVerifiedBlob(
+        syncedV2.value.blobId,
+      );
       expect(storedLegacyBlob).toEqual(ok(oggLegacy));
       expect(storedColonBlob).toEqual(ok(oggColon));
       expect(storedUnderscoreBlob).toEqual(ok(oggUnderscore));
       expect(storedLowerBlob).toEqual(ok(oggLower));
       expect(storedDotBlob).toEqual(ok(oggDot));
+      expect(storedV2Blob).toEqual(ok(oggV2));
 
       const dedupColon = await bridge.syncRecording(deviceColon, 7);
       expect(dedupColon.ok).toBe(true);
@@ -1431,7 +1604,7 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
         expect(dedupColon.value.blobId).toBe(syncedColon.value.blobId);
         expect(dedupColon.value.verifiedBackupPath).toBe(colonOut);
       }
-      expect(fake.calls).toHaveLength(4);
+      expect(fake.calls).toHaveLength(5);
     } finally {
       fixture.close();
       await rm(workDir, { recursive: true, force: true });

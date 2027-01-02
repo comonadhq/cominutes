@@ -10,6 +10,7 @@ import type {
 } from "./types";
 
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,127}$/;
+const UNAMBIGUOUS_LEGACY_DEVICE_ID_RE = /^[a-zA-Z0-9.-]+$/;
 const SERIAL_FIELD_RE = /\b(?:serial|serialNumber|sn)=[^\s]+/gi;
 
 export function sanitizeSensitiveText(
@@ -87,6 +88,9 @@ function isUnreservedDeviceIdByte(byte: number): boolean {
 }
 
 export function plaudRecordingId(deviceId: string, sessionId: number): string {
+  if (UNAMBIGUOUS_LEGACY_DEVICE_ID_RE.test(deviceId)) {
+    return `plaud:${deviceId}:${sessionId}`;
+  }
   const bytes = new TextEncoder().encode(deviceId);
   let encoded = "";
   for (const byte of bytes) {

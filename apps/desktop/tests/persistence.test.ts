@@ -279,7 +279,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         expect(queueAfterRetry.ok).toBe(true);
         if (queueAfterRetry.ok) {
           expect(queueAfterRetry.value.map((q) => q.recordingId)).toEqual([
-            "plaud:v2:plaud-trig-1:901",
+            "plaud:plaud-trig-1:901",
           ]);
         }
 
