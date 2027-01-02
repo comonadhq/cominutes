@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
 import {
   DEFAULT_RECORDING_POLICY,
   applySyncOps,
@@ -43,6 +43,7 @@ import {
   createBunSqliteAdapter,
   createNodeCryptoAdapter,
 } from "../src/bun";
+import { canonicalScopePath } from "../src/scope-path";
 
 function openDiskVault(rootDir: string) {
   const crypto = createNodeCryptoAdapter();
@@ -2095,5 +2096,116 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("canonicalizes Windows drive, UNC, separator, case, and symlink paths using platform-native semantics", () => {
+    const missingFs = {
+      lstatSync: () => {
+        throw new Error("ENOENT");
+      },
+      readlinkSync: () => {
+        throw new Error("ENOENT");
+      },
+      realpathNative: () => {
+        throw new Error("ENOENT");
+      },
+    };
+    const winDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      ...missingFs,
+    };
+
+    const expected = "C:\\vault\\vault.sqlite";
+    expect(canonicalScopePath("vault.sqlite", winDeps)).toBe(expected);
+    expect(canonicalScopePath("C:\\vault\\vault.sqlite", winDeps)).toBe(
+      expected,
+    );
+    expect(canonicalScopePath("C:/vault/vault.sqlite", winDeps)).toBe(expected);
+    expect(
+      canonicalScopePath("c:\\vault\\sub\\..\\vault.sqlite", winDeps),
+    ).toBe(expected);
+    expect(canonicalScopePath("\\vault\\vault.sqlite", winDeps)).toBe(expected);
+    expect(canonicalScopePath("C:vault.sqlite", winDeps)).toBe(expected);
+
+    expect(
+      canonicalScopePath(
+        "\\\\server\\share\\vault\\sub\\..\\vault.sqlite",
+        winDeps,
+      ),
+    ).toBe("\\\\server\\share\\vault\\vault.sqlite");
+    expect(
+      canonicalScopePath("//server/share/vault/vault.sqlite", winDeps),
+    ).toBe("\\\\server\\share\\vault\\vault.sqlite");
+
+    const winSymlinks = new Map<string, string>([
+      ["C:\\vault\\alias", "C:\\real\\deep\\sub"],
+      ["C:\\vault\\rel-alias", "..\\real\\deep\\sub"],
+      ["C:\\vault\\loop-a", "C:\\vault\\loop-b"],
+      ["C:\\vault\\loop-b", "C:\\vault\\loop-a"],
+    ]);
+    const winExisting = new Map<string, string>([
+      ["c:\\vault", "C:\\vault"],
+      ["c:\\real", "C:\\real"],
+      ["c:\\real\\deep", "C:\\real\\deep"],
+      ["c:\\real\\deep\\sub", "C:\\real\\deep\\sub"],
+    ]);
+    const winSymlinkDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      lstatSync: (target: string) => {
+        if (winSymlinks.has(target)) {
+          return { isSymbolicLink: () => true };
+        }
+        if (winExisting.has(target.toLowerCase())) {
+          return { isSymbolicLink: () => false };
+        }
+        throw new Error("ENOENT");
+      },
+      readlinkSync: (target: string) => {
+        const link = winSymlinks.get(target);
+        if (link === undefined) throw new Error("ENOENT");
+        return link;
+      },
+      realpathNative: (target: string) => {
+        const real = winExisting.get(target.toLowerCase());
+        if (real === undefined) throw new Error("ENOENT");
+        return real;
+      },
+    };
+
+    expect(
+      canonicalScopePath(
+        "c:\\VAULT\\alias\\..\\future\\vault.sqlite",
+        winSymlinkDeps,
+      ),
+    ).toBe("C:\\real\\deep\\future\\vault.sqlite");
+    expect(
+      canonicalScopePath("rel-alias\\..\\future\\vault.sqlite", winSymlinkDeps),
+    ).toBe("C:\\real\\deep\\future\\vault.sqlite");
+    expect(canonicalScopePath("C:\\vault\\loop-a", winSymlinkDeps)).toBe(
+      "C:\\vault\\loop-a",
+    );
+
+    const posixDeps = {
+      pathMod: posix,
+      cwd: () => "/work",
+      lstatSync: (target: string) => {
+        if (target === "/tmp") {
+          return { isSymbolicLink: () => true };
+        }
+        throw new Error("ENOENT");
+      },
+      readlinkSync: (target: string) => {
+        if (target === "/tmp") return "private/tmp";
+        throw new Error("ENOENT");
+      },
+      realpathNative: () => {
+        throw new Error("ENOENT");
+      },
+    };
+    expect(canonicalScopePath("/tmp/../future", posixDeps)).toBe(
+      "/private/future",
+    );
   });
 });
