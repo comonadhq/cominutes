@@ -178,3 +178,34 @@ test.each(["disconnect", "closeAll", "unregister"])(
     }
   },
 );
+
+test("disconnect discards a tool result before the registry returns it", async () => {
+  const { serverId } = remote;
+  const registry = createExternalMcpRegistry({
+    credentialStore: createInMemoryCredentialStore(),
+    createTransportClient: () => ({
+      serverId,
+      async connect() {
+        return ok({
+          protocolVersion: "2025-03-26",
+          serverInfo: { name: "test", version: "1" },
+        });
+      },
+      async listTools() {
+        return ok([]);
+      },
+      async callTool() {
+        return ok({ content: [], isError: false });
+      },
+      async close() {},
+    }),
+  });
+  registry.registerServer({ ...remote, transport: "http" });
+  expect((await registry.connect(serverId)).ok).toBe(true);
+  const pending = registry.callTool(serverId, { name: "echo", arguments: {} });
+  await registry.disconnect(serverId);
+  expect(await pending).toEqual({
+    ok: false,
+    error: { kind: "server-not-connected", serverId },
+  });
+});

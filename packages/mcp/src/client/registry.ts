@@ -339,6 +339,7 @@ export function createExternalMcpRegistry(
       if (entry.client === undefined || entry.status.state !== "Connected") {
         return err({ kind: "server-not-connected", serverId });
       }
+      const generation = entry.generation;
       const called = await entry.client.callTool(input);
       if (!called.ok) {
         return err({
@@ -347,6 +348,8 @@ export function createExternalMcpRegistry(
           cause: called.error,
         });
       }
+      if (generation.signal.aborted)
+        return err({ kind: "server-not-connected", serverId });
       return ok(called.value);
     },
 

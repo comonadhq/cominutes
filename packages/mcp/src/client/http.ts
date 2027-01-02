@@ -152,7 +152,12 @@ export function createHttpExternalMcpClient(
 
   let sessionId: string | undefined;
   let connected = false;
-  let closed = false;
+  const lifetime = new AbortController();
+  const closedError = () =>
+    err<ExternalMcpClientError>({
+      kind: "already-closed",
+      message: "HTTP MCP client is closed",
+    });
   let nextRequestId = 1;
 
   function buildBaseHeaders(
@@ -212,22 +217,16 @@ export function createHttpExternalMcpClient(
     readonly signal?: AbortSignal | undefined;
     readonly timeoutMs?: number | undefined;
   }): Promise<Result<unknown, ExternalMcpClientError>> {
-    if (closed) {
-      return err({
-        kind: "already-closed",
-        message: "HTTP MCP client is closed",
-      });
-    }
+    if (lifetime.signal.aborted) return closedError();
     const validatedUrl = validateExternalMcpUrl(config.endpointUrl);
     if (!validatedUrl.ok) return validatedUrl;
 
     const timeoutMs = Math.max(1, input.timeoutMs ?? defaultTimeoutMs);
     const url = validatedUrl.value.toString();
     const controller = new AbortController();
-    const signal =
-      input.signal === undefined
-        ? controller.signal
-        : AbortSignal.any([input.signal, controller.signal]);
+    const signals = [lifetime.signal, controller.signal];
+    if (input.signal !== undefined) signals.push(input.signal);
+    const signal = AbortSignal.any(signals);
 
     async function post(
       payload: Record<string, unknown>,
@@ -235,6 +234,7 @@ export function createHttpExternalMcpClient(
       callbacks: Pick<McpHttpRequest, "onHeaders" | "onEventStreamChunk"> = {},
     ): Promise<Result<McpHttpResponse, ExternalMcpClientError>> {
       const token = await resolveBearerToken(signal);
+      if (lifetime.signal.aborted) return closedError();
       if (!token.ok) return token;
       const body = JSON.stringify(payload);
       const send = (accessToken: string | undefined) =>
@@ -249,6 +249,7 @@ export function createHttpExternalMcpClient(
           signal,
         });
       let response = await send(token.value);
+      if (lifetime.signal.aborted) return closedError();
       if (
         response.ok &&
         response.value.status === 401 &&
@@ -262,6 +263,7 @@ export function createHttpExternalMcpClient(
           failedAccessToken: token.value,
           signal,
         });
+        if (lifetime.signal.aborted) return closedError();
         if (!refreshed.ok) {
           return err({
             kind: "unauthorized",
@@ -314,6 +316,7 @@ export function createHttpExternalMcpClient(
           ? undefined
           : (text) => responseSession?.ok === false || reader.consume(text),
     });
+    if (lifetime.signal.aborted) return closedError();
     if (replyError !== undefined) return err(replyError);
     if (!transportRes.ok) return transportRes;
 
@@ -379,12 +382,7 @@ export function createHttpExternalMcpClient(
     async connect(
       signal,
     ): Promise<Result<ExternalMcpInitializeResult, ExternalMcpClientError>> {
-      if (closed) {
-        return err({
-          kind: "already-closed",
-          message: "HTTP MCP client is closed",
-        });
-      }
+      if (lifetime.signal.aborted) return closedError();
       if (config.oauth !== undefined) {
         const validTokenUrl = validateExternalMcpUrl(
           config.oauth.tokenEndpoint,
@@ -426,6 +424,7 @@ export function createHttpExternalMcpClient(
         expectedId: undefined,
         signal,
       });
+      if (lifetime.signal.aborted) return closedError();
       if (!notifyRes.ok) return notifyRes;
 
       connected = true;
@@ -437,7 +436,7 @@ export function createHttpExternalMcpClient(
     ): Promise<
       Result<readonly ExternalMcpToolDefinition[], ExternalMcpClientError>
     > {
-      if (!connected || closed) {
+      if (!connected) {
         return err({
           kind: "not-connected",
           message: "HTTP MCP client must connect before listTools",
@@ -457,6 +456,7 @@ export function createHttpExternalMcpClient(
           expectedId: id,
           signal,
         });
+        if (lifetime.signal.aborted) return closedError();
         if (!rpcRes.ok) return rpcRes;
         const parsed = parseToolsListPage(rpcRes.value);
         if (!parsed.ok) return parsed;
@@ -475,7 +475,7 @@ export function createHttpExternalMcpClient(
     async callTool(
       input: CallExternalMcpToolInput,
     ): Promise<Result<ExternalMcpToolCallResult, ExternalMcpClientError>> {
-      if (!connected || closed) {
+      if (!connected) {
         return err({
           kind: "not-connected",
           message: "HTTP MCP client must connect before callTool",
@@ -496,14 +496,15 @@ export function createHttpExternalMcpClient(
         signal: input.signal,
         timeoutMs: input.timeoutMs,
       });
+      if (lifetime.signal.aborted) return closedError();
       if (!rpcRes.ok) return rpcRes;
       return parseToolCallResult(rpcRes.value);
     },
 
     async close() {
-      closed = true;
       connected = false;
       sessionId = undefined;
+      lifetime.abort();
     },
   };
 }

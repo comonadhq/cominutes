@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1524,4 +1525,143 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
       expect(plainRes.error.kind).toBe("oauth-pkce-unsupported");
     }
   });
+});
+
+function holdRequest() {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let aborted = false;
+  return {
+    started: started.promise,
+    release: release.resolve,
+    get aborted() {
+      return aborted;
+    },
+    async wait(request: Request) {
+      const onAbort = () => {
+        aborted = true;
+        release.resolve();
+      };
+      request.signal.addEventListener("abort", onAbort);
+      started.resolve();
+      const timer = setTimeout(release.resolve, 1000);
+      try {
+        await release.promise;
+      } finally {
+        clearTimeout(timer);
+        request.signal.removeEventListener("abort", onAbort);
+      }
+    },
+    done: release.promise,
+  };
+}
+
+test.each(["close", "disconnect", "unregisterServer", "closeAll"])(
+  "%s aborts a pending HTTP tools/call and closes the connection",
+  async (method) => {
+    const call = holdRequest();
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const rpc: unknown = await request.json();
+        if (!isRecord(rpc) || rpc["id"] === undefined)
+          return new Response(null, { status: 202 });
+        const { id } = rpc;
+        if (rpc["method"] === "tools/call") {
+          await call.wait(request);
+          return Response.json({ jsonrpc: "2.0", id, result: { content: [] } });
+        }
+        return Response.json({ jsonrpc: "2.0", id, result: { tools: [] } });
+      },
+    });
+    const config: HttpExternalMcpServerConfig = {
+      transport: "http",
+      serverId: "echo",
+      displayName: "Echo",
+      endpointUrl: server.url.href,
+      timeoutMs: 10000,
+    };
+    const options = { credentialStore: createInMemoryCredentialStore() };
+    const signal = new AbortController().signal;
+    const input = { name: "echo", arguments: {}, signal };
+    const { serverId } = config;
+    try {
+      const closed = { kind: "already-closed" };
+      if (method === "close") {
+        const client = createHttpExternalMcpClient(config, options);
+        expect((await client.connect()).ok).toBe(true);
+        const pending = client.callTool(input);
+        await call.started;
+        await client.close();
+        expect(await pending).toMatchObject({ ok: false, error: closed });
+      } else {
+        const registry = createExternalMcpRegistry(options);
+        expect(registry.registerServer(config).ok).toBe(true);
+        expect((await registry.connect(serverId)).ok).toBe(true);
+        const pending = registry.callTool(serverId, input);
+        await call.started;
+        if (method === "disconnect") await registry.disconnect(serverId);
+        else if (method === "unregisterServer")
+          await registry.unregisterServer(serverId);
+        else await registry.closeAll();
+        expect(await pending).toMatchObject({
+          ok: false,
+          error: { kind: "client-error", cause: closed },
+        });
+      }
+      await call.done;
+      expect(call.aborted).toBe(true);
+      await server.stop(false);
+      expect(server.pendingRequests).toBe(0);
+      expect(getEventListeners(signal, "abort")).toHaveLength(0);
+    } finally {
+      call.release();
+      await server.stop(true);
+    }
+  },
+  2500,
+);
+
+test("close aborts an SSE reply after the stream returns its result", async () => {
+  const reply = holdRequest();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const rpc: unknown = await request.json();
+      if (!isRecord(rpc) || rpc["id"] === undefined)
+        return new Response(null, { status: 202 });
+      if (rpc["id"] === "ping") {
+        await reply.wait(request);
+        return new Response(null, { status: 202 });
+      }
+      return new Response(
+        'data: {"jsonrpc":"2.0","id":"ping","method":"ping"}\n\n' +
+          'data: {"jsonrpc":"2.0","id":1,"result":{}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  const client = createHttpExternalMcpClient(
+    {
+      transport: "http",
+      serverId: "echo",
+      displayName: "Echo",
+      endpointUrl: server.url.href,
+    },
+    { credentialStore: createInMemoryCredentialStore() },
+  );
+  try {
+    expect((await client.connect()).ok).toBe(true);
+    await reply.started;
+    await client.close();
+    await reply.done;
+    expect(reply.aborted).toBe(true);
+    await server.stop(false);
+    expect(server.pendingRequests).toBe(0);
+  } finally {
+    reply.release();
+    await server.stop(true);
+  }
 });
