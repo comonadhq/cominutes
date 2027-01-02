@@ -50,7 +50,9 @@
     "apps/web/tests/waitlist.test.tsx",
     "apps/web/tests/deploy.test.ts",
     "apps/web/tests/site.test.tsx",
-    "apps/web/tests/shell.test.tsx"
+    "apps/web/tests/shell.test.tsx",
+    "apps/web/tests/stage.test.tsx",
+    "apps/web/tests/gpu.test.ts"
   ],
   "links": [
     {
@@ -238,6 +240,18 @@
     {
       "criterion": "WEB-ROUTE-1",
       "controls": ["web-vercel", "web-noindex"]
+    },
+    {
+      "criterion": "WEB-GPU-1",
+      "controls": [
+        "web-gpu-static",
+        "web-gpu-gate",
+        "web-gpu-pause",
+        "web-gpu-fallback",
+        "web-gpu-motion",
+        "web-gpu-contrast",
+        "web-gpu-render"
+      ]
     }
   ],
   "exemptions": [

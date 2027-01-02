@@ -9,9 +9,15 @@ import { savePreference } from "./storage";
 const themeKey = "cominutes-theme";
 const lightQuery = "(prefers-color-scheme: light)";
 
+export const sceneColors = {
+  dark: { mic: "#9795ff", system: "#60bdf8", glow: "#6565ff", ceiling: 0.18 },
+  light: { mic: "#6366f1", system: "#0284c7", glow: "#8786ff", ceiling: 0.24 },
+} as const;
+
 function palette(mode: ColorMode) {
   const p = resolvePalette(mode);
   const dark = mode === "dark";
+  const scene = sceneColors[mode];
   const vars = {
     "color-scheme": mode,
     "font-family": DesignTokens.typography.fontFamily.sans,
@@ -34,12 +40,19 @@ function palette(mode: ColorMode) {
     "--primary": p.interactive.primaryBg,
     "--primary-fg": p.interactive.primaryFg,
     "--active": p.interactive.activeWordFg,
-    "--glow": dark ? "#6565ff" : "#8786ff",
+    "--glow": scene.glow,
     "--shadow": dark ? "#0007" : "#25224812",
-    "--wave2": dark ? "#60bdf8" : "#0284c7",
-    "--wave1": dark ? "#9795ff" : "#6366f1",
-    "--ribbon-filter": dark ? "drop-shadow(0 0 9px #5656ffaa)" : "none",
-    "--ribbon-opacity": dark ? "1" : "0.8",
+    "--wave2": scene.system,
+    "--wave1": scene.mic,
+    "--glass": dark ? "#16161c99" : "#ffffffa6",
+    "--glass-edge": dark ? "#ffffff1f" : "#1e1b4b1a",
+    "--glass-shine": dark ? "#ffffff1a" : "#ffffffe6",
+    "--lift": dark
+      ? "0 1px 2px #0006, 0 12px 32px -8px #0009, 0 40px 80px -40px #000c"
+      : "0 1px 2px #1e1b4b0f, 0 12px 32px -12px #1e1b4b1f, 0 40px 80px -40px #3730a32e",
+    "--stage": dark
+      ? "radial-gradient(ellipse 70% 90% at 15% 0%, #6565ff2e, transparent 70%), radial-gradient(ellipse 60% 80% at 90% 100%, #38bdf81f, transparent 70%), #0e0e14"
+      : "radial-gradient(ellipse 70% 90% at 15% 0%, #c7c7ff99, transparent 70%), radial-gradient(ellipse 60% 80% at 90% 100%, #bae6fd99, transparent 70%), #f3f3f8",
     "--headline": dark
       ? "linear-gradient(174deg, #fff 35%, #b1b1bf 92%)"
       : "linear-gradient(170deg, #09090b 50%, #464652)",

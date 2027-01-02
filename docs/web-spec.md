@@ -8,3 +8,4 @@
 - [criterion:WEB-CONTENT-1] Each page shows the company imprint. The Plaud articles show the independence notice. Prose follows the house style and each demo card states its release status.
 - [criterion:WEB-SHELL-1] The waitlist dialog holds keyboard focus and returns it on close. The chosen theme persists. Plausible loads only on the production host.
 - [criterion:WEB-ROUTE-1] Vercel serves clean static routes and proxies only Plausible. Only vercel.app hosts send a noindex header.
+- [criterion:WEB-GPU-1] Each scene starts as a static image. The GPU renderer loads only in the browser when WebGPU is available and motion is permitted. Frames stop off screen, in a hidden tab and after the scene settles. A GPU failure shows the static image again.

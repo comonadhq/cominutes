@@ -120,10 +120,14 @@ footer a:hover {
   left: 190px;
   display: grid;
   padding: 6px;
-  border: 1px solid var(--strong);
-  background: var(--surface);
-  border-radius: 12px;
-  box-shadow: 0 14px 35px var(--shadow);
+  border: 1px solid var(--glass-edge);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  border-radius: 14px;
+  box-shadow:
+    inset 0 1px 0 var(--glass-shine),
+    var(--lift);
 }
 .dropdown a {
   padding: 10px 16px;
@@ -138,54 +142,110 @@ footer a:hover {
   position: relative;
   isolation: isolate;
 }
-.ribbon {
+.scene {
+  position: relative;
+  pointer-events: none;
+}
+.scene > svg,
+.scene > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.scene > canvas {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 0.6s ease;
+}
+.scene > svg {
+  transition: opacity 0.6s ease;
+}
+.scene[data-render="gpu"] > canvas {
+  opacity: 1;
+}
+.scene[data-render="gpu"] > svg {
+  opacity: 0;
+}
+.scene .mic {
+  color: var(--wave1);
+}
+.scene .system {
+  color: var(--wave2);
+}
+.scene.ambient {
   position: absolute;
   inset: 0 0 auto;
-  height: 700px;
-  pointer-events: none;
+  height: min(100%, 1100px);
   z-index: -1;
-  background:
-    radial-gradient(
-      ellipse 56% 31% at 50% 69%,
-      color-mix(in srgb, var(--glow) 15%, transparent),
-      transparent
-    ),
-    radial-gradient(ellipse 45% 80% at 50% 25%, #8585ff09, transparent);
+  color: var(--wave1);
+  overflow: hidden;
 }
-.ribbon:before {
+.scene.ambient:before {
   content: "";
   position: absolute;
   inset: 0;
-  background-image:
-    linear-gradient(90deg, var(--line) 1px, transparent 1px),
-    linear-gradient(var(--line) 1px, transparent 1px);
-  background-size: 64px 64px;
-  background-position: 50% 0;
-  opacity: 0.5;
-  mask-image: linear-gradient(0deg, transparent, black 40%, transparent 97%);
+  transition: opacity 0.6s ease;
+  mask-image: linear-gradient(transparent, black 120px);
+  background:
+    radial-gradient(
+      ellipse 30% 340px at 0% 180px,
+      color-mix(in srgb, var(--glow) 28%, transparent),
+      transparent
+    ),
+    radial-gradient(
+      ellipse 28% 340px at 100% 400px,
+      color-mix(in srgb, var(--wave2) 18%, transparent),
+      transparent
+    ),
+    radial-gradient(
+      ellipse 56% 260px at 50% 640px,
+      color-mix(in srgb, var(--glow) 16%, transparent),
+      transparent
+    );
 }
-.ribbon svg {
-  width: 100%;
-  height: 530px;
+.scene.ambient[data-render="gpu"]:before {
+  opacity: 0;
+}
+.scene.ambient > svg {
+  height: 640px;
   mask-image: linear-gradient(
     90deg,
-    black 10%,
-    transparent 30%,
-    transparent 70%,
-    black 90%
+    black calc(50% - 560px),
+    transparent calc(50% - 380px),
+    transparent calc(50% + 380px),
+    black calc(50% + 560px)
   );
-  filter: var(--ribbon-filter);
-  opacity: var(--ribbon-opacity);
+}
+.motion {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 1;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--sub);
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.motion:hover {
+  color: var(--text);
 }
 .hero {
   text-align: center;
-  padding: 60px 0 54px;
+  padding: 76px 0 68px;
 }
 .eyebrow {
-  height: 29px;
-  padding: 0 11px;
-  border: 1px solid var(--strong);
-  background: var(--surface);
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--glass-edge);
+  background: var(--glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: inset 0 1px 0 var(--glass-shine);
   border-radius: 99px;
   font-size: 12px;
   color: var(--sub);
@@ -204,7 +264,7 @@ footer a:hover {
   font-weight: 600;
   line-height: 1.025;
   letter-spacing: -0.052em;
-  margin: 24px 0 16px;
+  margin: 28px 0 20px;
   text-wrap: balance;
   background: var(--headline);
   background-clip: text;
@@ -220,7 +280,7 @@ footer a:hover {
   text-wrap: balance;
 }
 .actions {
-  margin-top: 30px;
+  margin-top: 34px;
 }
 .actions a,
 .actions button,
@@ -231,12 +291,23 @@ footer a:hover {
   font-weight: 550;
   padding: 0 19px;
   height: 44px;
-  border-radius: 9px;
+  border-radius: 11px;
   box-shadow:
-    inset 0 1px 0 #ffffff16,
-    0 3px 7px var(--shadow);
+    inset 0 1px 0 var(--glass-shine),
+    0 1px 2px var(--shadow),
+    0 6px 16px -6px var(--shadow);
   border: 1px solid var(--strong);
   background: var(--surface);
+  transition:
+    transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 0.2s,
+    color 0.2s;
+}
+.actions a:active,
+.actions button:active,
+.closing button:active,
+.next button:active {
+  transform: scale(0.98);
 }
 button.primary,
 .controls .primary {
@@ -251,22 +322,39 @@ button.primary:hover,
 }
 .frame {
   position: relative;
-  background: linear-gradient(180deg, #908ffc15, transparent);
-  box-shadow: 0 -10px 80px #5a5bff0e;
-  padding: 7px;
-  border-radius: 22px;
-  border: 1px solid var(--strong);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--surface) 80%, transparent),
+    var(--glass)
+  );
+  backdrop-filter: blur(24px) saturate(1.5);
+  -webkit-backdrop-filter: blur(24px) saturate(1.5);
+  box-shadow:
+    inset 0 1px 0 var(--glass-shine),
+    0 0 0 1px color-mix(in srgb, var(--glow) 8%, transparent),
+    0 -20px 90px -30px color-mix(in srgb, var(--glow) 35%, transparent),
+    var(--lift);
+  padding: 8px;
+  border-radius: 24px;
+  border: 1px solid var(--glass-edge);
 }
 .workspace,
 .card {
   background: var(--surface);
-  border-radius: 14px;
+  border-radius: 16px;
   border: 1px solid var(--line);
   overflow: hidden;
 }
+.card {
+  box-shadow:
+    inset 0 1px 0 var(--glass-shine),
+    var(--lift);
+}
 .workspace {
-  border-color: var(--strong);
-  box-shadow: 0 20px 40px var(--shadow);
+  border-color: var(--glass-edge);
+  box-shadow:
+    inset 0 1px 0 var(--glass-shine),
+    0 24px 48px -16px var(--shadow);
 }
 .windowbar {
   background: linear-gradient(var(--panel), var(--surface));
@@ -358,7 +446,7 @@ button.primary:hover,
   background: var(--panel);
   border: 1px solid var(--line);
   padding: 7px 10px;
-  border-radius: 8px;
+  border-radius: 11px;
 }
 .transport button {
   border: 1px solid var(--strong);
@@ -386,10 +474,11 @@ button.primary:hover,
 }
 .tracks,
 .waves {
-  height: 82px;
+  height: 104px;
+}
+.tracks {
   display: grid;
   grid-template-rows: 1fr 1fr;
-  gap: 8px;
 }
 .tracks span {
   display: flex;
@@ -401,20 +490,23 @@ button.primary:hover,
 .tracks span:first-child svg {
   color: var(--green);
 }
-.waves svg:first-child {
-  color: var(--wave1);
-}
-.tracks span:last-child svg,
-.waves svg:nth-child(2) {
+.tracks span:last-child svg {
   color: var(--wave2);
 }
 .waves {
   position: relative;
   min-width: 0;
 }
-.waves svg {
+.waves .scene {
   height: 100%;
-  width: 100%;
+}
+.scene.tracks path,
+.scene.live path {
+  stroke: currentColor;
+  stroke-width: 2.4;
+}
+.waves:has([data-render="gpu"]) .future {
+  background: none;
 }
 .waves input,
 .future {
@@ -575,11 +667,22 @@ mark {
   text-align: center;
   margin-top: 20px;
 }
-.chapter,
+.chapter {
+  padding: 120px 0 8px;
+  scroll-margin-top: -80px;
+}
 .closing {
-  padding: 88px 0;
-  border-bottom: 1px solid var(--line);
-  scroll-margin-top: -32px;
+  position: relative;
+  isolation: isolate;
+  margin: 24px 0 96px;
+  padding: 96px 24px;
+  border-radius: 28px;
+  border: 1px solid var(--glass-edge);
+  background: var(--stage);
+  box-shadow:
+    inset 0 1px 0 var(--glass-shine),
+    var(--lift);
+  overflow: hidden;
 }
 .chapter h2,
 .closing h2 {
@@ -593,11 +696,11 @@ mark {
 .closing p {
   font-size: 17px;
   max-width: 710px;
-  margin: 16px 0 36px;
+  margin: 20px 0 48px;
   letter-spacing: -0.018em;
 }
 .pair {
-  gap: 22px;
+  gap: 28px;
   align-items: start;
 }
 .pair h3 {
@@ -666,11 +769,11 @@ mark {
   width: 100%;
   height: 100%;
 }
-.stage canvas {
+.stage .slide canvas {
   touch-action: none;
   cursor: crosshair;
 }
-.stage canvas:focus-visible {
+.stage .slide canvas:focus-visible {
   outline-offset: -3px;
 }
 .reticle {
@@ -695,9 +798,13 @@ canvas:focus-visible + .reticle {
   display: flex;
   align-items: center;
   gap: 4px;
-  border: 1px solid #ffffff33;
-  background: #19191ded;
-  box-shadow: 0 6px 22px #0007;
+  border: 1px solid #ffffff2e;
+  background: #19191dd9;
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow:
+    inset 0 1px 0 #ffffff1f,
+    0 10px 28px #0008;
   color: #fafafa;
   border-radius: 12px;
   padding: 5px;
@@ -735,6 +842,38 @@ canvas:focus-visible + .reticle {
 .stage .controls {
   justify-content: center;
   margin-top: 14px;
+}
+.hud time.held i {
+  background: #a1a1aa;
+}
+.capture {
+  display: grid;
+  grid-template-columns: 108px minmax(0, 1fr) 36px;
+  gap: 12px;
+  align-items: center;
+  margin-top: 14px;
+  padding: 8px 12px 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--canvas);
+}
+.capture .tracks,
+.capture .scene {
+  height: 76px;
+}
+.capture.held .scene[data-render="static"] > svg {
+  opacity: 0.45;
+}
+.capture button {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--strong);
+  background: var(--surface);
+  color: var(--text);
+}
+.capture button:hover {
+  border-color: var(--quiet);
 }
 .timeline ol {
   max-height: 345px;
@@ -856,7 +995,7 @@ pre {
   padding: 18px;
   margin: 22px 0 14px;
   background: var(--canvas);
-  border-radius: 9px;
+  border-radius: 12px;
   border: 1px solid var(--line);
 }
 .instrument {
@@ -918,6 +1057,7 @@ pre {
 }
 footer {
   padding: 40px 0 48px;
+  border-top: 1px solid var(--line);
   color: var(--sub);
 }
 @media (max-width: 950px) {
@@ -940,8 +1080,15 @@ footer {
   .stage {
     padding: 14px;
   }
-  .ribbon svg {
-    opacity: 0.65;
+  .scene.ambient > svg {
+    opacity: 0.5;
+    mask-image: linear-gradient(
+      90deg,
+      black,
+      transparent 22%,
+      transparent 78%,
+      black
+    );
   }
 }
 @media (max-width: 760px) {
@@ -1004,19 +1151,22 @@ footer {
     padding: 0 13px;
     font-size: 13px;
   }
-  .ribbon {
-    height: 535px;
+  .scene.ambient:before {
+    filter: opacity(0.6);
   }
-  .ribbon svg {
-    height: 415px;
-    opacity: 0.48;
+  .scene.ambient > svg {
+    opacity: 0.3;
     mask-image: linear-gradient(
       90deg,
       black,
-      transparent 33%,
-      transparent 67%,
+      transparent 30%,
+      transparent 70%,
       black
     );
+  }
+  .motion {
+    top: 8px;
+    right: 8px;
   }
   .frame {
     padding: 4px;
@@ -1085,9 +1235,23 @@ footer {
   .tabs {
     padding: 18px;
   }
-  .chapter,
+  .chapter {
+    padding: 80px 0 0;
+    scroll-margin-top: -56px;
+  }
   .closing {
-    padding: 64px 0;
+    margin-bottom: 64px;
+    padding: 64px 20px;
+    border-radius: 22px;
+  }
+  .capture {
+    grid-template-columns: 16px minmax(0, 1fr) 40px;
+    gap: 10px;
+    padding-left: 12px;
+  }
+  .capture button {
+    width: 40px;
+    height: 40px;
   }
   .chapter h2 + p,
   .closing p {
@@ -1335,8 +1499,9 @@ main:focus {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 16px 28px;
+  margin-top: 112px;
   padding: 36px 0;
-  border-bottom: 1px solid var(--line);
+  border-top: 1px solid var(--line);
 }
 .verify h2 {
   font-size: 17px;
@@ -1352,8 +1517,9 @@ main:focus {
   height: 44px;
   padding: 0 14px;
   border: 1px solid var(--strong);
-  border-radius: 9px;
+  border-radius: 11px;
   background: var(--surface);
+  box-shadow: inset 0 1px 0 var(--glass-shine);
   color: var(--sub);
   font-weight: 500;
 }
@@ -1403,7 +1569,6 @@ footer nav a {
 
 .page {
   padding: 36px 0 88px;
-  border-bottom: 1px solid var(--line);
 }
 .crumbs ol {
   display: flex;
@@ -1853,5 +2018,36 @@ footer nav a {
   .verify ul,
   .verify a {
     width: 100%;
+  }
+}
+@media (min-width: 960px) {
+  .hero {
+    padding: 96px 0 84px;
+  }
+  .chapter {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 64px;
+    align-items: end;
+  }
+  .chapter > * {
+    grid-column: 1 / -1;
+  }
+  .chapter > h2 {
+    grid-column: 1;
+    font-size: clamp(36px, 3.6vw, 46px);
+    margin-bottom: 52px;
+  }
+  .chapter > h2 + p {
+    grid-column: 2;
+    margin: 0 0 52px;
+  }
+}
+.chapter > .card {
+  border-radius: 20px;
+}
+@media (max-width: 760px) {
+  .verify {
+    margin-top: 72px;
   }
 }

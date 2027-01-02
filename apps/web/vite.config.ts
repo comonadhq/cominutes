@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
+import { wgslVitePlugin } from "@vgpu/wgsl/loader-vite";
 import react from "@vitejs/plugin-react";
 import {
   build,
@@ -37,6 +38,13 @@ function renderer(value: unknown) {
 }
 
 const entry = "src/entry-server.ts";
+
+const clientOnly: Plugin = {
+  name: "cominutes-client-only",
+  enforce: "pre",
+  resolveId: (id) => (id === "./gpu/renderer" ? "\0client-only" : null),
+  load: (id) => (id === "\0client-only" ? "export {};" : null),
+};
 
 function prerender(): Plugin {
   let config: ResolvedConfig;
@@ -81,7 +89,7 @@ function prerender(): Plugin {
         configFile: false,
         root: config.root,
         logLevel: "warn",
-        plugins: [react()],
+        plugins: [clientOnly, react()],
         define: { __POSTINGS__: JSON.stringify(index) },
         publicDir: false,
         ssr: { noExternal: true },
@@ -107,6 +115,6 @@ function prerender(): Plugin {
 
 export default defineConfig({
   appType: "mpa",
-  plugins: [react(), tailwindcss(), prerender()],
+  plugins: [react(), tailwindcss(), wgslVitePlugin(), prerender()],
   define: { __POSTINGS__: JSON.stringify(index) },
 });

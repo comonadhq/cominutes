@@ -10,7 +10,7 @@ import type { Posting } from "./meeting";
 import { People } from "./People";
 import { Models, Privacy, type Model } from "./Privacy";
 import { Recorder } from "./Recorder";
-import { Ribbon } from "./Ribbon";
+import { Ambient } from "./Scenes";
 import { JoinButton, Shell } from "./Shell";
 import { StatusRow } from "./Status";
 import { Workspace } from "./Workspace";
@@ -30,14 +30,15 @@ export type HomeData = {
 export function App({ index, models }: HomeData) {
   const play = useRef<() => void>(null);
   const [cloud, setCloud] = useState(false);
+  const [isPlaying, setPlaying] = useState(false);
   const policy = { cloud, onToggle: () => setCloud(!cloud) };
   return (
     <Shell path="/">
       {(open) => (
         <>
-          <div className="intro">
-            <Ribbon />
-            <div className="hero wrap">
+          <div className="intro" data-pointer>
+            <Ambient isPlaying={isPlaying} />
+            <div className="hero wrap" data-clear>
               <button className="eyebrow" aria-haspopup="dialog" onClick={open}>
                 <Icon name="shield" size={15} />
                 Coming soon for Mac · Join the waitlist
@@ -74,7 +75,12 @@ export function App({ index, models }: HomeData) {
               <StatusRow release="first">
                 Interactive demo with a sample meeting
               </StatusRow>
-              <Workspace ref={play} index={index} {...policy} />
+              <Workspace
+                ref={play}
+                index={index}
+                onPlaying={setPlaying}
+                {...policy}
+              />
             </section>
           </div>
           <div className="wrap">

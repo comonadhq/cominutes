@@ -50,6 +50,34 @@
     {
       "path": "apps/web/tests/deploy.test.ts",
       "obligation": "WEB-ROUTE-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/gpu/**",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/lifecycle.ts",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/Stage.tsx",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/Scenes.tsx",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/tests/stage.test.tsx",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/tests/gpu.test.ts",
+      "obligation": "WEB-GPU-1"
     }
   ],
   "domain": {
@@ -84,7 +112,13 @@
     ],
     "controls": {
       "matrix": ".astack/proof-coverage.json",
-      "criteria": ["WEB-SITE-1", "WEB-CONTENT-1", "WEB-SHELL-1", "WEB-ROUTE-1"]
+      "criteria": [
+        "WEB-SITE-1",
+        "WEB-CONTENT-1",
+        "WEB-SHELL-1",
+        "WEB-ROUTE-1",
+        "WEB-GPU-1"
+      ]
     }
   },
   "category": {
@@ -227,6 +261,7 @@
   },
   "limits": [
     "TLC checks the bounded LocalOnly model shown in the demo. It does not verify the browser, Vercel, Resend or Plausible.",
-    "The cursor witnesses cover sample timestamps. Interaction tests cover the rendered controls."
+    "The cursor witnesses cover sample timestamps. Interaction tests cover the rendered controls.",
+    "GPU tests use a mock device. They do not compare rendered pixels."
   ]
 }

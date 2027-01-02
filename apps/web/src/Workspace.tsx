@@ -1,6 +1,5 @@
 import { CoMinutesWordmark, formatAudioOffsetMs as clock } from "@cominutes/ui";
 import {
-  memo,
   useEffect,
   useImperativeHandle,
   useRef,
@@ -9,6 +8,7 @@ import {
 } from "react";
 import { Icon } from "./Icon";
 import { duration, position, search, turns, type Posting } from "./meeting";
+import { TrackWave } from "./Scenes";
 
 function usePlayback() {
   const [seconds, setTime] = useState(5);
@@ -145,44 +145,23 @@ function usePlayback() {
   };
 }
 
-const Signal = memo(function Signal({ mic }: { mic: boolean }) {
-  return (
-    <svg viewBox="0 0 960 34" preserveAspectRatio="none" aria-hidden="true">
-      {Array.from({ length: 320 }, (_, i) => {
-        const loud = (Math.floor(i / 80) % 2 === 0) === mic;
-        const scale =
-          Math.abs(Math.sin(i * 78.233 + Number(mic)) * 438.5453) % 1;
-        const h =
-          1 +
-          scale * (loud ? 15 : 3) * (0.3 + 0.7 * Math.abs(Math.sin(i * 0.114)));
-        return (
-          <path
-            key={i}
-            d={`M${i * 3 + 1} ${(17 - h).toFixed(1)}v${(h * 2).toFixed(1)}`}
-            strokeWidth="1.9"
-            strokeLinecap="round"
-            stroke="currentColor"
-          />
-        );
-      })}
-    </svg>
-  );
-});
-
 export function Workspace({
   index,
   cloud,
   onToggle,
+  onPlaying,
   ref,
 }: {
   ref?: Ref<() => void>;
   index: readonly Posting[];
   cloud: boolean;
   onToggle: () => void;
+  onPlaying?: (isPlaying: boolean) => void;
 }) {
   const player = usePlayback();
   const { seconds, playing, play } = player;
   useImperativeHandle(ref, () => () => jump(0));
+  useEffect(() => onPlaying?.(playing), [onPlaying, playing]);
   const active = position(seconds);
   const input = useRef<HTMLInputElement>(null);
   const [query, filter] = useState("");
@@ -254,8 +233,7 @@ export function Workspace({
             </span>
           </div>
           <div className="waves">
-            <Signal mic />
-            <Signal mic={false} />
+            <TrackWave isPlaying={playing} progress={seconds / duration} />
             <div
               className="future"
               style={{ left: (seconds / duration) * 100 + "%" }}

@@ -9,17 +9,20 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "lint": "oxlint --deny-warnings src tests"
+    "lint": "oxlint --deny-warnings src tests",
+    "shaders:check": "for f in ambient particles tracks live; do vgpu check src/gpu/$f.wgsl --require-validation || exit 1; done"
   },
   "dependencies": {
     "@cominutes/ui": "workspace:*",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "vgpu": "0.7.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
+    "@vgpu/wgsl": "0.7.1",
     "@vitejs/plugin-react": "catalog:",
     "happy-dom": "catalog:",
     "tailwindcss": "catalog:",
