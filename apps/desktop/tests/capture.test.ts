@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   DEFAULT_RECORDING_POLICY,
   err,
@@ -3076,6 +3076,88 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       if (supervisor.getState().status === "Recording") {
         await supervisor.simulateCrashForTest();
       }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("skips already-removed sessions cleanly during overlapping recoverInterruptedSessions scans without duplicate runner calls or spurious failures", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-overlap-rec-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    let signalScan1Paused: (() => void) | undefined;
+    const scan1Paused = new Promise<void>((resolve) => {
+      signalScan1Paused = resolve;
+    });
+    let releaseScan1: (() => void) | undefined;
+    const allowScan1Resume = new Promise<void>((resolve) => {
+      releaseScan1 = resolve;
+    });
+
+    const innerRunner = createSyntheticTestCaptureRunner(() => 17_000);
+    const recoverCalls: string[] = [];
+    const runner: CaptureProcessRunner = {
+      async start(req) {
+        return innerRunner.start(req);
+      },
+      async recover(sessionDir) {
+        const id = basename(sessionDir);
+        recoverCalls.push(id);
+        if (id === "a") {
+          signalScan1Paused?.();
+          await allowScan1Resume;
+        }
+        return innerRunner.recover(sessionDir);
+      },
+    };
+
+    const supervisor = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner,
+      nowMs: () => 17_000,
+    });
+
+    try {
+      for (const sessionId of ["a", "b"]) {
+        const started = await supervisor.startRecording({
+          sessionId,
+          title: `Interrupted Session ${sessionId}`,
+          flushIntervalMs: 500,
+        });
+        expect(started.ok).toBe(true);
+        await supervisor.simulateCrashForTest();
+      }
+
+      const scan1Promise = supervisor.recoverInterruptedSessions();
+      await scan1Paused;
+
+      const scan2Res = await supervisor.recoverInterruptedSessions();
+      expect(scan2Res.ok).toBe(true);
+      if (!scan2Res.ok) return;
+      expect(scan2Res.value.recovered.map((r) => r.sessionId)).toEqual(["b"]);
+      expect(scan2Res.value.failed).toEqual([]);
+
+      releaseScan1?.();
+      const scan1Res = await scan1Promise;
+      expect(scan1Res.ok).toBe(true);
+      if (!scan1Res.ok) return;
+      expect(scan1Res.value.recovered.map((r) => r.sessionId)).toEqual(["a"]);
+      expect(scan1Res.value.failed).toEqual([]);
+      expect(recoverCalls).toEqual(["a", "b"]);
+
+      for (const sessionId of ["a", "b"]) {
+        const stored = await fixture.vault.getRecording(`capture:${sessionId}`);
+        expect(stored.ok).toBe(true);
+        if (stored.ok) {
+          expect(stored.value.tracks).toHaveLength(2);
+        }
+      }
+    } finally {
+      releaseScan1?.();
       fixture.close();
       await rm(workDir, { recursive: true, force: true });
     }

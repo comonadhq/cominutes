@@ -892,6 +892,26 @@ export function createDesktopCaptureSupervisor(
         }
         recoveringSessionIds.add(entryName);
         try {
+          let currentStat: Awaited<ReturnType<typeof lstat>>;
+          try {
+            currentStat = await lstat(sessionDir);
+          } catch (cause) {
+            if (readNodeErrorCode(cause) === "ENOENT") {
+              continue;
+            }
+            failedSessions.push({
+              sessionDir,
+              error: {
+                kind: "storage-error",
+                message: `Failed to inspect staged capture directory ${entryName}: ${cause instanceof Error ? cause.message : String(cause)}`,
+              },
+            });
+            continue;
+          }
+          if (currentStat.isSymbolicLink() || !currentStat.isDirectory()) {
+            continue;
+          }
+
           let meta: DesktopSessionMeta | undefined;
           try {
             const metaRaw = await readFile(
