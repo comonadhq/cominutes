@@ -1,6 +1,12 @@
 import { Schema } from "effect";
 import type { SqlAdapter, SqlExecutor, SqlRow } from "../db/schema";
-import { parseRecordingPolicy, type RecordingPolicy } from "../policy/index";
+import {
+  DEFAULT_RECORDING_POLICY,
+  parseRecordingPolicy,
+  type McpVisibility,
+  type RecordingPolicy,
+  type StageInferencePolicy,
+} from "../policy/index";
 import { err, ok, type Result } from "../result";
 import {
   MinutesArtefactSchema,
@@ -23,6 +29,7 @@ import {
   enqueueJob,
   failJob,
   heartbeatLease,
+  isLocalityAllowedForJob,
   leaseNextJob,
   requeueJobForNewRevision,
 } from "./engine";
@@ -31,6 +38,7 @@ import {
   getRecordingPolicy,
   isFailureReasonCode,
   parseWorkerId,
+  stageInferenceClass,
   type EnqueueJobInput,
   type FailureReasonCode,
   type JobCommitPayload,
@@ -65,7 +73,8 @@ export const QUEUE_SCHEMA_STATEMENTS: readonly string[] = [
       'CloudMirrorEncrypted',
       'CloudMirrorPlaintext'
     )),
-    policy_version INTEGER NOT NULL CHECK(policy_version >= 1)
+    policy_version INTEGER NOT NULL CHECK(policy_version >= 1),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1))
   );`,
   `CREATE TABLE IF NOT EXISTS queue_jobs (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -541,22 +550,25 @@ async function persistPolicyUpsert(
   exec: SqlExecutor,
   recordingId: string,
   record: RecordingPolicyRecord,
+  deleted = false,
 ): Promise<Result<void, QueueCoordinatorError>> {
   const res = await exec.run(
     `INSERT INTO queue_recording_policies (
-       recording_id, audio_inference_policy, text_inference_policy, mcp_visibility, policy_version
-     ) VALUES (?, ?, ?, ?, ?)
+       recording_id, audio_inference_policy, text_inference_policy, mcp_visibility, policy_version, deleted
+     ) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(recording_id) DO UPDATE SET
        audio_inference_policy = excluded.audio_inference_policy,
        text_inference_policy = excluded.text_inference_policy,
        mcp_visibility = excluded.mcp_visibility,
-       policy_version = excluded.policy_version`,
+       policy_version = excluded.policy_version,
+       deleted = excluded.deleted`,
     [
       recordingId,
       record.policy.inference.audio,
       record.policy.inference.text,
       record.policy.visibility,
       record.policyVersion,
+      deleted ? 1 : 0,
     ],
   );
   return res.ok ? ok(undefined) : res;
@@ -654,6 +666,472 @@ async function persistMetaUpdate(
   return res.ok ? ok(undefined) : res;
 }
 
+async function listExistingQueueTables(
+  exec: SqlExecutor,
+): Promise<Result<ReadonlySet<string>, QueueCoordinatorError>> {
+  const res = await exec.all(
+    `SELECT name FROM sqlite_master
+     WHERE type = 'table'
+       AND name IN ('queue_recording_policies', 'queue_jobs', 'minutes_revisions', 'recordings')`,
+  );
+  if (!res.ok) return res;
+  const names = new Set<string>();
+  for (const row of res.value) {
+    const name = readString(row, "name");
+    if (name !== undefined) {
+      names.add(name);
+    }
+  }
+  return ok(names);
+}
+
+async function ensureQueueDeletedColumnTx(
+  exec: SqlExecutor,
+): Promise<Result<void, QueueCoordinatorError>> {
+  const colsRes = await exec.all(`PRAGMA table_info(queue_recording_policies)`);
+  if (!colsRes.ok) return colsRes;
+  if (
+    colsRes.value.length > 0 &&
+    !colsRes.value.some((col) => col["name"] === "deleted")
+  ) {
+    const alterRes = await exec.exec(
+      `ALTER TABLE queue_recording_policies ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1));`,
+    );
+    if (!alterRes.ok) return alterRes;
+  }
+  return ok(undefined);
+}
+
+function policiesMatch(left: RecordingPolicy, right: RecordingPolicy): boolean {
+  return (
+    left.inference.audio === right.inference.audio &&
+    left.inference.text === right.inference.text &&
+    left.visibility === right.visibility
+  );
+}
+
+function visibilityRank(visibility: McpVisibility): number {
+  switch (visibility) {
+    case "LocalOnly":
+      return 0;
+    case "HubMcpOnly":
+      return 1;
+    case "CloudMirrorEncrypted":
+      return 2;
+    case "CloudMirrorPlaintext":
+      return 3;
+    default: {
+      const exhaustive: never = visibility;
+      return exhaustive;
+    }
+  }
+}
+
+function mergeStagePolicyConservatively(
+  left: StageInferencePolicy,
+  right: StageInferencePolicy,
+): StageInferencePolicy {
+  return left === "LocalOnly" || right === "LocalOnly"
+    ? "LocalOnly"
+    : "CloudAllowed";
+}
+
+function mergePolicyConservatively(
+  left: RecordingPolicy,
+  right: RecordingPolicy,
+): RecordingPolicy {
+  return {
+    inference: {
+      audio: mergeStagePolicyConservatively(
+        left.inference.audio,
+        right.inference.audio,
+      ),
+      text: mergeStagePolicyConservatively(
+        left.inference.text,
+        right.inference.text,
+      ),
+    },
+    visibility:
+      visibilityRank(left.visibility) <= visibilityRank(right.visibility)
+        ? left.visibility
+        : right.visibility,
+  };
+}
+
+async function syncQueueJobsPolicyTx(
+  exec: SqlExecutor,
+  recordingId: string,
+  policy: RecordingPolicy,
+): Promise<Result<void, QueueCoordinatorError>> {
+  const rowsRes = await exec.all(
+    `SELECT
+       job_id, recording_id, stage,
+       audio_inference_policy, text_inference_policy, mcp_visibility,
+       routing_json, preferred_provider_id, enqueued_at_ms, next_artefact_revision,
+       status, last_fencing_token,
+       lease_worker_id, lease_device_id, lease_worker_locality, lease_is_owner_device,
+       lease_bound_provider_id, lease_effective_locality, lease_fencing_token,
+       lease_epoch, lease_leased_at_ms, lease_expires_at_ms, lease_ttl_ms,
+       done_worker_id, done_fencing_token, done_epoch, done_artefact_revision,
+       done_provider_id, done_locality, done_completed_at_ms,
+       failed_worker_id, failed_fencing_token, failed_epoch, failed_reason, failed_at_ms
+     FROM queue_jobs WHERE recording_id = ? ORDER BY seq ASC`,
+    [recordingId],
+  );
+  if (!rowsRes.ok) return rowsRes;
+
+  for (const row of rowsRes.value) {
+    const decoded = decodeJobRow(row);
+    if (!decoded.ok) return decoded;
+    const job = decoded.value;
+    const updatedBase: QueueJob = { ...job, policy };
+    const shouldCancelLease =
+      job.state.status === "Leased" &&
+      !isLocalityAllowedForJob(
+        updatedBase,
+        job.state.effectiveLocality,
+        job.state.isOwnerDevice,
+      );
+    if (!shouldCancelLease && policiesMatch(job.policy, policy)) {
+      continue;
+    }
+    const nextJob: QueueJob = {
+      ...updatedBase,
+      state:
+        shouldCancelLease && job.state.status === "Leased"
+          ? {
+              status: "Queued",
+              lastFencingToken: job.state.fencingToken,
+            }
+          : job.state,
+    };
+    const persisted = await persistJobUpdate(exec, nextJob);
+    if (!persisted.ok) return persisted;
+  }
+  return ok(undefined);
+}
+
+export async function syncRecordingPolicyInQueueTx(
+  exec: SqlExecutor,
+  recordingId: string,
+  policy: RecordingPolicy,
+  policyVersion?: number,
+): Promise<Result<void, QueueCoordinatorError>> {
+  if (recordingId.trim().length === 0) {
+    return err({ kind: "invalid-job-input", field: "recordingId" });
+  }
+  if (!parseRecordingPolicy(policy).ok) {
+    return err({ kind: "invalid-job-input", field: "policy" });
+  }
+  const tablesRes = await listExistingQueueTables(exec);
+  if (!tablesRes.ok) return tablesRes;
+  const tables = tablesRes.value;
+
+  if (tables.has("queue_recording_policies")) {
+    const colRes = await ensureQueueDeletedColumnTx(exec);
+    if (!colRes.ok) return colRes;
+    const existingRes = await exec.get(
+      `SELECT policy_version FROM queue_recording_policies WHERE recording_id = ?`,
+      [recordingId],
+    );
+    if (!existingRes.ok) return existingRes;
+    const existingVersion =
+      existingRes.value !== undefined
+        ? readNumber(existingRes.value, "policy_version")
+        : undefined;
+    const nextVersion = Math.max(
+      policyVersion !== undefined &&
+        Number.isSafeInteger(policyVersion) &&
+        policyVersion >= 1
+        ? policyVersion
+        : 1,
+      (existingVersion ?? 0) + 1,
+    );
+    const saved = await persistPolicyUpsert(
+      exec,
+      recordingId,
+      {
+        policy,
+        policyVersion: nextVersion,
+      },
+      false,
+    );
+    if (!saved.ok) return saved;
+  }
+
+  if (tables.has("queue_jobs")) {
+    const syncedJobs = await syncQueueJobsPolicyTx(exec, recordingId, policy);
+    if (!syncedJobs.ok) return syncedJobs;
+  }
+
+  return ok(undefined);
+}
+
+export async function revokeDeletedRecordingInQueueTx(
+  exec: SqlExecutor,
+  recordingId: string,
+): Promise<Result<void, QueueCoordinatorError>> {
+  if (recordingId.trim().length === 0) {
+    return err({ kind: "invalid-job-input", field: "recordingId" });
+  }
+  const tablesRes = await listExistingQueueTables(exec);
+  if (!tablesRes.ok) return tablesRes;
+  const tables = tablesRes.value;
+
+  if (tables.has("queue_jobs")) {
+    const deletedJobs = await exec.run(
+      `DELETE FROM queue_jobs WHERE recording_id = ?`,
+      [recordingId],
+    );
+    if (!deletedJobs.ok) return deletedJobs;
+  }
+
+  if (tables.has("minutes_revisions")) {
+    const deletedMinutes = await exec.run(
+      `DELETE FROM minutes_revisions WHERE recording_id = ?`,
+      [recordingId],
+    );
+    if (!deletedMinutes.ok) return deletedMinutes;
+  }
+
+  if (tables.has("queue_recording_policies")) {
+    const colRes = await ensureQueueDeletedColumnTx(exec);
+    if (!colRes.ok) return colRes;
+    const existingRes = await exec.get(
+      `SELECT policy_version FROM queue_recording_policies WHERE recording_id = ?`,
+      [recordingId],
+    );
+    if (!existingRes.ok) return existingRes;
+    const existingVersion =
+      existingRes.value !== undefined
+        ? readNumber(existingRes.value, "policy_version")
+        : undefined;
+    const saved = await persistPolicyUpsert(
+      exec,
+      recordingId,
+      {
+        policy: DEFAULT_RECORDING_POLICY,
+        policyVersion: (existingVersion ?? 0) + 1,
+      },
+      true,
+    );
+    if (!saved.ok) return saved;
+  }
+
+  return ok(undefined);
+}
+
+async function reconcileRecordingWithVaultTx(
+  exec: SqlExecutor,
+  recordingId: string,
+): Promise<Result<"live" | "deleted" | "unmanaged", QueueCoordinatorError>> {
+  const tablesRes = await listExistingQueueTables(exec);
+  if (!tablesRes.ok) return tablesRes;
+  const tables = tablesRes.value;
+
+  let existingPolicy: RecordingPolicy | undefined;
+  let existingVersion: number | undefined;
+  let existingDeleted = false;
+  if (tables.has("queue_recording_policies")) {
+    const colRes = await ensureQueueDeletedColumnTx(exec);
+    if (!colRes.ok) return colRes;
+    const qRowRes = await exec.get(
+      `SELECT audio_inference_policy, text_inference_policy, mcp_visibility, policy_version, deleted
+       FROM queue_recording_policies
+       WHERE recording_id = ?`,
+      [recordingId],
+    );
+    if (!qRowRes.ok) return qRowRes;
+    if (qRowRes.value !== undefined) {
+      const parsed = parseRecordingPolicy({
+        inference: {
+          audio: qRowRes.value["audio_inference_policy"],
+          text: qRowRes.value["text_inference_policy"],
+        },
+        visibility: qRowRes.value["mcp_visibility"],
+      });
+      const ver = readNumber(qRowRes.value, "policy_version");
+      const delFlag = readNumber(qRowRes.value, "deleted");
+      if (!parsed.ok || ver === undefined || (delFlag !== 0 && delFlag !== 1)) {
+        return err({
+          kind: "corrupt-queue-row",
+          message: "Invalid queue_recording_policies row",
+        });
+      }
+      existingPolicy = parsed.value;
+      existingVersion = ver;
+      existingDeleted = delFlag === 1;
+    }
+  }
+
+  if (existingDeleted) {
+    if (tables.has("queue_jobs")) {
+      const purged = await exec.run(
+        `DELETE FROM queue_jobs WHERE recording_id = ?`,
+        [recordingId],
+      );
+      if (!purged.ok) return purged;
+    }
+    if (tables.has("minutes_revisions")) {
+      const purged = await exec.run(
+        `DELETE FROM minutes_revisions WHERE recording_id = ?`,
+        [recordingId],
+      );
+      if (!purged.ok) return purged;
+    }
+    return ok("deleted");
+  }
+
+  if (!tables.has("recordings")) {
+    return ok("unmanaged");
+  }
+
+  const recRowRes = await exec.get(
+    `SELECT audio_inference_policy, text_inference_policy, mcp_visibility, policy_version
+     FROM recordings
+     WHERE recording_id = ?`,
+    [recordingId],
+  );
+  if (!recRowRes.ok) return recRowRes;
+  if (recRowRes.value === undefined) {
+    const revoked = await revokeDeletedRecordingInQueueTx(exec, recordingId);
+    if (!revoked.ok) return revoked;
+    return ok("deleted");
+  }
+
+  const livePolicyRes = parseRecordingPolicy({
+    inference: {
+      audio: recRowRes.value["audio_inference_policy"],
+      text: recRowRes.value["text_inference_policy"],
+    },
+    visibility: recRowRes.value["mcp_visibility"],
+  });
+  const liveVersion = readNumber(recRowRes.value, "policy_version");
+  if (!livePolicyRes.ok || liveVersion === undefined || liveVersion < 1) {
+    return err({
+      kind: "corrupt-queue-row",
+      message: "Invalid recordings policy row",
+    });
+  }
+  const livePolicy = livePolicyRes.value;
+  let authoritativePolicy: RecordingPolicy;
+  let authoritativeVersion: number;
+  let needsPolicyUpsert: boolean;
+
+  if (existingPolicy === undefined || existingVersion === undefined) {
+    authoritativePolicy = livePolicy;
+    authoritativeVersion = liveVersion;
+    needsPolicyUpsert = true;
+  } else if (existingVersion > liveVersion) {
+    authoritativePolicy = existingPolicy;
+    authoritativeVersion = existingVersion;
+    needsPolicyUpsert = false;
+  } else if (existingVersion === liveVersion) {
+    authoritativePolicy = mergePolicyConservatively(existingPolicy, livePolicy);
+    authoritativeVersion = existingVersion;
+    needsPolicyUpsert = !policiesMatch(existingPolicy, authoritativePolicy);
+  } else {
+    authoritativePolicy = livePolicy;
+    authoritativeVersion = liveVersion;
+    needsPolicyUpsert =
+      !policiesMatch(existingPolicy, livePolicy) ||
+      existingVersion < liveVersion;
+  }
+
+  if (tables.has("queue_recording_policies") && needsPolicyUpsert) {
+    const saved = await persistPolicyUpsert(
+      exec,
+      recordingId,
+      {
+        policy: authoritativePolicy,
+        policyVersion: authoritativeVersion,
+      },
+      false,
+    );
+    if (!saved.ok) return saved;
+  }
+
+  if (tables.has("queue_jobs")) {
+    const synced = await syncQueueJobsPolicyTx(
+      exec,
+      recordingId,
+      authoritativePolicy,
+    );
+    if (!synced.ok) return synced;
+  }
+
+  return ok("live");
+}
+
+async function reconcileAllQueuedRecordingsWithVaultTx(
+  exec: SqlExecutor,
+): Promise<Result<void, QueueCoordinatorError>> {
+  const recIds = new Set<string>();
+  const jobRowsRes = await exec.all(
+    `SELECT DISTINCT recording_id FROM queue_jobs`,
+  );
+  if (!jobRowsRes.ok) return jobRowsRes;
+  for (const row of jobRowsRes.value) {
+    const id = readString(row, "recording_id");
+    if (id !== undefined) recIds.add(id);
+  }
+  const policyRowsRes = await exec.all(
+    `SELECT recording_id FROM queue_recording_policies`,
+  );
+  if (!policyRowsRes.ok) return policyRowsRes;
+  for (const row of policyRowsRes.value) {
+    const id = readString(row, "recording_id");
+    if (id !== undefined) recIds.add(id);
+  }
+  const tablesRes = await listExistingQueueTables(exec);
+  if (!tablesRes.ok) return tablesRes;
+  if (tablesRes.value.has("recordings")) {
+    const liveRowsRes = await exec.all(`SELECT recording_id FROM recordings`);
+    if (!liveRowsRes.ok) return liveRowsRes;
+    for (const row of liveRowsRes.value) {
+      const id = readString(row, "recording_id");
+      if (id !== undefined) recIds.add(id);
+    }
+  }
+  for (const recordingId of recIds) {
+    const res = await reconcileRecordingWithVaultTx(exec, recordingId);
+    if (!res.ok) return res;
+  }
+  return ok(undefined);
+}
+
+async function reconcileJobRecordingWithVaultTx(
+  exec: SqlExecutor,
+  jobId: string,
+): Promise<Result<void, QueueCoordinatorError>> {
+  const rowRes = await exec.get(
+    `SELECT recording_id, stage FROM queue_jobs WHERE job_id = ?`,
+    [jobId],
+  );
+  if (!rowRes.ok) return rowRes;
+  if (rowRes.value === undefined) return ok(undefined);
+  const recordingId = readString(rowRes.value, "recording_id");
+  const stage = parseStage(rowRes.value["stage"]);
+  if (recordingId === undefined || stage === undefined) {
+    return err({
+      kind: "corrupt-queue-row",
+      message: "Invalid queue_jobs recording reference",
+    });
+  }
+  const status = await reconcileRecordingWithVaultTx(exec, recordingId);
+  if (!status.ok) return status;
+  if (status.value === "deleted") {
+    return err({
+      kind: "policy-violation",
+      jobId,
+      stage,
+      inferenceStage: stageInferenceClass(stage),
+      reason: "Recording does not exist or was deleted",
+    });
+  }
+  return ok(undefined);
+}
+
 export function createSqliteQueueCoordinator(
   sql: SqlAdapter,
 ): SqliteQueueCoordinator {
@@ -669,11 +1147,16 @@ export function createSqliteQueueCoordinator(
         Number.isSafeInteger(initialEpoch) && initialEpoch >= 1
           ? initialEpoch
           : 1;
-      const seed = await sql.run(
-        `INSERT INTO queue_meta (id, hub_epoch, next_fencing_token) VALUES (1, ?, 1) ON CONFLICT(id) DO NOTHING`,
-        [epoch],
-      );
-      return seed.ok ? ok(undefined) : seed;
+      return sql.transaction<void, QueueCoordinatorError>(async (tx) => {
+        const colRes = await ensureQueueDeletedColumnTx(tx);
+        if (!colRes.ok) return colRes;
+        const seed = await tx.run(
+          `INSERT INTO queue_meta (id, hub_epoch, next_fencing_token) VALUES (1, ?, 1) ON CONFLICT(id) DO NOTHING`,
+          [epoch],
+        );
+        if (!seed.ok) return seed;
+        return reconcileAllQueuedRecordingsWithVaultTx(tx);
+      });
     },
 
     async getState(): Promise<Result<QueueState, QueueCoordinatorError>> {
@@ -695,6 +1178,20 @@ export function createSqliteQueueCoordinator(
       const payloadJson = serializeStageJobInput(sanitized.value);
 
       return sql.transaction<QueueState, QueueCoordinatorError>(async (tx) => {
+        const vaultStatus = await reconcileRecordingWithVaultTx(
+          tx,
+          input.recordingId,
+        );
+        if (!vaultStatus.ok) return vaultStatus;
+        if (vaultStatus.value === "deleted") {
+          return err({
+            kind: "policy-violation",
+            jobId: input.jobId,
+            stage: input.stage,
+            inferenceStage: stageInferenceClass(input.stage),
+            reason: "Recording does not exist or was deleted",
+          });
+        }
         const loaded = await loadStateWithExecutor(tx);
         if (!loaded.ok) return loaded;
         const next = enqueueJob(loaded.value, input);
@@ -712,6 +1209,7 @@ export function createSqliteQueueCoordinator(
             tx,
             job.recordingId,
             policyRecord,
+            false,
           );
           if (!policySaved.ok) return policySaved;
         }
@@ -747,6 +1245,8 @@ export function createSqliteQueueCoordinator(
     ): Promise<Result<JobLease | undefined, QueueCoordinatorError>> {
       return sql.transaction<JobLease | undefined, QueueCoordinatorError>(
         async (tx) => {
+          const synced = await reconcileAllQueuedRecordingsWithVaultTx(tx);
+          if (!synced.ok) return synced;
           const loaded = await loadStateWithExecutor(tx);
           if (!loaded.ok) return loaded;
           const leased = leaseNextJob(loaded.value, worker, nowMs);
@@ -776,6 +1276,8 @@ export function createSqliteQueueCoordinator(
       nowMs: number,
     ): Promise<Result<void, QueueCoordinatorError>> {
       return sql.transaction<void, QueueCoordinatorError>(async (tx) => {
+        const reconciled = await reconcileJobRecordingWithVaultTx(tx, jobId);
+        if (!reconciled.ok) return reconciled;
         const loaded = await loadStateWithExecutor(tx);
         if (!loaded.ok) return loaded;
         const next = heartbeatLease(
@@ -803,6 +1305,8 @@ export function createSqliteQueueCoordinator(
       nowMs: number,
     ): Promise<Result<void, QueueCoordinatorError>> {
       return sql.transaction<void, QueueCoordinatorError>(async (tx) => {
+        const reconciled = await reconcileJobRecordingWithVaultTx(tx, jobId);
+        if (!reconciled.ok) return reconciled;
         const loaded = await loadStateWithExecutor(tx);
         if (!loaded.ok) return loaded;
         const auth = assertLeaseAuthorizedForDispatch(
@@ -826,6 +1330,8 @@ export function createSqliteQueueCoordinator(
     ): Promise<Result<StageJobInput, QueueCoordinatorError>> {
       return sql.transaction<StageJobInput, QueueCoordinatorError>(
         async (tx) => {
+          const reconciled = await reconcileJobRecordingWithVaultTx(tx, jobId);
+          if (!reconciled.ok) return reconciled;
           const loaded = await loadStateWithExecutor(tx);
           if (!loaded.ok) return loaded;
           const auth = assertLeaseAuthorizedForDispatch(
@@ -885,6 +1391,8 @@ export function createSqliteQueueCoordinator(
         { readonly artefactRevision: number },
         QueueCoordinatorError
       >(async (tx) => {
+        const reconciled = await reconcileJobRecordingWithVaultTx(tx, jobId);
+        if (!reconciled.ok) return reconciled;
         const loaded = await loadStateWithExecutor(tx);
         if (!loaded.ok) return loaded;
 
@@ -1039,6 +1547,8 @@ export function createSqliteQueueCoordinator(
       enqueuedAtMs: number,
     ): Promise<Result<QueueState, QueueCoordinatorError>> {
       return sql.transaction<QueueState, QueueCoordinatorError>(async (tx) => {
+        const reconciled = await reconcileJobRecordingWithVaultTx(tx, jobId);
+        if (!reconciled.ok) return reconciled;
         const loaded = await loadStateWithExecutor(tx);
         if (!loaded.ok) return loaded;
         const next = requeueJobForNewRevision(
@@ -1080,7 +1590,27 @@ export function createSqliteQueueCoordinator(
       recordingId: string,
       policy: RecordingPolicy,
     ): Promise<Result<QueueState, QueueCoordinatorError>> {
+      if (recordingId.trim().length === 0) {
+        return err({ kind: "invalid-job-input", field: "recordingId" });
+      }
+      if (!parseRecordingPolicy(policy).ok) {
+        return err({ kind: "invalid-job-input", field: "policy" });
+      }
       return sql.transaction<QueueState, QueueCoordinatorError>(async (tx) => {
+        const vaultStatus = await reconcileRecordingWithVaultTx(
+          tx,
+          recordingId,
+        );
+        if (!vaultStatus.ok) return vaultStatus;
+        if (vaultStatus.value === "deleted") {
+          return err({
+            kind: "policy-violation",
+            jobId: recordingId,
+            stage: "Minutes",
+            inferenceStage: "text",
+            reason: "Recording does not exist or was deleted",
+          });
+        }
         const loaded = await loadStateWithExecutor(tx);
         if (!loaded.ok) return loaded;
         const nextRes = applyRecordingPolicy(loaded.value, recordingId, policy);
@@ -1092,8 +1622,43 @@ export function createSqliteQueueCoordinator(
             tx,
             recordingId,
             record,
+            false,
           );
           if (!savedPolicy.ok) return savedPolicy;
+
+          if (vaultStatus.value === "live") {
+            const recRowRes = await tx.get(
+              `SELECT updated_at_ms FROM recordings WHERE recording_id = ?`,
+              [recordingId],
+            );
+            if (!recRowRes.ok) return recRowRes;
+            if (recRowRes.value !== undefined) {
+              const currentUpdatedAt =
+                readNumber(recRowRes.value, "updated_at_ms") ?? 0;
+              const nextUpdatedAt = Math.min(
+                Number.MAX_SAFE_INTEGER,
+                Math.max(currentUpdatedAt, Math.trunc(Date.now())),
+              );
+              const updatedRec = await tx.run(
+                `UPDATE recordings
+                 SET audio_inference_policy = ?,
+                     text_inference_policy = ?,
+                     mcp_visibility = ?,
+                     policy_version = ?,
+                     updated_at_ms = ?
+                 WHERE recording_id = ?`,
+                [
+                  record.policy.inference.audio,
+                  record.policy.inference.text,
+                  record.policy.visibility,
+                  record.policyVersion,
+                  nextUpdatedAt,
+                  recordingId,
+                ],
+              );
+              if (!updatedRec.ok) return updatedRec;
+            }
+          }
         }
         for (const jobId of next.jobOrder) {
           const before = getQueueJob(loaded.value, jobId);

@@ -14,6 +14,7 @@ import {
   deriveDeviceId,
   parseDeviceId,
   parseEd25519PublicKeyHex,
+  type DeviceId,
   type DeviceRecord,
   type PairedDevice,
   type RevokedDevice,
@@ -23,14 +24,26 @@ import {
   parseRecordingPolicy,
   type RecordingPolicy,
 } from "../policy/index";
+import {
+  revokeDeletedRecordingInQueueTx,
+  syncRecordingPolicyInQueueTx,
+} from "../queue/sqlite";
 import { err, ok, type Result } from "../result";
 import { buildFts5Query, normalizeSearchText } from "../search/index";
 import {
+  applySyncOps,
   canonicalizeOpIdSet,
+  compareHlc,
+  createHlc,
+  emptySyncLogState,
+  makeOpId,
   parseSyncOp,
   parseSyncOpJson,
+  receiveHlc,
   serializeSyncOp,
   splitOpId,
+  tickHlc,
+  type HlcStamp,
   type OpId,
   type SyncOp,
 } from "../sync/index";
@@ -101,6 +114,12 @@ export type CreateRecordingInput = {
 export type UpdateRecordingPolicyInput = {
   readonly expectedPolicyVersion: number;
   readonly updatedAtMs: number;
+};
+
+export type DeleteRecordingOptions = {
+  readonly actorDeviceId?: DeviceId;
+  readonly deviceId?: DeviceId;
+  readonly deletedAtMs?: number;
 };
 
 export type AttachTrackInput = {
@@ -233,6 +252,7 @@ export type VaultRepository = {
   >;
   readonly deleteRecording: (
     recordingId: string,
+    options?: DeleteRecordingOptions,
   ) => Promise<Result<void, VaultRepositoryError>>;
   readonly updateRecordingPolicy: (
     recordingId: string,
@@ -289,11 +309,157 @@ export type VaultRepository = {
   readonly runRestoreTransaction: <A, E>(
     fn: (ctx: VaultRestoreContext) => Promise<Result<A, E>>,
   ) => Promise<Result<A, RestoreTransactionError<E>>>;
+  readonly getOrCreateLocalActorId: () => Promise<
+    Result<DeviceId, VaultRepositoryError>
+  >;
+  readonly importPlaudRecording: (
+    input: ImportPlaudRecordingInput,
+  ) => Promise<Result<ImportPlaudRecordingResult, VaultRepositoryError>>;
+};
+
+export type ImportPlaudRecordingInput = {
+  readonly blob: BlobVerified;
+  readonly title: string;
+  readonly durationMs: number;
+  readonly importedAtMs: number;
+  readonly actorDeviceId?: DeviceId;
+};
+
+export type ImportPlaudRecordingResult = {
+  readonly recording: RecordingRecord;
+  readonly newlyCreated: boolean;
 };
 
 export type VaultRepositoryOptions = {
   readonly hash?: CryptoHashAdapter;
+  readonly actorDeviceId?: DeviceId;
 };
+
+let fallbackActorCounter = 0;
+
+function generateLocalActorDeviceId(): Result<DeviceId, VaultRepositoryError> {
+  let hex: string | undefined;
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj !== undefined && typeof cryptoObj.randomUUID === "function") {
+    hex = cryptoObj.randomUUID().replaceAll("-", "").toLowerCase();
+  } else if (
+    cryptoObj !== undefined &&
+    typeof cryptoObj.getRandomValues === "function"
+  ) {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  } else {
+    fallbackActorCounter += 1;
+    const nowHex = Date.now().toString(16).padStart(12, "0").slice(-12);
+    const seqHex = fallbackActorCounter.toString(16).padStart(8, "0").slice(-8);
+    const randHex = Math.floor(Math.random() * 0xffffffffffff)
+      .toString(16)
+      .padStart(12, "0")
+      .slice(-12);
+    hex = `${nowHex}${seqHex}${randHex}`;
+  }
+  const parsed = parseDeviceId(`dev_${hex}`);
+  if (!parsed.ok) {
+    return err({
+      kind: "invalid-device",
+      message: "Failed to generate valid local actor DeviceId",
+    });
+  }
+  return parsed;
+}
+
+async function resolveLocalActorDeviceIdTx(
+  tx: SqlExecutor,
+  overrideDeviceId: DeviceId | undefined,
+  repoActorDeviceId: DeviceId | undefined,
+): Promise<Result<DeviceId, VaultRepositoryError>> {
+  const explicit = overrideDeviceId ?? repoActorDeviceId;
+  if (explicit !== undefined) {
+    const parsed = parseDeviceId(explicit);
+    if (!parsed.ok) {
+      return err({
+        kind: "invalid-device",
+        message: "actorDeviceId must be a valid DeviceId",
+      });
+    }
+    return parsed;
+  }
+
+  const ensured = await tx.exec(
+    `CREATE TABLE IF NOT EXISTS vault_local_identity (
+       singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+       actor_device_id TEXT NOT NULL CHECK(typeof(actor_device_id) = 'text' AND length(actor_device_id) = 36)
+     );`,
+  );
+  if (!ensured.ok) return ensured;
+
+  const existingRow = await tx.get(
+    `SELECT actor_device_id FROM vault_local_identity WHERE singleton = 1`,
+  );
+  if (!existingRow.ok) return existingRow;
+  if (existingRow.value !== undefined) {
+    const existingParsed = parseDeviceId(existingRow.value["actor_device_id"]);
+    if (!existingParsed.ok) {
+      return err({
+        kind: "corrupt-row",
+        message: "Invalid actor_device_id in vault_local_identity",
+      });
+    }
+    return existingParsed;
+  }
+
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const candidateRes = generateLocalActorDeviceId();
+    if (!candidateRes.ok) return candidateRes;
+    const candidate = candidateRes.value;
+
+    const collisionDev = await tx.get(
+      `SELECT 1 AS hit FROM devices WHERE device_id = ? LIMIT 1`,
+      [candidate],
+    );
+    if (!collisionDev.ok) return collisionDev;
+    if (collisionDev.value !== undefined) continue;
+
+    const collisionOp = await tx.get(
+      `SELECT 1 AS hit FROM sync_ops WHERE device_id = ? LIMIT 1`,
+      [candidate],
+    );
+    if (!collisionOp.ok) return collisionOp;
+    if (collisionOp.value !== undefined) continue;
+
+    const ins = await tx.run(
+      `INSERT INTO vault_local_identity (singleton, actor_device_id)
+       VALUES (1, ?)
+       ON CONFLICT(singleton) DO NOTHING`,
+      [candidate],
+    );
+    if (!ins.ok) return ins;
+
+    const stored = await tx.get(
+      `SELECT actor_device_id FROM vault_local_identity WHERE singleton = 1`,
+    );
+    if (!stored.ok) return stored;
+    const storedParsed =
+      stored.value !== undefined
+        ? parseDeviceId(stored.value["actor_device_id"])
+        : undefined;
+    if (storedParsed !== undefined && storedParsed.ok) {
+      return storedParsed;
+    }
+    return err({
+      kind: "corrupt-row",
+      message: "Failed to persist local actor identity",
+    });
+  }
+
+  return err({
+    kind: "conflict",
+    entity: "vault_local_identity",
+    id: "singleton",
+    message: "Failed to allocate unique local actor identity",
+  });
+}
 
 const webCryptoHash: CryptoHashAdapter = {
   async sha256Hex(chunks: readonly Uint8Array[]): Promise<string> {
@@ -1245,6 +1411,7 @@ export function createVaultRepository(
   options?: VaultRepositoryOptions,
 ): VaultRepository {
   const hash = options?.hash ?? webCryptoHash;
+  const repoActorDeviceId = options?.actorDeviceId;
 
   return {
     get lockScopeKey(): string {
@@ -1632,16 +1799,146 @@ export function createVaultRepository(
 
     async deleteRecording(
       recordingId: string,
+      options?: DeleteRecordingOptions,
     ): Promise<Result<void, VaultRepositoryError>> {
-      const res = await sql.run(
-        `DELETE FROM recordings WHERE recording_id = ?`,
-        [recordingId],
-      );
-      if (!res.ok) return res;
-      if (res.value.changes === 0) {
-        return err({ kind: "not-found", entity: "recording", id: recordingId });
+      const requestedActor = options?.actorDeviceId ?? options?.deviceId;
+      if (requestedActor !== undefined && !parseDeviceId(requestedActor).ok) {
+        return err({
+          kind: "invalid-device",
+          message: "actorDeviceId must be a valid DeviceId",
+        });
       }
-      return ok(undefined);
+      if (
+        options?.deletedAtMs !== undefined &&
+        (!Number.isSafeInteger(options.deletedAtMs) || options.deletedAtMs < 0)
+      ) {
+        return err({
+          kind: "invalid-recording",
+          message: "deletedAtMs must be a non-negative safe integer",
+        });
+      }
+      const deletedAtMs = options?.deletedAtMs ?? Date.now();
+      return sql.transaction<void, VaultRepositoryError>(async (tx) => {
+        const res = await tx.run(
+          `DELETE FROM recordings WHERE recording_id = ?`,
+          [recordingId],
+        );
+        if (!res.ok) return res;
+        if (res.value.changes === 0) {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        const queueRevoke = await revokeDeletedRecordingInQueueTx(
+          tx,
+          recordingId,
+        );
+        if (!queueRevoke.ok) {
+          return queueRevoke.error.kind === "sql-error"
+            ? err(queueRevoke.error)
+            : err({
+                kind: "corrupt-row",
+                message: `Failed to revoke queue state for deleted recording: ${queueRevoke.error.kind}`,
+              });
+        }
+
+        const actorRes = await resolveLocalActorDeviceIdTx(
+          tx,
+          requestedActor,
+          repoActorDeviceId,
+        );
+        if (!actorRes.ok) return actorRes;
+        const actorDeviceId = actorRes.value;
+
+        const existingOpsRes = await readSyncOpsQuery(tx);
+        if (!existingOpsRes.ok) return existingOpsRes;
+        const existingOps = existingOpsRes.value;
+
+        let maxSeq = 0;
+        let maxHlc: HlcStamp | undefined;
+        for (const op of existingOps) {
+          const parts = splitOpId(op.opId);
+          if (parts.deviceId === actorDeviceId && parts.seq > maxSeq) {
+            maxSeq = parts.seq;
+          }
+          if (maxHlc === undefined || compareHlc(op.hlc, maxHlc) > 0) {
+            maxHlc = op.hlc;
+          }
+        }
+        if (maxSeq >= Number.MAX_SAFE_INTEGER) {
+          return err({
+            kind: "conflict",
+            entity: "sync_op",
+            id: actorDeviceId,
+            message: "Sync operation sequence overflow",
+          });
+        }
+
+        const opIdRes = makeOpId(actorDeviceId, maxSeq + 1);
+        if (!opIdRes.ok) {
+          return err({
+            kind: "invalid-sync-op",
+            message: `Invalid tombstone opId: ${opIdRes.error.kind}`,
+          });
+        }
+
+        let tombstoneHlc: HlcStamp;
+        if (maxHlc !== undefined) {
+          const zeroLocal = createHlc(actorDeviceId, 0, 0);
+          if (!zeroLocal.ok) {
+            return err({
+              kind: "invalid-sync-op",
+              message: "Failed to create base HLC stamp",
+            });
+          }
+          const nextHlc = receiveHlc(zeroLocal.value, maxHlc, deletedAtMs);
+          if (!nextHlc.ok) {
+            return err({
+              kind: "invalid-sync-op",
+              message: `Failed to advance HLC stamp: ${nextHlc.error.kind}`,
+            });
+          }
+          tombstoneHlc = nextHlc.value;
+        } else {
+          const initHlc = createHlc(actorDeviceId, deletedAtMs, 0);
+          if (!initHlc.ok) {
+            return err({
+              kind: "invalid-sync-op",
+              message: `Failed to initialize HLC stamp: ${initHlc.error.kind}`,
+            });
+          }
+          tombstoneHlc = initHlc.value;
+        }
+
+        const replayed = applySyncOps(emptySyncLogState(), existingOps);
+        const recApplied = Array.from(replayed.appliedOps.values()).filter(
+          (op) => op.recordingId === recordingId,
+        );
+        const referencedDeps = new Set<OpId>();
+        for (const op of recApplied) {
+          for (const dep of op.deps) {
+            referencedDeps.add(dep);
+          }
+        }
+        const deps = canonicalizeOpIdSet(
+          recApplied
+            .filter((op) => !referencedDeps.has(op.opId))
+            .map((op) => op.opId),
+        );
+
+        const tombstoneOp: SyncOp = {
+          kind: "DeleteRecording",
+          opId: opIdRes.value,
+          hlc: tombstoneHlc,
+          deps,
+          recordingId,
+        };
+        const insertedOp = await insertSyncOpRow(tx, tombstoneOp);
+        if (!insertedOp.ok) return insertedOp;
+        return ok(undefined);
+      });
     },
 
     async updateRecordingPolicy(
@@ -1751,6 +2048,20 @@ export function createVaultRepository(
             id: recordingId,
             message: "Concurrent policy update conflict",
           });
+        }
+        const queueSync = await syncRecordingPolicyInQueueTx(
+          tx,
+          recordingId,
+          policy,
+          nextVersion,
+        );
+        if (!queueSync.ok) {
+          return queueSync.error.kind === "sql-error"
+            ? err(queueSync.error)
+            : err({
+                kind: "corrupt-row",
+                message: `Failed to sync queue recording policy: ${queueSync.error.kind}`,
+              });
         }
         return ok({ policyVersion: nextVersion });
       });
@@ -2181,6 +2492,329 @@ export function createVaultRepository(
         return err(res.error);
       }
       return err({ kind: "sql-error", error: res.error });
+    },
+
+    async getOrCreateLocalActorId(): Promise<
+      Result<DeviceId, VaultRepositoryError>
+    > {
+      return sql.transaction<DeviceId, VaultRepositoryError>(async (tx) =>
+        resolveLocalActorDeviceIdTx(tx, undefined, repoActorDeviceId),
+      );
+    },
+
+    async importPlaudRecording(
+      input: ImportPlaudRecordingInput,
+    ): Promise<Result<ImportPlaudRecordingResult, VaultRepositoryError>> {
+      const validBlob = validateBlobInput(input.blob, input.importedAtMs);
+      if (!validBlob.ok) return validBlob;
+      if (
+        input.actorDeviceId !== undefined &&
+        !parseDeviceId(input.actorDeviceId).ok
+      ) {
+        return err({
+          kind: "invalid-device",
+          message: "actorDeviceId must be a valid DeviceId",
+        });
+      }
+      const baseRecordingId = `plaud_${input.blob.blobId.slice(0, 16)}`;
+      const validRec = validateRecordingFields({
+        recordingId: baseRecordingId,
+        source: "plaud_note",
+        policy: DEFAULT_RECORDING_POLICY,
+        policyVersion: 1,
+        durationMs: input.durationMs,
+        createdAtMs: input.importedAtMs,
+        updatedAtMs: input.importedAtMs,
+      });
+      if (!validRec.ok) return validRec;
+
+      const reimportPrefix = `${baseRecordingId}-reimport-`;
+      const isFamilyId = (id: string): boolean =>
+        id === baseRecordingId || id.startsWith(reimportPrefix);
+
+      return sql.transaction<ImportPlaudRecordingResult, VaultRepositoryError>(
+        async (tx) => {
+          const existingBlob = await tx.get(
+            `SELECT status FROM blobs WHERE blob_id = ?`,
+            [input.blob.blobId],
+          );
+          if (!existingBlob.ok) return existingBlob;
+          if (existingBlob.value !== undefined) {
+            if (existingBlob.value["status"] === "Quarantined") {
+              return err({
+                kind: "quarantined-blob",
+                blobId: input.blob.blobId,
+              });
+            }
+          } else {
+            const insBlob = await tx.run(
+              `INSERT INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
+               VALUES (?, 'Verified', ?, ?, 'ogg_opus_48k', ?)`,
+              [
+                input.blob.blobId,
+                input.blob.byteLength,
+                input.blob.relativePath,
+                input.importedAtMs,
+              ],
+            );
+            if (!insBlob.ok) return insBlob;
+          }
+
+          const existingOpsRes = await readSyncOpsQuery(tx);
+          if (!existingOpsRes.ok) return existingOpsRes;
+          const existingOps = existingOpsRes.value;
+
+          const tombstonedIds = new Set<string>();
+          for (const op of existingOps) {
+            if (op.kind === "DeleteRecording" && isFamilyId(op.recordingId)) {
+              tombstonedIds.add(op.recordingId);
+            }
+          }
+
+          const liveMatchRows = await tx.all(
+            `SELECT r.recording_id
+             FROM recordings r
+             INNER JOIN recording_tracks t ON t.recording_id = r.recording_id
+             WHERE t.track_role = 'plaud_mixed'
+               AND t.blob_id = ?
+             ORDER BY r.created_at_ms DESC, r.recording_id DESC`,
+            [input.blob.blobId],
+          );
+          if (!liveMatchRows.ok) return liveMatchRows;
+
+          let liveRecordingId: string | undefined;
+          for (const row of liveMatchRows.value) {
+            const candidate = readString(row, "recording_id");
+            if (
+              candidate !== undefined &&
+              isFamilyId(candidate) &&
+              !tombstonedIds.has(candidate)
+            ) {
+              liveRecordingId = candidate;
+              break;
+            }
+          }
+
+          if (liveRecordingId !== undefined) {
+            const promoteLive = await tx.run(
+              `UPDATE blobs SET status = 'Referenced' WHERE blob_id = ? AND status = 'Verified'`,
+              [input.blob.blobId],
+            );
+            if (!promoteLive.ok) return promoteLive;
+
+            const recRowRes = await tx.get(
+              `SELECT recording_id, title, source,
+                      audio_inference_policy, text_inference_policy, mcp_visibility,
+                      policy_version, duration_ms, created_at_ms, updated_at_ms
+               FROM recordings WHERE recording_id = ?`,
+              [liveRecordingId],
+            );
+            if (!recRowRes.ok) return recRowRes;
+            if (recRowRes.value === undefined) {
+              return err({
+                kind: "not-found",
+                entity: "recording",
+                id: liveRecordingId,
+              });
+            }
+            const trackRowsRes = await tx.all(
+              `SELECT recording_id, track_role, blob_id, waveform_peaks_json
+               FROM recording_tracks WHERE recording_id = ? ORDER BY track_role ASC`,
+              [liveRecordingId],
+            );
+            if (!trackRowsRes.ok) return trackRowsRes;
+            const tracks: RecordingTrack[] = [];
+            for (const trackRow of trackRowsRes.value) {
+              const decoded = decodeTrackRow(trackRow);
+              if (!decoded.ok) return decoded;
+              tracks.push(decoded.value);
+            }
+            const decodedRec = decodeRecordingRow(recRowRes.value, tracks);
+            if (!decodedRec.ok) return decodedRec;
+            return ok({ recording: decodedRec.value, newlyCreated: false });
+          }
+
+          const existingRecRows = await tx.all(
+            `SELECT recording_id FROM recordings`,
+          );
+          if (!existingRecRows.ok) return existingRecRows;
+          const occupied = new Set<string>(tombstonedIds);
+          for (const row of existingRecRows.value) {
+            const id = readString(row, "recording_id");
+            if (id !== undefined && isFamilyId(id)) {
+              occupied.add(id);
+            }
+          }
+
+          let recordingId = baseRecordingId;
+          if (occupied.has(recordingId)) {
+            let suffix = 2;
+            while (occupied.has(`${reimportPrefix}${suffix}`)) {
+              suffix += 1;
+            }
+            recordingId = `${reimportPrefix}${suffix}`;
+          }
+
+          const insRec = await tx.run(
+            `INSERT INTO recordings (
+               recording_id, title, source,
+               audio_inference_policy, text_inference_policy, mcp_visibility,
+               policy_version, duration_ms, created_at_ms, updated_at_ms
+             ) VALUES (?, ?, 'plaud_note', ?, ?, ?, 1, ?, ?, ?)`,
+            [
+              recordingId,
+              input.title,
+              DEFAULT_RECORDING_POLICY.inference.audio,
+              DEFAULT_RECORDING_POLICY.inference.text,
+              DEFAULT_RECORDING_POLICY.visibility,
+              input.durationMs,
+              input.importedAtMs,
+              input.importedAtMs,
+            ],
+          );
+          if (!insRec.ok) return insRec;
+
+          const insTrack = await tx.run(
+            `INSERT INTO recording_tracks (recording_id, track_role, blob_id, waveform_peaks_json)
+             VALUES (?, 'plaud_mixed', ?, NULL)`,
+            [recordingId, input.blob.blobId],
+          );
+          if (!insTrack.ok) return insTrack;
+
+          const promoteRes = await tx.run(
+            `UPDATE blobs SET status = 'Referenced' WHERE blob_id = ? AND status = 'Verified'`,
+            [input.blob.blobId],
+          );
+          if (!promoteRes.ok) return promoteRes;
+
+          const actorRes = await resolveLocalActorDeviceIdTx(
+            tx,
+            input.actorDeviceId,
+            repoActorDeviceId,
+          );
+          if (!actorRes.ok) return actorRes;
+          const actorDeviceId = actorRes.value;
+
+          let maxSeq = 0;
+          let maxHlc: HlcStamp | undefined;
+          for (const op of existingOps) {
+            const parts = splitOpId(op.opId);
+            if (parts.deviceId === actorDeviceId && parts.seq > maxSeq) {
+              maxSeq = parts.seq;
+            }
+            if (maxHlc === undefined || compareHlc(op.hlc, maxHlc) > 0) {
+              maxHlc = op.hlc;
+            }
+          }
+          if (maxSeq >= Number.MAX_SAFE_INTEGER - 1) {
+            return err({
+              kind: "conflict",
+              entity: "sync_op",
+              id: actorDeviceId,
+              message: "Sync operation sequence overflow",
+            });
+          }
+
+          const createOpIdRes = makeOpId(actorDeviceId, maxSeq + 1);
+          const attachOpIdRes = makeOpId(actorDeviceId, maxSeq + 2);
+          if (!createOpIdRes.ok || !attachOpIdRes.ok) {
+            return err({
+              kind: "invalid-sync-op",
+              message: "Failed to allocate Plaud import sync op identifiers",
+            });
+          }
+
+          let createStamp: HlcStamp;
+          if (maxHlc !== undefined) {
+            const zeroLocal = createHlc(actorDeviceId, 0, 0);
+            if (!zeroLocal.ok) {
+              return err({
+                kind: "invalid-sync-op",
+                message: "Failed to create base HLC stamp",
+              });
+            }
+            const nextHlc = receiveHlc(
+              zeroLocal.value,
+              maxHlc,
+              input.importedAtMs,
+            );
+            if (!nextHlc.ok) {
+              return err({
+                kind: "invalid-sync-op",
+                message: `Failed to advance HLC stamp: ${nextHlc.error.kind}`,
+              });
+            }
+            createStamp = nextHlc.value;
+          } else {
+            const initHlc = createHlc(actorDeviceId, input.importedAtMs, 0);
+            if (!initHlc.ok) {
+              return err({
+                kind: "invalid-sync-op",
+                message: `Failed to initialize HLC stamp: ${initHlc.error.kind}`,
+              });
+            }
+            createStamp = initHlc.value;
+          }
+
+          const attachHlcRes = tickHlc(createStamp, input.importedAtMs);
+          if (!attachHlcRes.ok) {
+            return err({
+              kind: "invalid-sync-op",
+              message: `Failed to tick HLC stamp: ${attachHlcRes.error.kind}`,
+            });
+          }
+
+          const createOp: SyncOp = {
+            kind: "CreateRecording",
+            opId: createOpIdRes.value,
+            hlc: createStamp,
+            deps: [],
+            recordingId,
+            title: input.title,
+            source: "plaud_note",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: input.durationMs,
+            createdAtMs: input.importedAtMs,
+          };
+          const attachOp: SyncOp = {
+            kind: "AttachTrack",
+            opId: attachOpIdRes.value,
+            hlc: attachHlcRes.value,
+            deps: [createOpIdRes.value],
+            recordingId,
+            trackRole: "plaud_mixed",
+            blobId: input.blob.blobId,
+            waveformPeaks: undefined,
+          };
+
+          const insCreateOp = await insertSyncOpRow(tx, createOp);
+          if (!insCreateOp.ok) return insCreateOp;
+          const insAttachOp = await insertSyncOpRow(tx, attachOp);
+          if (!insAttachOp.ok) return insAttachOp;
+
+          return ok({
+            recording: {
+              recordingId,
+              title: input.title,
+              source: "plaud_note",
+              policy: DEFAULT_RECORDING_POLICY,
+              policyVersion: 1,
+              durationMs: input.durationMs,
+              createdAtMs: input.importedAtMs,
+              updatedAtMs: input.importedAtMs,
+              tracks: [
+                {
+                  recordingId,
+                  trackRole: "plaud_mixed",
+                  blobId: input.blob.blobId,
+                  waveformPeaks: undefined,
+                },
+              ],
+            },
+            newlyCreated: true,
+          });
+        },
+      );
     },
   };
 }

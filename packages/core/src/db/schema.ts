@@ -83,6 +83,7 @@ export type SqlAdapter = SqlExecutor & {
 };
 
 export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
+  "PRAGMA busy_timeout = 5000;",
   "PRAGMA journal_mode = WAL;",
   "PRAGMA synchronous = FULL;",
   "PRAGMA foreign_keys = ON;",
@@ -271,4 +272,8 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
   );`,
   `CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc
     ON sync_ops(hlc_wall_ms, hlc_counter, hlc_device_id, device_id, seq);`,
+  `CREATE TABLE IF NOT EXISTS vault_local_identity (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    actor_device_id TEXT NOT NULL CHECK(typeof(actor_device_id) = 'text' AND length(actor_device_id) = 36)
+  );`,
 ];

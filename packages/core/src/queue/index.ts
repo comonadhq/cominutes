@@ -80,6 +80,8 @@ export {
   QUEUE_SCHEMA_STATEMENTS,
   createSqliteQueueCoordinator,
   createSqliteQueueStore,
+  revokeDeletedRecordingInQueueTx,
+  syncRecordingPolicyInQueueTx,
   type SqliteQueueCoordinator,
   type SqliteQueueStore,
   type SqliteQueueStoreError,

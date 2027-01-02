@@ -12,6 +12,7 @@ import {
   canMode1McpServe,
   evaluateCloudWorkerEligibility,
   parseRecordingPolicy,
+  recordingVisibility,
   type McpVisibility,
   type RecordingPolicy,
 } from "../src/index";
@@ -128,5 +129,19 @@ describe("orthogonal InferencePolicy and McpVisibility [control:policy-separatio
       }).ok,
     ).toBe(false);
     expect(parseRecordingPolicy(null).ok).toBe(false);
+  });
+
+  test("recordingVisibility returns exact visibility tier across all four tiers", () => {
+    for (const visibility of MCP_VISIBILITIES) {
+      for (const audio of STAGE_INFERENCE_POLICIES) {
+        for (const text of STAGE_INFERENCE_POLICIES) {
+          const policy: RecordingPolicy = {
+            inference: { audio, text },
+            visibility,
+          };
+          expect(recordingVisibility(policy)).toBe(visibility);
+        }
+      }
+    }
   });
 });
