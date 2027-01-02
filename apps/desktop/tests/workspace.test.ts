@@ -37,7 +37,10 @@ import {
   parseHttpByteRange,
   parseMediaBlobUrl,
 } from "../src/media-protocol";
-import { buildTranscriptLines } from "../src/renderer/view-models";
+import {
+  buildTranscriptLines,
+  minutesArtefactToDocument,
+} from "../src/renderer/view-models";
 import { createDesktopServices } from "../src/runtime-services";
 import {
   createDesktopTrayController,
@@ -4099,5 +4102,87 @@ describe("B04/S2 Desktop workspace IPC, scratchpad, media protocol, worker engin
       services.close();
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  test("minutesArtefactToDocument scopes action item completion IDs per recording and revision", () => {
+    const artefactA = {
+      recordingId: "capture:meeting-a",
+      revision: 1,
+      providerId: "local:ollama",
+      modelId: "qwen2.5:14b",
+      locality: "local" as const,
+      generatedAtMs: 1_760_600_000_000,
+      summary: "Meeting A summary",
+      decisions: [
+        {
+          text: "Decision A",
+          citation: {
+            recordingId: "capture:meeting-a",
+            segmentId: "seg-a-0",
+            trackRole: "local_mic" as const,
+            startMs: 0,
+            endMs: 1_000,
+            quote: "Decision A",
+          },
+        },
+      ],
+      actionItems: [
+        {
+          owner: "Vault Owner",
+          text: "Ship A",
+          citation: {
+            recordingId: "capture:meeting-a",
+            segmentId: "seg-a-0",
+            trackRole: "local_mic" as const,
+            startMs: 0,
+            endMs: 1_000,
+            quote: "Ship A",
+          },
+        },
+      ],
+      topics: [
+        {
+          title: "Topic A",
+          summary: "Summary A",
+          citations: [
+            {
+              recordingId: "capture:meeting-a",
+              segmentId: "seg-a-0",
+              trackRole: "local_mic" as const,
+              startMs: 0,
+              endMs: 1_000,
+              quote: "Topic A",
+            },
+          ],
+        },
+      ],
+      citations: [],
+      scratchpadIncluded: false,
+    };
+    const artefactB = {
+      ...artefactA,
+      recordingId: "capture:meeting-b",
+      summary: "Meeting B summary",
+    };
+    const artefactARev2 = {
+      ...artefactA,
+      revision: 2,
+    };
+
+    const completed = new Set<string>(["capture%3Ameeting-a:act-1-0"]);
+    const docA = minutesArtefactToDocument(artefactA, "Meeting A", completed);
+    const docB = minutesArtefactToDocument(artefactB, "Meeting B", completed);
+    const docARev2 = minutesArtefactToDocument(
+      artefactARev2,
+      "Meeting A",
+      completed,
+    );
+
+    expect(docA.actionItems[0]?.id).toBe("capture%3Ameeting-a:act-1-0");
+    expect(docB.actionItems[0]?.id).toBe("capture%3Ameeting-b:act-1-0");
+    expect(docARev2.actionItems[0]?.id).toBe("capture%3Ameeting-a:act-2-0");
+    expect(docA.actionItems[0]?.completed).toBe(true);
+    expect(docB.actionItems[0]?.completed).toBe(false);
+    expect(docARev2.actionItems[0]?.completed).toBe(false);
   });
 });

@@ -2755,4 +2755,189 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("completing a Minutes action item stays scoped to its recording and revision when switching meetings", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-action-scope-"));
+    let clock = 1_760_520_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+      httpFetcher: async (request) => {
+        const bodyText =
+          typeof request.body === "string"
+            ? request.body
+            : new TextDecoder().decode(request.body);
+        const isBeta = bodyText.includes("Beta transcript line");
+        const recId = isBeta ? "rec-act-b" : "rec-act-a";
+        const segId = isBeta ? "seg-act-b" : "seg-act-a";
+        const quote = isBeta ? "Beta transcript line" : "Alpha transcript line";
+        const payload = JSON.stringify({
+          summary: isBeta ? "Beta summary" : "Alpha summary",
+          decisions: [],
+          actionItems: [
+            {
+              owner: "Vault Owner",
+              text: isBeta ? "Follow up on Beta" : "Follow up on Alpha",
+              citation: {
+                recordingId: recId,
+                segmentId: segId,
+                trackRole: "local_mic",
+                startMs: 0,
+                endMs: 2_000,
+                quote,
+              },
+            },
+          ],
+          topics: [],
+          citations: [
+            {
+              recordingId: recId,
+              segmentId: segId,
+              trackRole: "local_mic",
+              startMs: 0,
+              endMs: 2_000,
+              quote,
+            },
+          ],
+        });
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            message: { role: "assistant", content: payload },
+          }),
+        };
+      },
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-act-a",
+        title: "Meeting Alpha",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_520_002_000,
+      });
+      await services.vault.upsertTranscriptSegments("rec-act-a", [
+        {
+          segmentId: "seg-act-a",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 0,
+          endMs: 2_000,
+          text: "Alpha transcript line",
+          revision: 1,
+        },
+      ]);
+      await services.vault.createRecording({
+        recordingId: "rec-act-b",
+        title: "Meeting Beta",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_520_001_000,
+      });
+      await services.vault.upsertTranscriptSegments("rec-act-b", [
+        {
+          segmentId: "seg-act-b",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 0,
+          endMs: 2_000,
+          text: "Beta transcript line",
+          revision: 1,
+        },
+      ]);
+
+      const genA = await services.worker.generateMinutes({
+        recordingId: "rec-act-a",
+        textProviderId: "local:ollama",
+      });
+      const genB = await services.worker.generateMinutes({
+        recordingId: "rec-act-b",
+        textProviderId: "local:ollama",
+      });
+      expect(genA.ok).toBe(true);
+      expect(genB.ok).toBe(true);
+
+      const inProcess = createInProcessPreloadApi(services);
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("action-scope-root");
+        const getTitle = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Meeting title"]') ?? {},
+            "value",
+          );
+        const getFirstActionCheckbox = () =>
+          slot.container.querySelector(
+            'section[aria-label="Action items"] input[type="checkbox"]',
+          );
+        const openMeeting = async (title: string): Promise<void> => {
+          const btn = slot.container.querySelector(
+            `[aria-label="Open meeting ${title}"]`,
+          );
+          expect(btn).not.toBeNull();
+          await dom.flush(() => {
+            btn?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+          });
+        };
+
+        await slot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            getTitle() === "Meeting Alpha" && getFirstActionCheckbox() !== null,
+          "Meeting Alpha rev 1 action item rendered",
+        );
+
+        const alphaCheckbox = getFirstActionCheckbox();
+        expect(Reflect.get(alphaCheckbox ?? {}, "checked")).toBe(false);
+        await dom.flush(() => {
+          alphaCheckbox?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        expect(Reflect.get(getFirstActionCheckbox() ?? {}, "checked")).toBe(
+          true,
+        );
+
+        await openMeeting("Meeting Beta");
+        await dom.waitFor(
+          () =>
+            getTitle() === "Meeting Beta" &&
+            (slot.container.textContent ?? "").includes("Follow up on Beta"),
+          "switched to Meeting Beta rev 1",
+        );
+        expect(Reflect.get(getFirstActionCheckbox() ?? {}, "checked")).toBe(
+          false,
+        );
+
+        await openMeeting("Meeting Alpha");
+        await dom.waitFor(
+          () =>
+            getTitle() === "Meeting Alpha" &&
+            (slot.container.textContent ?? "").includes("Follow up on Alpha"),
+          "returned to Meeting Alpha rev 1",
+        );
+        expect(Reflect.get(getFirstActionCheckbox() ?? {}, "checked")).toBe(
+          true,
+        );
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

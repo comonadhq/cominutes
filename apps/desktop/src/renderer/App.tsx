@@ -1334,6 +1334,19 @@ export function DesktopApp({
       return;
     }
     setPendingDelete(false);
+    const deletedPrefix = `${encodeURIComponent(deletedId)}:`;
+    setCompletedActionIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (id.startsWith(deletedPrefix)) {
+          changed = true;
+        } else {
+          next.add(id);
+        }
+      }
+      return changed ? next : prev;
+    });
     setBanner({
       tone: "info",
       text: `Deleted "${activeDetail.title}" with causal tombstone and queue revocation.`,

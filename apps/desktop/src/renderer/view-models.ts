@@ -206,11 +206,12 @@ export function minutesArtefactToDocument(
   title: string,
   completedActionIds: ReadonlySet<string>,
 ): MinutesDocument {
+  const recordingScope = encodeURIComponent(artefact.recordingId);
   return {
     title: `${title} — Rev ${artefact.revision}`,
     summary: artefact.summary,
     decisions: artefact.decisions.map((decision, idx) => ({
-      id: `dec-${artefact.revision}-${idx}`,
+      id: `${recordingScope}:dec-${artefact.revision}-${idx}`,
       text: decision.text,
       citations: [
         {
@@ -221,7 +222,7 @@ export function minutesArtefactToDocument(
       ],
     })),
     actionItems: artefact.actionItems.map((item, idx) => {
-      const id = `act-${artefact.revision}-${idx}`;
+      const id = `${recordingScope}:act-${artefact.revision}-${idx}`;
       return {
         id,
         text:
@@ -240,7 +241,7 @@ export function minutesArtefactToDocument(
       };
     }),
     topics: artefact.topics.map((topic, idx) => ({
-      id: `top-${artefact.revision}-${idx}`,
+      id: `${recordingScope}:top-${artefact.revision}-${idx}`,
       heading: topic.title,
       summary: topic.summary,
       citations: topic.citations.map((citation) => ({
