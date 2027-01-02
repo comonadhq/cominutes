@@ -1,0 +1,1902 @@
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DEFAULT_RECORDING_POLICY,
+  ok,
+  parseRecordingSource,
+  type RecordingSource,
+} from "@cominutes/core";
+import {
+  MAX_CAPTURE_FLUSH_INTERVAL_MS,
+  buildHeaderOnlyOggOpus,
+  buildMultiplexedPlaudOggOpus,
+  buildSyntheticOggOpus,
+  computeOggCrc32,
+  createDesktopCaptureSupervisor,
+  createMacosCaptureProcessRunner,
+  createSyntheticTestCaptureRunner,
+  normalizePlaudOggBytes,
+  parseCaptureTelemetryLine,
+  recordingSourceForPlatform,
+  recoverNativeSegSessionDir,
+  serializeOggPage,
+  transitionCaptureState,
+  validateOpusPacketAndCountSamples,
+  verifyOggOpusBytes,
+  type CaptureProcessRunner,
+  type CaptureTelemetryEvent,
+  type DesktopPlatform,
+} from "../src/capture/index";
+import {
+  IPC_CHANNELS,
+  registerDesktopIpcHandlers,
+  type IpcMainLike,
+} from "../src/ipc";
+import { createDesktopCredentialStore } from "../src/credentials/index";
+import { createPlaudDesktopBridge } from "../src/plaud/index";
+import { bindStartupRecoveryTelemetry } from "../src/runtime-services";
+import { createTestVaultFixture } from "./helpers";
+
+const MACOS_CAPTURE_BIN = join(
+  import.meta.dir,
+  "..",
+  "native",
+  "macos-capture",
+  ".build",
+  "debug",
+  "macos-capture",
+);
+
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  return out;
+}
+
+function makeOpusHeadPacket(channels: 1 | 2): Uint8Array {
+  const pkt = new Uint8Array(19);
+  pkt.set(new TextEncoder().encode("OpusHead"), 0);
+  pkt[8] = 1;
+  pkt[9] = channels;
+  pkt[10] = 0x38;
+  pkt[11] = 0x01;
+  pkt[12] = 0x80;
+  pkt[13] = 0xbb;
+  pkt[18] = 0;
+  return pkt;
+}
+
+function makeOpusTagsPacket(): Uint8Array {
+  const vendor = new TextEncoder().encode("test");
+  const pkt = new Uint8Array(16 + vendor.byteLength);
+  pkt.set(new TextEncoder().encode("OpusTags"), 0);
+  pkt[8] = vendor.byteLength;
+  pkt.set(vendor, 12);
+  return pkt;
+}
+
+describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
+  test("verifies single-stream and RFC 3533 multiplexed Plaud Ogg Opus streams and enforces RFC 6716 / RFC 7845 checks", () => {
+    const valid = buildSyntheticOggOpus({
+      trackRole: "local_mic",
+      channelCount: 1,
+      frameCount: 50,
+    });
+    const parsed = verifyOggOpusBytes(valid);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.value.channelCount).toBe(1);
+    expect(parsed.value.inputSampleRate).toBe(48_000);
+    expect(parsed.value.trackRoleTag).toBe("local_mic");
+    expect(parsed.value.durationMs).toBe(1_000);
+    expect(parsed.value.hasEndOfStream).toBe(true);
+    expect(parsed.value.logicalStreamCount).toBe(1);
+    expect(parsed.value.audioPacketCount).toBe(51);
+
+    const headerOnly = buildHeaderOnlyOggOpus(1);
+    expect(verifyOggOpusBytes(headerOnly).ok).toBe(false);
+
+    const multiplexed = buildMultiplexedPlaudOggOpus({ frameCount: 75 });
+    const muxRes = verifyOggOpusBytes(multiplexed);
+    expect(muxRes.ok).toBe(true);
+    if (!muxRes.ok) return;
+    expect(muxRes.value.logicalStreamCount).toBe(2);
+    expect(muxRes.value.audioPageCount).toBe(2);
+    expect(muxRes.value.audioPacketCount).toBe(76);
+    expect(muxRes.value.durationMs).toBe(1_500);
+    expect(muxRes.value.trackRoleTag).toBe("plaud_mixed");
+
+    const validPlusHeaderOnlySecondOpus = concatBytes([
+      valid,
+      buildHeaderOnlyOggOpus(1, 0x9999_0002),
+    ]);
+    expect(verifyOggOpusBytes(validPlusHeaderOnlySecondOpus).ok).toBe(false);
+
+    const truncatedNoEos = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x6001,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x6001,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x6001,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(truncatedNoEos).ok).toBe(false);
+
+    expect(validateOpusPacketAndCountSamples(new Uint8Array([0xfa])).ok).toBe(
+      false,
+    );
+    expect(validateOpusPacketAndCountSamples(new Uint8Array([0xfb])).ok).toBe(
+      false,
+    );
+
+    const invalidOneBytePacketStream = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x6002,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x6002,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x6002,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xfa])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(invalidOneBytePacketStream).ok).toBe(false);
+
+    const sentinelGranuleCompletedStream = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x6003,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x6003,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: -1,
+        bitstreamSerial: 0x6003,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(sentinelGranuleCompletedStream).ok).toBe(false);
+
+    const emptyNonEosPageStream = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x6004,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x6004,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x6004,
+        pageSequence: 2,
+        packets: [],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x6004,
+        pageSequence: 3,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(emptyNonEosPageStream).ok).toBe(false);
+
+    const corrupted = new Uint8Array(valid);
+    corrupted[corrupted.byteLength - 1] =
+      (corrupted[corrupted.byteLength - 1] ?? 0) ^ 0xff;
+    expect(verifyOggOpusBytes(corrupted).ok).toBe(false);
+  });
+
+  test("validates RFC 7845 channel mappings, RFC 6716 Appendix B.1 multistream packets, and RFC 7845 §4.5 initial granule offsets", () => {
+    function makeMultistreamOpusHead(opts: {
+      readonly channels: number;
+      readonly mappingFamily: number;
+      readonly streamCount: number;
+      readonly coupledCount: number;
+      readonly mapping: readonly number[];
+    }): Uint8Array {
+      const pkt = new Uint8Array(21 + opts.mapping.length);
+      pkt.set(new TextEncoder().encode("OpusHead"), 0);
+      pkt[8] = 1;
+      pkt[9] = opts.channels;
+      pkt[10] = 0x38;
+      pkt[11] = 0x01;
+      pkt[12] = 0x80;
+      pkt[13] = 0xbb;
+      pkt[18] = opts.mappingFamily;
+      pkt[19] = opts.streamCount;
+      pkt[20] = opts.coupledCount;
+      for (let i = 0; i < opts.mapping.length; i++) {
+        pkt[21 + i] = opts.mapping[i] ?? 0;
+      }
+      return pkt;
+    }
+
+    function encodeOpusLen(len: number): Uint8Array {
+      if (len <= 251) return new Uint8Array([len]);
+      const b1 = Math.floor((len - 252) / 4);
+      const b0 = len - 4 * b1;
+      return new Uint8Array([b0, b1]);
+    }
+
+    function makeSelfDelimitingCode0SubPacket(
+      payloadBytes: number,
+    ): Uint8Array {
+      const lenEnc = encodeOpusLen(payloadBytes);
+      const out = new Uint8Array(1 + lenEnc.byteLength + payloadBytes);
+      out[0] = 0xf8;
+      out.set(lenEnc, 1);
+      out.fill(0x5a, 1 + lenEnc.byteLength);
+      return out;
+    }
+
+    function makeOrdinaryCode0SubPacket(payloadBytes: number): Uint8Array {
+      const out = new Uint8Array(1 + payloadBytes);
+      out[0] = 0xf8;
+      out.fill(0x5a, 1);
+      return out;
+    }
+
+    const zeroStreamHead = makeMultistreamOpusHead({
+      channels: 6,
+      mappingFamily: 1,
+      streamCount: 0,
+      coupledCount: 0,
+      mapping: [0, 0, 0, 0, 0, 0],
+    });
+    const zeroStreamOgg = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x7101,
+        pageSequence: 0,
+        packets: [zeroStreamHead],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x7101,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x7101,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(zeroStreamOgg).ok).toBe(false);
+
+    const twoStreamHead = makeMultistreamOpusHead({
+      channels: 3,
+      mappingFamily: 1,
+      streamCount: 2,
+      coupledCount: 1,
+      mapping: [0, 1, 2],
+    });
+    const twoStreamSingleOrdinaryOgg = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x7102,
+        pageSequence: 0,
+        packets: [twoStreamHead],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x7102,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x7102,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0x02, 0xaa, 0xbb])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(twoStreamSingleOrdinaryOgg).ok).toBe(false);
+
+    const surround51Head = makeMultistreamOpusHead({
+      channels: 6,
+      mappingFamily: 1,
+      streamCount: 4,
+      coupledCount: 2,
+      mapping: [0, 4, 1, 2, 3, 5],
+    });
+    const surroundPacket = concatBytes([
+      makeSelfDelimitingCode0SubPacket(640),
+      makeSelfDelimitingCode0SubPacket(640),
+      makeSelfDelimitingCode0SubPacket(640),
+      makeOrdinaryCode0SubPacket(640),
+    ]);
+    expect(surroundPacket.byteLength).toBeGreaterThan(2_500);
+    const surround51Ogg = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x7103,
+        pageSequence: 0,
+        packets: [surround51Head],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x7103,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x7103,
+        pageSequence: 2,
+        packets: [surroundPacket],
+      }),
+    ]);
+    const surroundRes = verifyOggOpusBytes(surround51Ogg);
+    expect(surroundRes.ok).toBe(true);
+    if (surroundRes.ok) {
+      expect(surroundRes.value.channelCount).toBe(6);
+    }
+
+    const ffmpegPath = existsSync("/opt/homebrew/bin/ffmpeg")
+      ? "/opt/homebrew/bin/ffmpeg"
+      : existsSync("/usr/local/bin/ffmpeg")
+        ? "/usr/local/bin/ffmpeg"
+        : undefined;
+    if (ffmpegPath !== undefined) {
+      const ff = spawnSync(ffmpegPath, [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.2",
+        "-af",
+        "pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "320k",
+        "-f",
+        "ogg",
+        "pipe:1",
+      ]);
+      if (ff.status === 0 && ff.stdout.byteLength > 0) {
+        const ffBytes = new Uint8Array(
+          ff.stdout.buffer,
+          ff.stdout.byteOffset,
+          ff.stdout.byteLength,
+        );
+        const ffVerified = verifyOggOpusBytes(ffBytes);
+        expect(ffVerified.ok).toBe(true);
+        if (ffVerified.ok) {
+          expect(ffVerified.value.channelCount).toBe(6);
+        }
+      }
+    }
+
+    const initialOffset = 48_000;
+    const fiftyPackets = Array.from(
+      { length: 50 },
+      () => new Uint8Array([0xf8, 0xff, 0xfe]),
+    );
+    const offsetStream = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x7104,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x7104,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: initialOffset + 48_000,
+        bitstreamSerial: 0x7104,
+        pageSequence: 2,
+        packets: fiftyPackets,
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: initialOffset + 96_000,
+        bitstreamSerial: 0x7104,
+        pageSequence: 3,
+        packets: fiftyPackets,
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: initialOffset + 144_000,
+        bitstreamSerial: 0x7104,
+        pageSequence: 4,
+        packets: fiftyPackets,
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: initialOffset + 144_312,
+        bitstreamSerial: 0x7104,
+        pageSequence: 5,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    const offsetRes = verifyOggOpusBytes(offsetStream);
+    expect(offsetRes.ok).toBe(true);
+    if (offsetRes.ok) {
+      expect(offsetRes.value.durationMs).toBe(3_000);
+      expect(offsetRes.value.totalGranuleSamples).toBe(144_000);
+    }
+  });
+
+  test("handles real Plaud firmware 0-byte EOS marker pages and unsealed PLAUD.AI multiplexed streams without relaxing strict verification", () => {
+    const encoder = new TextEncoder();
+
+    const withZeroByteEos = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8101,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8101,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x8101,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x8101,
+        pageSequence: 3,
+        packets: [new Uint8Array(0)],
+      }),
+    ]);
+    const zeroEosRes = verifyOggOpusBytes(withZeroByteEos);
+    expect(zeroEosRes.ok).toBe(true);
+    if (zeroEosRes.ok) {
+      expect(zeroEosRes.value.audioPacketCount).toBe(1);
+      expect(zeroEosRes.value.hasEndOfStream).toBe(true);
+    }
+
+    const midStreamZeroByte = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8102,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8102,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x8102,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe]), new Uint8Array(0)],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 1_920,
+        bitstreamSerial: 0x8102,
+        pageSequence: 3,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(midStreamZeroByte).ok).toBe(false);
+
+    const zeroEosAdvancingGranule = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8103,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8103,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x8103,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 1_920,
+        bitstreamSerial: 0x8103,
+        pageSequence: 3,
+        packets: [new Uint8Array(0)],
+      }),
+    ]);
+    expect(verifyOggOpusBytes(zeroEosAdvancingGranule).ok).toBe(false);
+
+    const unsealedPlaudAiMux = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8201,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8202,
+        pageSequence: 0,
+        packets: [encoder.encode("PLAUD.AI\x01\x00meta")],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8201,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 1,
+        bitstreamSerial: 0x8202,
+        pageSequence: 1,
+        packets: [encoder.encode("frame:1")],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 48_000,
+        bitstreamSerial: 0x8201,
+        pageSequence: 2,
+        packets: Array.from(
+          { length: 50 },
+          () => new Uint8Array([0xf8, 0xff, 0xfe]),
+        ),
+      }),
+    ]);
+
+    expect(verifyOggOpusBytes(unsealedPlaudAiMux).ok).toBe(false);
+
+    const normalized = normalizePlaudOggBytes(unsealedPlaudAiMux);
+    expect(normalized.ok).toBe(true);
+    if (!normalized.ok) return;
+    expect(normalized.value.sealedMissingEos).toBe(true);
+    expect(normalized.value.info.hasEndOfStream).toBe(true);
+    expect(normalized.value.info.logicalStreamCount).toBe(2);
+    expect(verifyOggOpusBytes(normalized.value.bytes).ok).toBe(true);
+    expect(verifyOggOpusBytes(unsealedPlaudAiMux).ok).toBe(false);
+
+    const truncatedWithoutPlaudSidecar = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8203,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8203,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x8203,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(normalizePlaudOggBytes(truncatedWithoutPlaudSidecar).ok).toBe(false);
+
+    const withTrailingGarbage = concatBytes([
+      unsealedPlaudAiMux,
+      new Uint8Array([0xde, 0xad, 0xbe, 0xef]),
+    ]);
+    expect(normalizePlaudOggBytes(withTrailingGarbage).ok).toBe(false);
+
+    const withBadCrc = new Uint8Array(unsealedPlaudAiMux);
+    withBadCrc[withBadCrc.byteLength - 1] =
+      (withBadCrc[withBadCrc.byteLength - 1] ?? 0) ^ 0xff;
+    expect(normalizePlaudOggBytes(withBadCrc).ok).toBe(false);
+  });
+
+  test("rejects split PLAUD.AI BOS packets when magic spans two packets on the BOS page", () => {
+    const encoder = new TextEncoder();
+    const splitBosMagic = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8301,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8302,
+        pageSequence: 0,
+        packets: [encoder.encode("PLAU"), encoder.encode("D.AI")],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8301,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x8301,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(normalizePlaudOggBytes(splitBosMagic).ok).toBe(false);
+  });
+
+  test("seals an unsealed PLAUD.AI sidecar stream even when the Opus stream already has EOS", () => {
+    const encoder = new TextEncoder();
+    const collectLastHeaderTypes = (bytes: Uint8Array): Map<number, number> => {
+      const lastTypes = new Map<number, number>();
+      const view = new DataView(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength,
+      );
+      let offset = 0;
+      while (offset < bytes.byteLength) {
+        const headerType = bytes[offset + 5] ?? 0;
+        const serial = view.getUint32(offset + 14, true);
+        const segCount = bytes[offset + 26] ?? 0;
+        let bodyLen = 0;
+        for (let i = 0; i < segCount; i++) {
+          bodyLen += bytes[offset + 27 + i] ?? 0;
+        }
+        lastTypes.set(serial, headerType);
+        offset += 27 + segCount + bodyLen;
+      }
+      return lastTypes;
+    };
+
+    const sealedOpusUnsealedSidecar = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8311,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8312,
+        pageSequence: 0,
+        packets: [encoder.encode("PLAUD.AI\x01\x00meta")],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8311,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x8311,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    const sealedSidecarRes = normalizePlaudOggBytes(sealedOpusUnsealedSidecar);
+    expect(sealedSidecarRes.ok).toBe(true);
+    if (!sealedSidecarRes.ok) return;
+    expect(sealedSidecarRes.value.sealedMissingEos).toBe(true);
+    const lastTypes = collectLastHeaderTypes(sealedSidecarRes.value.bytes);
+    expect(((lastTypes.get(0x8311) ?? 0) & 0x04) !== 0).toBe(true);
+    expect(((lastTypes.get(0x8312) ?? 0) & 0x04) !== 0).toBe(true);
+
+    const secondPass = normalizePlaudOggBytes(sealedSidecarRes.value.bytes);
+    expect(secondPass.ok).toBe(true);
+    if (secondPass.ok) {
+      expect(secondPass.value.sealedMissingEos).toBe(false);
+      expect(secondPass.value.bytes).toEqual(sealedSidecarRes.value.bytes);
+    }
+  });
+
+  test("rejects sealing a PLAUD.AI sidecar whose final page ends in an unterminated 255 lace", () => {
+    const encoder = new TextEncoder();
+    const buildRawPage = (
+      headerType: number,
+      granule: bigint,
+      serial: number,
+      sequence: number,
+      lacing: readonly number[],
+      body: Uint8Array,
+    ): Uint8Array => {
+      const page = new Uint8Array(27 + lacing.length + body.byteLength);
+      page[0] = 0x4f;
+      page[1] = 0x67;
+      page[2] = 0x67;
+      page[3] = 0x53;
+      page[4] = 0x00;
+      page[5] = headerType;
+      const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+      view.setBigInt64(6, granule, true);
+      view.setUint32(14, serial, true);
+      view.setUint32(18, sequence, true);
+      view.setUint32(22, 0, true);
+      page[26] = lacing.length;
+      for (let i = 0; i < lacing.length; i++) {
+        page[27 + i] = lacing[i] ?? 0;
+      }
+      page.set(body, 27 + lacing.length);
+      view.setUint32(22, computeOggCrc32(page), true);
+      return page;
+    };
+
+    const unterminatedSidecarUnsealedOpus = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8321,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8322,
+        pageSequence: 0,
+        packets: [encoder.encode("PLAUD.AI\x01\x00meta")],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8321,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      buildRawPage(0x00, 1n, 0x8322, 1, [255], new Uint8Array(255).fill(0x41)),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 960,
+        bitstreamSerial: 0x8321,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(normalizePlaudOggBytes(unterminatedSidecarUnsealedOpus).ok).toBe(
+      false,
+    );
+
+    const unterminatedSidecarSealedOpus = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8323,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8324,
+        pageSequence: 0,
+        packets: [encoder.encode("PLAUD.AI\x01\x00meta")],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8323,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      buildRawPage(0x00, 1n, 0x8324, 1, [255], new Uint8Array(255).fill(0x42)),
+      serializeOggPage({
+        headerType: 0x04,
+        granulePosition: 960,
+        bitstreamSerial: 0x8323,
+        pageSequence: 2,
+        packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+      }),
+    ]);
+    expect(normalizePlaudOggBytes(unterminatedSidecarSealedOpus).ok).toBe(
+      false,
+    );
+  });
+
+  test("compares 64-bit granule positions with exact BigInt precision on 0-byte EOS pages", () => {
+    const patchGranuleAndCrc = (
+      page: Uint8Array,
+      granule: bigint,
+    ): Uint8Array => {
+      const cloned = new Uint8Array(page);
+      const view = new DataView(
+        cloned.buffer,
+        cloned.byteOffset,
+        cloned.byteLength,
+      );
+      view.setBigInt64(6, granule, true);
+      cloned[22] = 0;
+      cloned[23] = 0;
+      cloned[24] = 0;
+      cloned[25] = 0;
+      view.setUint32(22, computeOggCrc32(cloned), true);
+      return cloned;
+    };
+
+    const advancing64BitZeroEos = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8331,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8331,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      patchGranuleAndCrc(
+        serializeOggPage({
+          headerType: 0x00,
+          granulePosition: 960,
+          bitstreamSerial: 0x8331,
+          pageSequence: 2,
+          packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+        }),
+        9007199254740992n,
+      ),
+      patchGranuleAndCrc(
+        serializeOggPage({
+          headerType: 0x04,
+          granulePosition: 960,
+          bitstreamSerial: 0x8331,
+          pageSequence: 3,
+          packets: [new Uint8Array(0)],
+        }),
+        9007199254740993n,
+      ),
+    ]);
+    expect(verifyOggOpusBytes(advancing64BitZeroEos).ok).toBe(false);
+
+    const exact64BitZeroEos = concatBytes([
+      serializeOggPage({
+        headerType: 0x02,
+        granulePosition: 0,
+        bitstreamSerial: 0x8332,
+        pageSequence: 0,
+        packets: [makeOpusHeadPacket(1)],
+      }),
+      serializeOggPage({
+        headerType: 0x00,
+        granulePosition: 0,
+        bitstreamSerial: 0x8332,
+        pageSequence: 1,
+        packets: [makeOpusTagsPacket()],
+      }),
+      patchGranuleAndCrc(
+        serializeOggPage({
+          headerType: 0x00,
+          granulePosition: 960,
+          bitstreamSerial: 0x8332,
+          pageSequence: 2,
+          packets: [new Uint8Array([0xf8, 0xff, 0xfe])],
+        }),
+        9007199254740992n,
+      ),
+      patchGranuleAndCrc(
+        serializeOggPage({
+          headerType: 0x04,
+          granulePosition: 960,
+          bitstreamSerial: 0x8332,
+          pageSequence: 3,
+          packets: [new Uint8Array(0)],
+        }),
+        9007199254740992n,
+      ),
+    ]);
+    expect(verifyOggOpusBytes(exact64BitZeroEos).ok).toBe(true);
+  });
+
+  test("refuses synthetic fallback in production when native capture helper is absent and preserves staged native .seg files", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-no-fallback-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      const prodSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "darwin",
+      });
+
+      const startRes = await prodSupervisor.startRecording({
+        sessionId: "sess-no-helper",
+        title: "No Native Helper",
+      });
+      expect(startRes.ok).toBe(false);
+      if (!startRes.ok) {
+        expect(startRes.error.kind).toBe("capture-backend-unavailable");
+      }
+
+      const segDir = join(
+        stagingDir,
+        "sess-native-01",
+        "segments",
+        "local_mic",
+      );
+      await mkdir(segDir, { recursive: true });
+      const packet = new Uint8Array([0xf8, 0xff, 0xfe]);
+      const prefix = new TextEncoder().encode("local_mic:1:960:");
+      const crcBuf = new Uint8Array(prefix.byteLength + packet.byteLength);
+      crcBuf.set(prefix, 0);
+      crcBuf.set(packet, prefix.byteLength);
+      const segFile = join(segDir, "seg-000001.seg");
+      const segPayload = JSON.stringify({
+        version: 1,
+        trackRole: "local_mic",
+        sequence: 1,
+        sampleRate: 48_000,
+        channelCount: 1,
+        sampleCount: 960,
+        durationMs: 20,
+        granuleEnd: 960,
+        packetsBase64: [Buffer.from(packet).toString("base64")],
+        peakBuckets: [0.4],
+        payloadCrc32: computeOggCrc32(crcBuf),
+      });
+      await writeFile(segFile, segPayload);
+
+      const recoverRes = await prodSupervisor.recoverInterruptedSessions();
+      expect(recoverRes.ok).toBe(false);
+      if (!recoverRes.ok) {
+        expect(recoverRes.error.kind).toBe("capture-backend-unavailable");
+      }
+      expect(existsSync(segFile)).toBe(true);
+      expect(await readFile(segFile, "utf8")).toBe(segPayload);
+
+      const nativeRecovered = await recoverNativeSegSessionDir(
+        join(stagingDir, "sess-native-01"),
+      );
+      expect(nativeRecovered.ok).toBe(true);
+      if (nativeRecovered.ok) {
+        expect(nativeRecovered.value.tracks).toHaveLength(1);
+        expect(nativeRecovered.value.tracks[0]?.trackRole).toBe("local_mic");
+      }
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("continues startup recovery past failed staged sessions while preserving failed dirs untouched", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-partial-rec-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      const emptyDir = join(stagingDir, "a-empty");
+      await mkdir(emptyDir, { recursive: true });
+      await writeFile(join(emptyDir, "orphan.tmp"), "incomplete");
+
+      const validSegDir = join(stagingDir, "b-valid", "segments", "local_mic");
+      await mkdir(validSegDir, { recursive: true });
+      await writeFile(
+        join(stagingDir, "b-valid", "desktop-session.json"),
+        JSON.stringify({
+          sessionId: "b-valid",
+          title: "Recovered After Empty Dir",
+          platform: "linux",
+          startedAtMs: 2_000,
+        }),
+      );
+      await writeFile(
+        join(validSegDir, "seg-000001.json"),
+        JSON.stringify({
+          trackRole: "local_mic",
+          sequence: 1,
+          frameCount: 50,
+          peaks: [0.3, 0.5],
+        }),
+      );
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: createSyntheticTestCaptureRunner(() => 5_000),
+      });
+
+      const res = await supervisor.recoverInterruptedSessions();
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+
+      expect(res.value.recovered).toHaveLength(1);
+      expect(res.value.recovered[0]?.sessionId).toBe("b-valid");
+      expect(res.value.failed).toHaveLength(1);
+      expect(res.value.failed[0]?.sessionDir).toBe(emptyDir);
+
+      expect(existsSync(emptyDir)).toBe(true);
+      expect(existsSync(join(stagingDir, "b-valid"))).toBe(false);
+
+      const partialEvents: CaptureTelemetryEvent[] = [];
+      let partialFinishLoad: (() => void) | undefined;
+      bindStartupRecoveryTelemetry(
+        {
+          isDestroyed: () => false,
+          send(_channel, payload) {
+            partialEvents.push(payload);
+          },
+          on(_event, listener) {
+            partialFinishLoad = listener;
+          },
+        },
+        () => supervisor.getStartupRecovery(),
+        () => 6_000,
+      );
+      expect(partialEvents).toEqual([]);
+      partialFinishLoad?.();
+      expect(partialEvents).toHaveLength(1);
+      if (partialEvents[0]?.type === "error") {
+        expect(partialEvents[0].code).toBe("startup_recovery_partial");
+      }
+
+      const rec = await fixture.vault.getRecording("capture:b-valid");
+      expect(rec.ok).toBe(true);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("transitions out of Recording into Failed on terminal io_error telemetry and unexpected post-ready helper exit", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-term-err-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      let emitToSupervisor:
+        ((event: CaptureTelemetryEvent) => void) | undefined;
+      let killedAbruptly = false;
+      const observedErrors: CaptureTelemetryEvent[] = [];
+
+      const errorInjectingRunner: CaptureProcessRunner = {
+        async start(req) {
+          emitToSupervisor = req.onEvent;
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: 1_000,
+          });
+          return ok({
+            async stopAndSeal() {
+              return {
+                ok: false,
+                error: {
+                  kind: "helper-error",
+                  code: "io_error",
+                  message: "disk full",
+                },
+              };
+            },
+            async killAbruptly() {
+              killedAbruptly = true;
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return recoverNativeSegSessionDir(sessionDir);
+        },
+      };
+
+      const supervisorA = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-a"),
+        platform: "darwin",
+        macosRunner: errorInjectingRunner,
+        onTelemetry(event) {
+          if (event.type === "error") observedErrors.push(event);
+        },
+      });
+
+      const startedA = await supervisorA.startRecording({
+        sessionId: "sess-io-fail",
+        title: "Disk Full Test",
+      });
+      expect(startedA.ok).toBe(true);
+      expect(supervisorA.getState().status).toBe("Recording");
+
+      emitToSupervisor?.({
+        type: "error",
+        code: "io_error",
+        message: "Disk full during atomic segment flush",
+        recoverable: false,
+        timestampMs: 2_500,
+      });
+
+      const failedStateA = supervisorA.getState();
+      expect(failedStateA.status).toBe("Failed");
+      if (failedStateA.status === "Failed") {
+        expect(failedStateA.code).toBe("io_error");
+      }
+      expect(killedAbruptly).toBe(true);
+      expect(observedErrors).toHaveLength(1);
+
+      const scriptPath = join(workDir, "crash-after-ready.sh");
+      await writeFile(
+        scriptPath,
+        [
+          "#!/bin/sh",
+          'printf \'{"type":"ready","sessionId":"sess-post-ready","mode":"synthetic","flushIntervalMs":1000,"timestampMs":1000}\\n\'',
+          "sleep 0.05",
+          "exit 42",
+        ].join("\n"),
+      );
+      await chmod(scriptPath, 0o700);
+
+      let resolveCrashEvent: ((ev: CaptureTelemetryEvent) => void) | undefined;
+      const crashEventSeen = new Promise<CaptureTelemetryEvent>((resolve) => {
+        resolveCrashEvent = resolve;
+      });
+
+      const supervisorB = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-b"),
+        platform: "darwin",
+        macosRunner: createMacosCaptureProcessRunner({
+          binaryPath: scriptPath,
+          readyTimeoutMs: 2_000,
+        }),
+        onTelemetry(event) {
+          if (event.type === "error") {
+            resolveCrashEvent?.(event);
+          }
+        },
+      });
+
+      const startedB = await supervisorB.startRecording({
+        sessionId: "sess-post-ready",
+        title: "Post-Ready Crash Test",
+        mode: "synthetic",
+        flushIntervalMs: 1_000,
+      });
+      expect(startedB.ok).toBe(true);
+      expect(supervisorB.getState().status).toBe("Recording");
+
+      const crashEvent = await Promise.race([
+        crashEventSeen,
+        new Promise<CaptureTelemetryEvent>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("Timed out waiting for unexpected exit")),
+            3_000,
+          ),
+        ),
+      ]);
+      expect(crashEvent.type).toBe("error");
+      if (crashEvent.type === "error") {
+        expect(crashEvent.code).toBe("unexpected_exit");
+        expect(crashEvent.recoverable).toBe(false);
+      }
+
+      const failedStateB = supervisorB.getState();
+      expect(failedStateB.status).toBe("Failed");
+      if (failedStateB.status === "Failed") {
+        expect(failedStateB.code).toBe("unexpected_exit");
+      }
+      const stopAfterCrash = await supervisorB.stopRecording();
+      expect(stopAfterCrash.ok).toBe(false);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves Failed state when terminal io_error occurs during stopRecording and propagates ENOTDIR staging errors", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-b6-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      const stopErrorRunner: CaptureProcessRunner = {
+        async start(req) {
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: 1_000,
+          });
+          return ok({
+            async stopAndSeal() {
+              req.onEvent({
+                type: "error",
+                code: "io_error",
+                message: "disk full while sealing",
+                recoverable: false,
+                timestampMs: 2_000,
+              });
+              return {
+                ok: false,
+                error: {
+                  kind: "helper-error",
+                  code: "io_error",
+                  message: "disk full while sealing",
+                },
+              };
+            },
+            async killAbruptly() {
+              return undefined;
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return recoverNativeSegSessionDir(sessionDir);
+        },
+      };
+
+      const stopFailSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-stop-fail"),
+        platform: "darwin",
+        macosRunner: stopErrorRunner,
+      });
+
+      const started = await stopFailSupervisor.startRecording({
+        sessionId: "sess-stop-io-err",
+        title: "Stop IO Error",
+      });
+      expect(started.ok).toBe(true);
+
+      const stopRes = await stopFailSupervisor.stopRecording();
+      expect(stopRes.ok).toBe(false);
+      const afterStopState = stopFailSupervisor.getState();
+      expect(afterStopState.status).toBe("Failed");
+      if (afterStopState.status === "Failed") {
+        expect(afterStopState.code).toBe("io_error");
+      }
+
+      const notADirPath = join(workDir, "not-a-directory");
+      await writeFile(notADirPath, "regular-file-blocking-staging");
+
+      const badRootSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: notADirPath,
+        platform: "linux",
+        runner: createSyntheticTestCaptureRunner(() => 3_000),
+      });
+
+      const enotdirRes = await badRootSupervisor.recoverInterruptedSessions();
+      expect(enotdirRes.ok).toBe(false);
+      if (!enotdirRes.ok) {
+        expect(enotdirRes.error.kind).toBe("storage-error");
+      }
+      const failedRecoveryState = badRootSupervisor.getStartupRecovery();
+      expect(failedRecoveryState.status).toBe("failed");
+
+      const sentEvents: Array<{
+        readonly channel: string;
+        readonly payload: CaptureTelemetryEvent;
+      }> = [];
+      let finishLoadHandler: (() => void) | undefined;
+      bindStartupRecoveryTelemetry(
+        {
+          isDestroyed: () => false,
+          send(channel, payload) {
+            sentEvents.push({ channel, payload });
+          },
+          on(_event, listener) {
+            finishLoadHandler = listener;
+          },
+        },
+        () => badRootSupervisor.getStartupRecovery(),
+        () => 9_000,
+      );
+      expect(sentEvents).toEqual([]);
+      finishLoadHandler?.();
+      expect(sentEvents).toHaveLength(1);
+      expect(sentEvents[0]?.channel).toBe(IPC_CHANNELS.captureTelemetry);
+      expect(sentEvents[0]?.payload.type).toBe("error");
+      if (sentEvents[0]?.payload.type === "error") {
+        expect(sentEvents[0].payload.code).toBe("startup_recovery_failed");
+      }
+
+      const ipcHandlers = new Map<
+        string,
+        (event: unknown, ...args: unknown[]) => unknown
+      >();
+      const fakeIpc: IpcMainLike = {
+        handle(channel, listener) {
+          ipcHandlers.set(channel, listener);
+        },
+      };
+      registerDesktopIpcHandlers(fakeIpc, {
+        capture: badRootSupervisor,
+        plaud: createPlaudDesktopBridge({
+          blobStore: fixture.blobStore,
+          vault: fixture.vault,
+          pullStagingDir: join(workDir, "pulls"),
+        }),
+        credentials: createDesktopCredentialStore({
+          filePath: join(workDir, "creds.json"),
+          safeStorage: {
+            isEncryptionAvailable: () => true,
+            encryptString: (t) => Buffer.from(t, "utf8"),
+            decryptString: (b) => b.toString("utf8"),
+          },
+        }),
+      });
+      const ipcStartupState = await ipcHandlers.get(
+        IPC_CHANNELS.captureGetStartupRecovery,
+      )?.({});
+      expect(ipcStartupState).toEqual(failedRecoveryState);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects early-exiting helper binary immediately before ready and serializes concurrent start() atomically", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-conc-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      const falseRunner = createMacosCaptureProcessRunner({
+        binaryPath: "/usr/bin/false",
+        readyTimeoutMs: 2_000,
+      });
+      const failingSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-fail"),
+        platform: "darwin",
+        macosRunner: falseRunner,
+      });
+
+      const earlyExit = await failingSupervisor.startRecording({
+        sessionId: "sess-false",
+        title: "Immediate Exit Helper",
+      });
+      expect(earlyExit.ok).toBe(false);
+      if (!earlyExit.ok) {
+        expect(earlyExit.error.kind).toBe("helper-error");
+        if (earlyExit.error.kind === "helper-error") {
+          expect(earlyExit.error.code).toBe("early_exit");
+        }
+      }
+      expect(failingSupervisor.getState().status).toBe("Idle");
+
+      let runnerStarts = 0;
+      const slowRunner: CaptureProcessRunner = {
+        async start(req) {
+          runnerStarts += 1;
+          await new Promise<void>((resolve) => setTimeout(resolve, 40));
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: 1_000,
+          });
+          return ok({
+            async stopAndSeal() {
+              const oggPath = join(req.sessionDir, "local_mic.ogg");
+              const ogg = buildSyntheticOggOpus({
+                trackRole: "local_mic",
+                channelCount: 1,
+                frameCount: 50,
+              });
+              await writeFile(oggPath, ogg);
+              return ok({
+                type: "sealed",
+                sessionId: req.sessionId,
+                durationMs: 1_000,
+                tracks: [
+                  {
+                    trackRole: "local_mic",
+                    filePath: oggPath,
+                    byteLength: ogg.byteLength,
+                    durationMs: 1_000,
+                    sampleRate: 48_000,
+                    channelCount: 1,
+                    waveformPeaks: [0.5],
+                  },
+                ],
+                recovered: false,
+                discardedTempFiles: 0,
+                discardedCorruptSegments: 0,
+                timestampMs: 2_000,
+              });
+            },
+            async killAbruptly() {
+              return undefined;
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return recoverNativeSegSessionDir(sessionDir);
+        },
+      };
+
+      const concSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-conc"),
+        platform: "darwin",
+        macosRunner: slowRunner,
+      });
+
+      const [r1, r2] = await Promise.all([
+        concSupervisor.startRecording({
+          sessionId: "sess-race-1",
+          title: "First Caller",
+        }),
+        concSupervisor.startRecording({
+          sessionId: "sess-race-2",
+          title: "Second Caller",
+        }),
+      ]);
+
+      expect(runnerStarts).toBe(1);
+      expect(r1.ok).toBe(true);
+      expect(r2.ok).toBe(false);
+      if (!r2.ok) {
+        expect(r2.error.kind).toBe("already-recording");
+      }
+      const sealed = await concSupervisor.stopRecording();
+      expect(sealed.ok).toBe(true);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Idle -> Recording -> Sealed state machine and rejects flush intervals > 2000 ms", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-state-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging"),
+        platform: "linux",
+        runner: createSyntheticTestCaptureRunner(() => 10_000),
+        nowMs: () => 10_000,
+      });
+
+      const tooSlow = await supervisor.startRecording({
+        sessionId: "sess-invalid",
+        title: "Invalid cadence",
+        flushIntervalMs: MAX_CAPTURE_FLUSH_INTERVAL_MS + 1,
+      });
+      expect(tooSlow.ok).toBe(false);
+      if (!tooSlow.ok) {
+        expect(tooSlow.error.kind).toBe("invalid-flush-interval");
+      }
+
+      const stopWhileIdle = await supervisor.stopRecording();
+      expect(stopWhileIdle.ok).toBe(false);
+
+      const started = await supervisor.startRecording({
+        sessionId: "sess-linux-1",
+        title: "Linux Standup",
+        flushIntervalMs: 500,
+      });
+      expect(started.ok).toBe(true);
+      expect(supervisor.getState().status).toBe("Recording");
+
+      const duplicateStart = await supervisor.startRecording({
+        sessionId: "sess-linux-2",
+        title: "Overlap",
+        flushIntervalMs: 500,
+      });
+      expect(duplicateStart.ok).toBe(false);
+
+      const sealed = await supervisor.stopRecording();
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+      expect(supervisor.getState().status).toBe("Sealed");
+      expect(sealed.value.tracks.map((t) => t.trackRole)).toEqual([
+        "local_mic",
+        "system_audio",
+      ]);
+
+      const storedRec = await fixture.vault.getRecording(
+        sealed.value.recordingId,
+      );
+      expect(storedRec.ok).toBe(true);
+      if (!storedRec.ok) return;
+      expect(storedRec.value.source).toBe("desktop_linux");
+      expect(storedRec.value.policy).toEqual(DEFAULT_RECORDING_POLICY);
+      expect(storedRec.value.tracks).toHaveLength(2);
+      for (const track of storedRec.value.tracks) {
+        expect(track.waveformPeaks).toBeDefined();
+        const blob = await fixture.blobStore.getVerifiedBlob(track.blobId);
+        expect(blob.ok).toBe(true);
+        if (!blob.ok) continue;
+        expect(verifyOggOpusBytes(blob.value).ok).toBe(true);
+      }
+
+      const invalidReset = transitionCaptureState(
+        { status: "Idle" },
+        {
+          kind: "seal",
+          recordingId: "x",
+          sealedAtMs: 1,
+          durationMs: 1,
+          tracks: [],
+        },
+      );
+      expect(invalidReset.ok).toBe(false);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("parses all NDJSON capture telemetry event shapes including ready and rejects malformed JSON", () => {
+    const readyLine = JSON.stringify({
+      type: "ready",
+      sessionId: "s-1",
+      mode: "process-tap",
+      flushIntervalMs: 2_000,
+      timestampMs: 400,
+    });
+    const parsedReady = parseCaptureTelemetryLine(readyLine);
+    expect(parsedReady.ok).toBe(true);
+    if (parsedReady.ok && parsedReady.value.type === "ready") {
+      expect(parsedReady.value.mode).toBe("process-tap");
+    }
+
+    const vuLine = JSON.stringify({
+      type: "vu",
+      sessionId: "s-1",
+      localMic: { track: "local_mic", rms: 0.2, peak: 0.6, clipping: false },
+      systemAudio: {
+        track: "system_audio",
+        rms: 0.1,
+        peak: 0.3,
+        clipping: false,
+      },
+      timestampMs: 500,
+    });
+    const parsed = parseCaptureTelemetryLine(vuLine);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok && parsed.value.type === "vu") {
+      expect(parsed.value.localMic.peak).toBe(0.6);
+      expect(parsed.value.systemAudio.rms).toBe(0.1);
+    }
+
+    expect(parseCaptureTelemetryLine("not-json").ok).toBe(false);
+    expect(
+      parseCaptureTelemetryLine('{"type":"unknown","timestampMs":1}').ok,
+    ).toBe(false);
+  });
+
+  test("recovers all flushed <=2s chunks into verified dual-track recordings after abrupt crash [control:capture-recovery]", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-recover-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    const queuedForTranscription: string[] = [];
+
+    try {
+      const useRealMacosBinary =
+        process.platform === "darwin" && existsSync(MACOS_CAPTURE_BIN);
+      const macosRunner = useRealMacosBinary
+        ? createMacosCaptureProcessRunner({ binaryPath: MACOS_CAPTURE_BIN })
+        : undefined;
+      const syntheticRunner = createSyntheticTestCaptureRunner();
+
+      const flushedEvents: CaptureTelemetryEvent[] = [];
+      let resolveFlushed: (() => void) | undefined;
+      const bothTracksFlushed = new Promise<void>((resolve) => {
+        resolveFlushed = resolve;
+      });
+      const flushedTracks = new Set<string>();
+
+      const supervisorBeforeCrash = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: useRealMacosBinary ? "darwin" : "linux",
+        ...(macosRunner !== undefined
+          ? { macosRunner }
+          : { runner: syntheticRunner }),
+        onTelemetry(event) {
+          if (event.type === "chunk_flushed") {
+            flushedEvents.push(event);
+            flushedTracks.add(event.track);
+            if (
+              flushedTracks.has("local_mic") &&
+              flushedTracks.has("system_audio")
+            ) {
+              resolveFlushed?.();
+            }
+          }
+        },
+      });
+
+      const started = await supervisorBeforeCrash.startRecording({
+        sessionId: "sess-sigkill-01",
+        title: "Interrupted Design Review",
+        mode: "synthetic",
+        flushIntervalMs: 500,
+      });
+      expect(started.ok).toBe(true);
+
+      await Promise.race([
+        bothTracksFlushed,
+        new Promise<void>((_, reject) => {
+          setTimeout(
+            () => reject(new Error("Timed out waiting for dual-track flush")),
+            5_000,
+          );
+        }),
+      ]);
+
+      await supervisorBeforeCrash.simulateCrashForTest();
+
+      const corruptTmpDir = join(
+        stagingDir,
+        "sess-sigkill-01",
+        "segments",
+        "local_mic",
+      );
+      await mkdir(corruptTmpDir, { recursive: true });
+      await writeFile(
+        join(corruptTmpDir, "seg-999999.seg.tmp.crashed"),
+        "partial-unflushed-write",
+      );
+
+      const supervisorAfterRestart = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: useRealMacosBinary ? "darwin" : "linux",
+        ...(macosRunner !== undefined
+          ? { macosRunner }
+          : { runner: syntheticRunner }),
+        onReadyForTranscription(recordingId) {
+          queuedForTranscription.push(recordingId);
+          return ok(undefined);
+        },
+      });
+
+      const recovered =
+        await supervisorAfterRestart.recoverInterruptedSessions();
+      expect(recovered.ok).toBe(true);
+      if (!recovered.ok) return;
+      expect(recovered.value.failed).toEqual([]);
+      expect(recovered.value.recovered).toHaveLength(1);
+      const outcome = recovered.value.recovered[0];
+      expect(outcome).toBeDefined();
+      if (outcome === undefined) return;
+
+      expect(outcome.recovered).toBe(true);
+      expect(outcome.sessionId).toBe("sess-sigkill-01");
+      expect(outcome.recordingId).toBe("capture:sess-sigkill-01");
+      expect(outcome.discardedTempFiles).toBeGreaterThanOrEqual(1);
+      expect(outcome.tracks.map((t) => t.trackRole)).toEqual([
+        "local_mic",
+        "system_audio",
+      ]);
+      expect(queuedForTranscription).toEqual(["capture:sess-sigkill-01"]);
+
+      const recording = await fixture.vault.getRecording(outcome.recordingId);
+      expect(recording.ok).toBe(true);
+      if (!recording.ok) return;
+      expect(recording.value.title).toBe("Interrupted Design Review");
+      expect(recording.value.policy).toEqual(DEFAULT_RECORDING_POLICY);
+      expect(recording.value.tracks).toHaveLength(2);
+      for (const track of recording.value.tracks) {
+        const blobRes = await fixture.blobStore.getVerifiedBlob(track.blobId);
+        expect(blobRes.ok).toBe(true);
+        if (!blobRes.ok) continue;
+        const verifiedOgg = verifyOggOpusBytes(blobRes.value);
+        expect(verifiedOgg.ok).toBe(true);
+        if (verifiedOgg.ok) {
+          expect(verifiedOgg.value.inputSampleRate).toBe(48_000);
+          expect(verifiedOgg.value.trackRoleTag).toBe(track.trackRole);
+        }
+      }
+
+      const secondRestart =
+        await supervisorAfterRestart.recoverInterruptedSessions();
+      expect(secondRestart).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(flushedEvents.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
+    const id = <T>(x: T): T => x;
+
+    const platformCases: ReadonlyArray<
+      readonly [DesktopPlatform, RecordingSource]
+    > = [
+      ["darwin", "desktop_macos"],
+      ["win32", "desktop_windows"],
+      ["linux", "desktop_linux"],
+    ];
+    for (const [platform, expectedSource] of platformCases) {
+      const source = recordingSourceForPlatform(platform);
+      expect(source).toBe(expectedSource);
+      expect(id(source)).toBe(expectedSource);
+      const parsedSource = parseRecordingSource(source);
+      expect(parsedSource).toBe(expectedSource);
+      expect(id(parsedSource)).toBe(expectedSource);
+    }
+
+    const readyLine = JSON.stringify({
+      type: "ready",
+      sessionId: "sess-01",
+      mode: "auto",
+      flushIntervalMs: 1000,
+      timestampMs: 1234,
+    });
+    const parsedTelemetry = parseCaptureTelemetryLine(readyLine);
+    expect(parsedTelemetry).toEqual({
+      ok: true,
+      value: {
+        type: "ready",
+        sessionId: "sess-01",
+        mode: "auto",
+        flushIntervalMs: 1000,
+        timestampMs: 1234,
+      },
+    });
+    expect(id(parsedTelemetry)).toEqual(parsedTelemetry);
+    expect(parseCaptureTelemetryLine("")).toEqual({
+      ok: false,
+      error: {
+        kind: "telemetry-parse-error",
+        message: "Empty telemetry line",
+      },
+    });
+
+    const ogg = buildSyntheticOggOpus({
+      trackRole: "local_mic",
+      channelCount: 1,
+      frameCount: 50,
+      serial: 101,
+    });
+    const expectedInfo = {
+      bitstreamSerial: 101,
+      logicalStreamCount: 1,
+      channelCount: 1,
+      inputSampleRate: 48_000,
+      preSkip: 312,
+      pageCount: 4,
+      audioPageCount: 2,
+      audioPacketCount: 51,
+      totalGranuleSamples: 48_000,
+      durationMs: 1_000,
+      hasEndOfStream: true,
+      trackRoleTag: "local_mic" as const,
+    };
+    const verified = verifyOggOpusBytes(ogg);
+    expect(verified).toEqual({ ok: true, value: expectedInfo });
+    expect(id(verified)).toEqual({ ok: true, value: expectedInfo });
+
+    const normalized = normalizePlaudOggBytes(ogg);
+    expect(normalized).toEqual({
+      ok: true,
+      value: {
+        bytes: ogg,
+        info: expectedInfo,
+        sealedMissingEos: false,
+      },
+    });
+    expect(id(normalized)).toEqual({
+      ok: true,
+      value: {
+        bytes: ogg,
+        info: expectedInfo,
+        sealedMissingEos: false,
+      },
+    });
+  });
+});

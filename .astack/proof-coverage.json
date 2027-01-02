@@ -5,11 +5,13 @@
     "docs/b02-s1-spec.md",
     "docs/b02-s2-spec.md",
     "docs/b05-spec.md",
-    "docs/b08-spec.md"
+    "docs/b08-spec.md",
+    "docs/b04-s1-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
     "tooling/parity-doors.test.ts",
+    "tooling/pack-desktop.test.ts",
     "packages/core/tests/invariants.test.ts",
     "packages/core/tests/policy.test.ts",
     "packages/core/tests/blobs.test.ts",
@@ -29,6 +31,11 @@
     "packages/worker/tests/category-laws.test.ts",
     "apps/desktop/tests/security.test.ts",
     "apps/desktop/tests/bundle.test.ts",
+    "apps/desktop/tests/capture.test.ts",
+    "apps/desktop/tests/credentials.test.ts",
+    "apps/desktop/tests/persistence.test.ts",
+    "apps/desktop/tests/plaud.test.ts",
+    "apps/desktop/tests/plaud-export.test.ts",
     "tooling/release-workflow.test.ts",
     "tooling/release-artifacts.test.ts"
   ],
@@ -110,6 +117,30 @@
     {
       "criterion": "DOORS-1",
       "controls": ["five-doors-parity", "contracts-capability-parsers"]
+    },
+    {
+      "criterion": "CAPTURE-1",
+      "controls": ["capture-recovery", "capture-ogg-contract"]
+    },
+    {
+      "criterion": "PLAUD-SYNC-1",
+      "controls": ["plaud-ble-sync"]
+    },
+    {
+      "criterion": "PLAUD-EXPORT-1",
+      "controls": ["plaud-export-import"]
+    },
+    {
+      "criterion": "DESKTOP-IPC-1",
+      "controls": ["desktop-ipc-validation", "desktop-credentials-safe-storage"]
+    },
+    {
+      "criterion": "DESKTOP-PERSIST-1",
+      "controls": ["desktop-sqlite-storage-contract"]
+    },
+    {
+      "criterion": "DESKTOP-PACK-1",
+      "controls": ["desktop-brand-packaging"]
     }
   ],
   "exemptions": [

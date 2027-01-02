@@ -1,0 +1,754 @@
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { join } from "node:path";
+import {
+  DEFAULT_RECORDING_POLICY,
+  MAX_WAVEFORM_BUCKETS,
+  computeWaveformPeaks,
+  err,
+  ok,
+  type BlobStore,
+  type Result,
+  type VaultRepository,
+} from "@cominutes/core";
+import { verifyOggOpusBytes } from "./ogg";
+import {
+  MAX_CAPTURE_FLUSH_INTERVAL_MS,
+  recordingSourceForPlatform,
+  transitionCaptureState,
+  type ActiveCaptureHandle,
+  type CaptureBackendMode,
+  type CaptureLifecycleState,
+  type CaptureProcessRunner,
+  type CaptureRecoverySummary,
+  type CaptureSupervisorError,
+  type CaptureTelemetryEvent,
+  type DesktopPlatform,
+  type FailedRecoverySession,
+  type SealedCaptureOutcome,
+  type SealedTrackTelemetry,
+  type StartupRecoveryState,
+  type StoredTrackSummary,
+} from "./types";
+
+export type {
+  CaptureRecoverySummary,
+  FailedRecoverySession,
+  SealedCaptureOutcome,
+  StartupRecoveryState,
+} from "./types";
+
+export type StartRecordingInput = {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly mode?: CaptureBackendMode;
+  readonly flushIntervalMs?: number;
+  readonly durationMs?: number;
+};
+
+export type DesktopCaptureSupervisorDeps = {
+  readonly blobStore: BlobStore;
+  readonly vault: VaultRepository;
+  readonly stagingRootDir: string;
+  readonly platform: DesktopPlatform;
+  readonly macosRunner?: CaptureProcessRunner;
+  readonly runner?: CaptureProcessRunner;
+  readonly nowMs?: () => number;
+  readonly onTelemetry?: (event: CaptureTelemetryEvent) => void;
+  readonly onReadyForTranscription?: (
+    recordingId: string,
+  ) => Promise<Result<void, string>> | Result<void, string>;
+};
+
+export type DesktopCaptureSupervisor = {
+  readonly getState: () => CaptureLifecycleState;
+  readonly getStartupRecovery: () => StartupRecoveryState;
+  readonly startRecording: (
+    input: StartRecordingInput,
+  ) => Promise<Result<CaptureLifecycleState, CaptureSupervisorError>>;
+  readonly stopRecording: () => Promise<
+    Result<SealedCaptureOutcome, CaptureSupervisorError>
+  >;
+  readonly simulateCrashForTest: () => Promise<void>;
+  readonly recoverInterruptedSessions: () => Promise<
+    Result<CaptureRecoverySummary, CaptureSupervisorError>
+  >;
+};
+
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readNodeErrorCode(cause: unknown): string | undefined {
+  if (!isRecord(cause)) return undefined;
+  const code = cause["code"];
+  return typeof code === "string" ? code : undefined;
+}
+
+function supervisorErrorMessage(error: CaptureSupervisorError): string {
+  switch (error.kind) {
+    case "helper-error":
+      return error.message;
+    case "capture-backend-unavailable":
+    case "invalid-input":
+    case "telemetry-parse-error":
+    case "invalid-audio":
+    case "storage-error":
+      return error.message;
+    case "already-recording":
+      return `Capture session ${error.sessionId} is already active`;
+    case "invalid-flush-interval":
+      return `Invalid capture flush interval ${error.flushIntervalMs} ms`;
+    case "invalid-transition":
+      return `Invalid capture transition from ${error.from} on ${error.event}`;
+    default: {
+      const exhaustive: never = error;
+      return exhaustive;
+    }
+  }
+}
+
+function isTerminalErrorEvent(
+  event: Extract<CaptureTelemetryEvent, { readonly type: "error" }>,
+): boolean {
+  return (
+    !event.recoverable ||
+    event.code === "io_error" ||
+    event.code === "writer_overrun" ||
+    event.code === "overrun" ||
+    event.code === "unexpected_exit"
+  );
+}
+
+type DesktopSessionMeta = {
+  readonly sessionId: string;
+  readonly title: string;
+  readonly platform: DesktopPlatform;
+  readonly startedAtMs: number;
+};
+
+function parseDesktopSessionMeta(raw: string): DesktopSessionMeta | undefined {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(decoded)) return undefined;
+  const sessionId = decoded["sessionId"];
+  const title = decoded["title"];
+  const platform = decoded["platform"];
+  const startedAtMs = decoded["startedAtMs"];
+  if (
+    typeof sessionId !== "string" ||
+    typeof title !== "string" ||
+    (platform !== "darwin" && platform !== "win32" && platform !== "linux") ||
+    typeof startedAtMs !== "number" ||
+    !Number.isFinite(startedAtMs)
+  ) {
+    return undefined;
+  }
+  return { sessionId, title, platform, startedAtMs };
+}
+
+export function createDesktopCaptureSupervisor(
+  deps: DesktopCaptureSupervisorDeps,
+): DesktopCaptureSupervisor {
+  const nowMs = deps.nowMs ?? (() => Date.now());
+  let state: CaptureLifecycleState = { status: "Idle" };
+  let activeHandle: ActiveCaptureHandle | undefined;
+  let lastRecoveryState: StartupRecoveryState = { status: "pending" };
+
+  function currentState(): CaptureLifecycleState {
+    return state;
+  }
+
+  function resolveCaptureRunner(): Result<
+    CaptureProcessRunner,
+    CaptureSupervisorError
+  > {
+    if (deps.platform === "darwin" && deps.macosRunner !== undefined) {
+      return ok(deps.macosRunner);
+    }
+    if (deps.runner !== undefined) {
+      return ok(deps.runner);
+    }
+    return err({
+      kind: "capture-backend-unavailable",
+      message: `Native audio capture helper is unavailable on ${deps.platform}; synthetic fallback is disabled in production`,
+    });
+  }
+
+  async function ingestSealedTracks(input: {
+    readonly sessionId: string;
+    readonly title: string;
+    readonly platform: DesktopPlatform;
+    readonly startedAtMs: number;
+    readonly durationMs: number;
+    readonly tracks: readonly SealedTrackTelemetry[];
+    readonly recovered: boolean;
+    readonly discardedTempFiles: number;
+    readonly discardedCorruptSegments: number;
+  }): Promise<Result<SealedCaptureOutcome, CaptureSupervisorError>> {
+    if (input.tracks.length === 0) {
+      return err({
+        kind: "invalid-audio",
+        message: "Sealed capture produced zero audio tracks",
+      });
+    }
+
+    const createdAtMs = nowMs();
+    const storedTracks: StoredTrackSummary[] = [];
+
+    for (const track of input.tracks) {
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await readFile(track.filePath));
+      } catch (cause) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to read sealed track ${track.trackRole}: ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
+      }
+
+      const verifiedOgg = verifyOggOpusBytes(bytes);
+      if (!verifiedOgg.ok) {
+        return err({
+          kind: "invalid-audio",
+          message: `Track ${track.trackRole} failed Ogg Opus verification: ${verifiedOgg.error.message}`,
+        });
+      }
+
+      const putRes = await deps.blobStore.putBlob({ chunks: [bytes] });
+      if (!putRes.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to store blob for ${track.trackRole}: ${putRes.error.kind}`,
+        });
+      }
+
+      const recordBlobRes = await deps.vault.recordBlob(
+        putRes.value,
+        createdAtMs,
+      );
+      if (!recordBlobRes.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to index blob for ${track.trackRole}: ${recordBlobRes.error.kind}`,
+        });
+      }
+
+      const samplesForPeaks =
+        track.waveformPeaks.length > 0 ? track.waveformPeaks : [0];
+      const bucketCount = Math.min(
+        MAX_WAVEFORM_BUCKETS,
+        Math.max(1, samplesForPeaks.length),
+      );
+      const peaksRes = computeWaveformPeaks(samplesForPeaks, bucketCount);
+      if (!peaksRes.ok) {
+        return err({
+          kind: "invalid-audio",
+          message: peaksRes.error.message,
+        });
+      }
+
+      storedTracks.push({
+        trackRole: track.trackRole,
+        blobId: putRes.value.blobId,
+        byteLength: putRes.value.byteLength,
+        durationMs: Math.max(track.durationMs, verifiedOgg.value.durationMs),
+        waveformPeaks: peaksRes.value,
+      });
+    }
+
+    const recordingId = `capture:${input.sessionId}`;
+    const existing = await deps.vault.getRecording(recordingId);
+    if (!existing.ok) {
+      if (existing.error.kind !== "not-found") {
+        return err({
+          kind: "storage-error",
+          message: `Vault lookup failed: ${existing.error.kind}`,
+        });
+      }
+      const created = await deps.vault.createRecording({
+        recordingId,
+        title: input.title,
+        source: recordingSourceForPlatform(input.platform),
+        policy: DEFAULT_RECORDING_POLICY,
+        durationMs: Math.max(0, input.durationMs),
+        createdAtMs: input.startedAtMs,
+      });
+      if (!created.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to create recording ${recordingId}: ${created.error.kind}`,
+        });
+      }
+    }
+
+    for (const stored of storedTracks) {
+      const attached = await deps.vault.attachTrack({
+        recordingId,
+        trackRole: stored.trackRole,
+        blobId: stored.blobId,
+        waveformPeaks: stored.waveformPeaks,
+      });
+      if (!attached.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to attach track ${stored.trackRole}: ${attached.error.kind}`,
+        });
+      }
+    }
+
+    if (deps.onReadyForTranscription !== undefined) {
+      const queued = await deps.onReadyForTranscription(recordingId);
+      if (!queued.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to enqueue transcription for ${recordingId}: ${queued.error}`,
+        });
+      }
+    }
+
+    return ok({
+      sessionId: input.sessionId,
+      recordingId,
+      durationMs: input.durationMs,
+      tracks: storedTracks,
+      recovered: input.recovered,
+      discardedTempFiles: input.discardedTempFiles,
+      discardedCorruptSegments: input.discardedCorruptSegments,
+    });
+  }
+
+  return {
+    getState(): CaptureLifecycleState {
+      return state;
+    },
+
+    getStartupRecovery(): StartupRecoveryState {
+      return lastRecoveryState;
+    },
+
+    async startRecording(
+      input: StartRecordingInput,
+    ): Promise<Result<CaptureLifecycleState, CaptureSupervisorError>> {
+      if (state.status === "Starting" || state.status === "Recording") {
+        return err({
+          kind: "already-recording",
+          sessionId: state.sessionId,
+        });
+      }
+
+      const sessionId = input.sessionId.trim();
+      if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+        return err({
+          kind: "invalid-input",
+          message:
+            "sessionId must be 1-128 alphanumeric, dot, underscore, or dash characters",
+        });
+      }
+      const title = input.title.trim();
+      if (title.length === 0) {
+        return err({
+          kind: "invalid-input",
+          message: "Recording title must not be empty",
+        });
+      }
+      const flushIntervalMs =
+        input.flushIntervalMs ?? MAX_CAPTURE_FLUSH_INTERVAL_MS;
+      if (
+        !Number.isInteger(flushIntervalMs) ||
+        flushIntervalMs < 1 ||
+        flushIntervalMs > MAX_CAPTURE_FLUSH_INTERVAL_MS
+      ) {
+        return err({
+          kind: "invalid-flush-interval",
+          flushIntervalMs,
+        });
+      }
+
+      const runnerRes = resolveCaptureRunner();
+      if (!runnerRes.ok) return runnerRes;
+
+      const previousState = state;
+      const reserved = transitionCaptureState(state, {
+        kind: "reserve-start",
+        sessionId,
+      });
+      if (!reserved.ok) return reserved;
+      state = reserved.value;
+
+      const mode = input.mode ?? "auto";
+      const startedAtMs = nowMs();
+      const sessionDir = join(deps.stagingRootDir, sessionId);
+
+      try {
+        await mkdir(sessionDir, { recursive: true, mode: 0o700 });
+        const meta: DesktopSessionMeta = {
+          sessionId,
+          title,
+          platform: deps.platform,
+          startedAtMs,
+        };
+        await writeFile(
+          join(sessionDir, "desktop-session.json"),
+          JSON.stringify(meta),
+          { mode: 0o600 },
+        );
+      } catch (cause) {
+        state = previousState;
+        return err({
+          kind: "storage-error",
+          message: `Failed to initialize capture staging directory: ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
+      }
+
+      const recordingStateRes = transitionCaptureState(state, {
+        kind: "start",
+        sessionId,
+        sessionDir,
+        title,
+        mode,
+        startedAtMs,
+        flushIntervalMs,
+        platform: deps.platform,
+      });
+      if (!recordingStateRes.ok) {
+        state = previousState;
+        return recordingStateRes;
+      }
+
+      let bufferedFlushes = 0;
+      let bufferedVu: CaptureTelemetryEvent | undefined;
+      let bufferedTerminalError:
+        Extract<CaptureTelemetryEvent, { readonly type: "error" }> | undefined;
+
+      const startReq = {
+        sessionId,
+        sessionDir,
+        mode,
+        flushIntervalMs,
+        ...(input.durationMs !== undefined
+          ? { durationMs: input.durationMs }
+          : {}),
+        onEvent(event: CaptureTelemetryEvent): void {
+          if (event.type === "vu") {
+            if (state.status === "Recording" && state.sessionId === sessionId) {
+              const updated = transitionCaptureState(state, {
+                kind: "vu",
+                vu: {
+                  localMic: event.localMic,
+                  systemAudio: event.systemAudio,
+                  timestampMs: event.timestampMs,
+                },
+              });
+              if (updated.ok) state = updated.value;
+            } else if (
+              state.status === "Starting" &&
+              state.sessionId === sessionId
+            ) {
+              bufferedVu = event;
+            }
+          } else if (event.type === "chunk_flushed") {
+            if (state.status === "Recording" && state.sessionId === sessionId) {
+              const updated = transitionCaptureState(state, {
+                kind: "chunk-flushed",
+              });
+              if (updated.ok) state = updated.value;
+            } else if (
+              state.status === "Starting" &&
+              state.sessionId === sessionId
+            ) {
+              bufferedFlushes += 1;
+            }
+          } else if (event.type === "error" && isTerminalErrorEvent(event)) {
+            if (state.status === "Recording" && state.sessionId === sessionId) {
+              const handleToAbort = activeHandle;
+              activeHandle = undefined;
+              const failed = transitionCaptureState(state, {
+                kind: "fail",
+                code: event.code,
+                message: event.message,
+                failedAtMs: event.timestampMs,
+              });
+              if (failed.ok) state = failed.value;
+              if (handleToAbort !== undefined) {
+                void handleToAbort.killAbruptly().catch(() => undefined);
+              }
+            } else if (
+              state.status === "Starting" &&
+              state.sessionId === sessionId
+            ) {
+              bufferedTerminalError = event;
+            }
+          }
+          deps.onTelemetry?.(event);
+        },
+      };
+
+      const started = await runnerRes.value.start(startReq);
+      if (!started.ok) {
+        state = previousState;
+        return started;
+      }
+
+      if (bufferedTerminalError !== undefined) {
+        const failed = transitionCaptureState(state, {
+          kind: "fail",
+          code: bufferedTerminalError.code,
+          message: bufferedTerminalError.message,
+          failedAtMs: bufferedTerminalError.timestampMs,
+        });
+        state = failed.ok ? failed.value : { status: "Idle" };
+        await started.value.killAbruptly().catch(() => undefined);
+        return err({
+          kind: "helper-error",
+          code: bufferedTerminalError.code,
+          message: bufferedTerminalError.message,
+        });
+      }
+
+      state = recordingStateRes.value;
+      for (let i = 0; i < bufferedFlushes; i++) {
+        const updated = transitionCaptureState(state, {
+          kind: "chunk-flushed",
+        });
+        if (updated.ok) state = updated.value;
+      }
+      if (bufferedVu !== undefined && bufferedVu.type === "vu") {
+        const updated = transitionCaptureState(state, {
+          kind: "vu",
+          vu: {
+            localMic: bufferedVu.localMic,
+            systemAudio: bufferedVu.systemAudio,
+            timestampMs: bufferedVu.timestampMs,
+          },
+        });
+        if (updated.ok) state = updated.value;
+      }
+      activeHandle = started.value;
+      return ok(state);
+    },
+
+    async stopRecording(): Promise<
+      Result<SealedCaptureOutcome, CaptureSupervisorError>
+    > {
+      if (state.status === "Failed") {
+        return err({
+          kind: "helper-error",
+          code: state.code,
+          message: state.message,
+        });
+      }
+      if (state.status !== "Recording" || activeHandle === undefined) {
+        return err({
+          kind: "invalid-transition",
+          from: state.status,
+          event: "seal",
+        });
+      }
+      const recordingSnapshot = state;
+      const handle = activeHandle;
+      activeHandle = undefined;
+
+      const sealedRes = await handle.stopAndSeal();
+      const postSealState = currentState();
+      if (postSealState.status === "Failed") {
+        return err({
+          kind: "helper-error",
+          code: postSealState.code,
+          message: postSealState.message,
+        });
+      }
+      if (!sealedRes.ok) {
+        state = {
+          status: "Failed",
+          sessionId: recordingSnapshot.sessionId,
+          code:
+            sealedRes.error.kind === "helper-error"
+              ? sealedRes.error.code
+              : sealedRes.error.kind,
+          message: supervisorErrorMessage(sealedRes.error),
+          failedAtMs: nowMs(),
+        };
+        return sealedRes;
+      }
+
+      const ingested = await ingestSealedTracks({
+        sessionId: recordingSnapshot.sessionId,
+        title: recordingSnapshot.title,
+        platform: recordingSnapshot.platform,
+        startedAtMs: recordingSnapshot.startedAtMs,
+        durationMs: sealedRes.value.durationMs,
+        tracks: sealedRes.value.tracks,
+        recovered: sealedRes.value.recovered,
+        discardedTempFiles: sealedRes.value.discardedTempFiles,
+        discardedCorruptSegments: sealedRes.value.discardedCorruptSegments,
+      });
+      const postIngestState = currentState();
+      if (postIngestState.status === "Failed") {
+        return err({
+          kind: "helper-error",
+          code: postIngestState.code,
+          message: postIngestState.message,
+        });
+      }
+      if (!ingested.ok) {
+        state = {
+          status: "Failed",
+          sessionId: recordingSnapshot.sessionId,
+          code:
+            ingested.error.kind === "helper-error"
+              ? ingested.error.code
+              : ingested.error.kind,
+          message: supervisorErrorMessage(ingested.error),
+          failedAtMs: nowMs(),
+        };
+        return ingested;
+      }
+
+      const nextState = transitionCaptureState(state, {
+        kind: "seal",
+        recordingId: ingested.value.recordingId,
+        sealedAtMs: nowMs(),
+        durationMs: ingested.value.durationMs,
+        tracks: ingested.value.tracks,
+      });
+      if (nextState.ok) {
+        state = nextState.value;
+      }
+
+      await rm(recordingSnapshot.sessionDir, { recursive: true, force: true });
+      return ok(ingested.value);
+    },
+
+    async simulateCrashForTest(): Promise<void> {
+      const handle = activeHandle;
+      activeHandle = undefined;
+      state = { status: "Idle" };
+      if (handle !== undefined) {
+        await handle.killAbruptly();
+      }
+    },
+
+    async recoverInterruptedSessions(): Promise<
+      Result<CaptureRecoverySummary, CaptureSupervisorError>
+    > {
+      let entries: string[];
+      try {
+        entries = (await readdir(deps.stagingRootDir)).sort();
+      } catch (cause) {
+        const errCode = readNodeErrorCode(cause);
+        if (errCode === "ENOENT") {
+          const emptySummary: CaptureRecoverySummary = {
+            recovered: [],
+            failed: [],
+          };
+          lastRecoveryState = { status: "completed", summary: emptySummary };
+          return ok(emptySummary);
+        }
+        const storageError: CaptureSupervisorError = {
+          kind: "storage-error",
+          message: `Failed to read capture staging directory (${errCode ?? "unknown"}): ${cause instanceof Error ? cause.message : String(cause)}`,
+        };
+        lastRecoveryState = { status: "failed", error: storageError };
+        return err(storageError);
+      }
+
+      const pendingDirs: string[] = [];
+      for (const entry of entries) {
+        const sessionDir = join(deps.stagingRootDir, entry);
+        let entryStat: Awaited<ReturnType<typeof stat>>;
+        try {
+          entryStat = await stat(sessionDir);
+        } catch {
+          continue;
+        }
+        if (!entryStat.isDirectory()) continue;
+        if (state.status === "Recording" && state.sessionDir === sessionDir) {
+          continue;
+        }
+        pendingDirs.push(sessionDir);
+      }
+
+      if (pendingDirs.length === 0) {
+        const emptySummary: CaptureRecoverySummary = {
+          recovered: [],
+          failed: [],
+        };
+        lastRecoveryState = { status: "completed", summary: emptySummary };
+        return ok(emptySummary);
+      }
+
+      const runnerRes = resolveCaptureRunner();
+      if (!runnerRes.ok) {
+        const unavailableError: CaptureSupervisorError = {
+          kind: "capture-backend-unavailable",
+          message: `Cannot recover ${pendingDirs.length} staged capture session(s) while capture helper is unavailable; staging directories preserved untouched`,
+        };
+        lastRecoveryState = { status: "failed", error: unavailableError };
+        return err(unavailableError);
+      }
+
+      const recoveredOutcomes: SealedCaptureOutcome[] = [];
+      const failedSessions: FailedRecoverySession[] = [];
+
+      for (const sessionDir of pendingDirs) {
+        let meta: DesktopSessionMeta | undefined;
+        try {
+          const metaRaw = await readFile(
+            join(sessionDir, "desktop-session.json"),
+            "utf8",
+          );
+          meta = parseDesktopSessionMeta(metaRaw);
+        } catch {
+          meta = undefined;
+        }
+
+        const recoveredRes = await runnerRes.value.recover(sessionDir);
+        if (!recoveredRes.ok) {
+          failedSessions.push({ sessionDir, error: recoveredRes.error });
+          continue;
+        }
+
+        const ingested = await ingestSealedTracks({
+          sessionId: meta?.sessionId ?? recoveredRes.value.sessionId,
+          title:
+            meta?.title ??
+            `Recovered meeting (${recoveredRes.value.sessionId})`,
+          platform: meta?.platform ?? deps.platform,
+          startedAtMs: meta?.startedAtMs ?? nowMs(),
+          durationMs: recoveredRes.value.durationMs,
+          tracks: recoveredRes.value.tracks,
+          recovered: true,
+          discardedTempFiles: recoveredRes.value.discardedTempFiles,
+          discardedCorruptSegments: recoveredRes.value.discardedCorruptSegments,
+        });
+        if (!ingested.ok) {
+          failedSessions.push({ sessionDir, error: ingested.error });
+          continue;
+        }
+
+        recoveredOutcomes.push(ingested.value);
+        await rm(sessionDir, { recursive: true, force: true });
+      }
+
+      const summary: CaptureRecoverySummary = {
+        recovered: recoveredOutcomes,
+        failed: failedSessions,
+      };
+      lastRecoveryState = { status: "completed", summary };
+      return ok(summary);
+    },
+  };
+}

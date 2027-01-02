@@ -1,0 +1,1047 @@
+import { describe, expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve, win32 } from "node:path";
+import {
+  DEFAULT_RECORDING_POLICY,
+  createBlobStore,
+  createSqliteQueueCoordinator,
+  createVaultRepository,
+  err,
+  exportVault,
+  ok,
+  restoreVault,
+  type SqlError,
+  type SqlExecutor,
+} from "@cominutes/core";
+import { buildSyntheticOggOpus } from "../src/capture/ogg";
+import type { SafeStorageAdapter } from "../src/credentials/index";
+import {
+  createDesktopMetadataStore,
+  createNodeSqliteAdapter,
+} from "../src/db/index";
+import type { PlaudProcessRunner } from "../src/plaud/index";
+import {
+  createDesktopServices,
+  resolvePinnedPlaudCliPath,
+} from "../src/runtime-services";
+import { canonicalScopePath } from "../src/scope-path";
+import {
+  createDesktopBlobFsAdapter,
+  createNodeSha256Adapter,
+} from "../src/storage";
+
+const fakeSafeStorage: SafeStorageAdapter = {
+  isEncryptionAvailable: () => true,
+  encryptString: (t) => Buffer.from(t, "utf8"),
+  decryptString: (b) => b.toString("utf8"),
+};
+
+describe("Durable node:sqlite desktop vault, summaries, transcription queue and renderer shell [control:desktop-sqlite-storage-contract]", () => {
+  test("node:sqlite adapter expires transaction-scoped executors after transaction completion", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-nodesql-tx-"));
+    const sql = createNodeSqliteAdapter(join(workDir, "test.sqlite"));
+    try {
+      let leakedTx: SqlExecutor | undefined;
+      const txRes = await sql.transaction(async (tx) => {
+        leakedTx = tx;
+        const created = await tx.exec(
+          "CREATE TABLE items (id INTEGER PRIMARY KEY);",
+        );
+        if (!created.ok) return created;
+        return ok(42);
+      });
+      expect(txRes).toEqual(ok(42));
+      expect(leakedTx).toBeDefined();
+      if (leakedTx !== undefined) {
+        const afterCommit = await leakedTx.all("SELECT id FROM items");
+        expect(afterCommit.ok).toBe(false);
+        if (!afterCommit.ok) {
+          expect(afterCommit.error.message).toContain("expired");
+        }
+      }
+    } finally {
+      sql.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("recordings, FTS5 transcripts, Plaud summaries and queued transcriptions survive full restart", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-restart-vault-"));
+    const userDataDir = join(workDir, "user-data");
+    const exportDir = join(workDir, "plaud-export");
+
+    try {
+      const meetingDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-06 Restart Proof",
+        "2027-01-06 Restart Proof",
+      );
+      await mkdir(meetingDir, { recursive: true });
+      const oggBytes = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 50,
+      });
+      await writeFile(join(meetingDir, "audio.ogg"), oggBytes);
+      await writeFile(
+        join(meetingDir, "transcript.txt"),
+        "00:00:00 Speaker 1\nDurable SQLite persistence across Electron restarts.",
+      );
+      await writeFile(
+        join(meetingDir, "summary.txt"),
+        "Key decision: persist vault rows with node:sqlite.",
+      );
+
+      const standaloneOgg = join(workDir, "standalone.ogg");
+      await writeFile(standaloneOgg, oggBytes);
+
+      const session1 = await createDesktopServices({
+        userDataDir,
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+        nowMs: () => 50_000,
+      });
+
+      const importedExport = await session1.plaud.importPlaudExport({
+        sourcePath: exportDir,
+      });
+      expect(importedExport.ok).toBe(true);
+      if (!importedExport.ok) return;
+      const exportedRecordingId = importedExport.value.meetings[0]?.recordingId;
+      expect(exportedRecordingId).toBeDefined();
+
+      const importedAudioOnly = await session1.plaud.importPlaudOggFile(
+        standaloneOgg,
+        {
+          recordingId: "plaud:queue:restart-1",
+          title: "Queued Audio Memo",
+        },
+      );
+      expect(importedAudioOnly.ok).toBe(true);
+
+      session1.close();
+
+      const session2 = await createDesktopServices({
+        userDataDir,
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+        nowMs: () => 60_000,
+      });
+      try {
+        if (exportedRecordingId !== undefined) {
+          const rec = await session2.vault.getRecording(exportedRecordingId);
+          expect(rec.ok).toBe(true);
+          if (rec.ok) {
+            expect(rec.value.title).toBe("2027-01-06 Restart Proof");
+            expect(rec.value.tracks).toHaveLength(1);
+          }
+
+          const summaries =
+            await session2.metadata.listSummaries(exportedRecordingId);
+          expect(summaries.ok).toBe(true);
+          if (summaries.ok) {
+            expect(summaries.value).toHaveLength(1);
+            expect(summaries.value[0]?.content).toContain("node:sqlite");
+          }
+        }
+
+        const hits = await session2.vault.searchTranscripts({
+          text: "Durable SQLite restarts",
+          limit: 5,
+        });
+        expect(hits.ok).toBe(true);
+        if (hits.ok) {
+          expect(hits.value).toHaveLength(1);
+          expect(hits.value[0]?.recordingId).toBe(exportedRecordingId);
+        }
+
+        const queued = await session2.metadata.listQueuedTranscriptions();
+        expect(queued.ok).toBe(true);
+        if (queued.ok) {
+          expect(queued.value).toEqual([
+            {
+              recordingId: "plaud:queue:restart-1",
+              status: "queued",
+              enqueuedAtMs: 50_000,
+            },
+          ]);
+        }
+      } finally {
+        session2.close();
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("propagates SQLite BEFORE INSERT queue and summary failures and retries cleanly once triggers drop", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-trigger-fail-"));
+    const userDataDir = join(workDir, "user-data");
+    const exportDir = join(workDir, "export");
+
+    try {
+      const oggBytes = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 50,
+      });
+
+      const meetingDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-07 Trigger Test",
+      );
+      await mkdir(meetingDir, { recursive: true });
+      await writeFile(join(meetingDir, "audio.ogg"), oggBytes);
+      await writeFile(
+        join(meetingDir, "summary.txt"),
+        "Summary blocked by SQLite trigger on first pass.",
+      );
+
+      const pullRunner: PlaudProcessRunner = {
+        async exec(req) {
+          if (req.args[0] === "pull") {
+            const outIdx = req.args.indexOf("--out");
+            const outPath = outIdx >= 0 ? req.args[outIdx + 1] : "";
+            if (outPath !== undefined && outPath.length > 0) {
+              await writeFile(outPath, oggBytes);
+            }
+            return ok({ exitCode: 0, stdout: "pulled\n", stderr: "" });
+          }
+          return ok({ exitCode: 1, stdout: "", stderr: "unexpected" });
+        },
+      };
+
+      const services = await createDesktopServices({
+        userDataDir,
+        safeStorage: fakeSafeStorage,
+        plaudRunner: pullRunner,
+        disableFfmpeg: true,
+        nowMs: () => 70_000,
+      });
+
+      try {
+        const queueTrigger = await services.sql.exec(`
+          CREATE TRIGGER fail_queue_insert
+          BEFORE INSERT ON desktop_transcription_queue
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated queue disk failure');
+          END;
+        `);
+        expect(queueTrigger.ok).toBe(true);
+
+        const failedSync = await services.plaud.syncRecording(
+          "plaud-trig-1",
+          901,
+        );
+        expect(failedSync.ok).toBe(false);
+        if (!failedSync.ok) {
+          expect(failedSync.error.kind).toBe("storage-error");
+        }
+        const queueAfterFail =
+          await services.metadata.listQueuedTranscriptions();
+        expect(queueAfterFail).toEqual(ok([]));
+
+        const dropQueueTrigger = await services.sql.exec(
+          "DROP TRIGGER fail_queue_insert;",
+        );
+        expect(dropQueueTrigger.ok).toBe(true);
+
+        const retrySync = await services.plaud.syncRecording(
+          "plaud-trig-1",
+          901,
+        );
+        expect(retrySync.ok).toBe(true);
+        const queueAfterRetry =
+          await services.metadata.listQueuedTranscriptions();
+        expect(queueAfterRetry.ok).toBe(true);
+        if (queueAfterRetry.ok) {
+          expect(queueAfterRetry.value.map((q) => q.recordingId)).toEqual([
+            "plaud:plaud-trig-1:901",
+          ]);
+        }
+
+        const summaryTrigger = await services.sql.exec(`
+          CREATE TRIGGER fail_summary_insert
+          BEFORE INSERT ON desktop_plaud_summaries
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated summary write failure');
+          END;
+        `);
+        expect(summaryTrigger.ok).toBe(true);
+
+        const failedExport = await services.plaud.importPlaudExport({
+          sourcePath: exportDir,
+        });
+        expect(failedExport.ok).toBe(true);
+        if (!failedExport.ok) return;
+        expect(failedExport.value.errors).toHaveLength(1);
+        expect(failedExport.value.summariesImported).toBe(0);
+        expect(failedExport.value.imported).toBe(0);
+
+        const dropSummaryTrigger = await services.sql.exec(
+          "DROP TRIGGER fail_summary_insert;",
+        );
+        expect(dropSummaryTrigger.ok).toBe(true);
+
+        const retryExport = await services.plaud.importPlaudExport({
+          sourcePath: exportDir,
+        });
+        expect(retryExport.ok).toBe(true);
+        if (!retryExport.ok) return;
+        expect(retryExport.value.errors).toEqual([]);
+        expect(retryExport.value.imported).toBe(1);
+        expect(retryExport.value.summariesImported).toBe(1);
+
+        const persistedSummaries = await services.metadata.listSummaries();
+        expect(persistedSummaries.ok).toBe(true);
+        if (persistedSummaries.ok) {
+          expect(persistedSummaries.value).toHaveLength(1);
+          expect(persistedSummaries.value[0]?.content).toContain(
+            "SQLite trigger",
+          );
+        }
+      } finally {
+        services.close();
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses bare PATH plaud-cli lookup in production when neither configured nor staged", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-unpinned-"));
+    const prevEnv = process.env.COMINUTES_PLAUD_CLI_PATH;
+    const prevPath = process.env.PATH;
+    const prevCwd = process.cwd();
+    delete process.env.COMINUTES_PLAUD_CLI_PATH;
+
+    try {
+      const services = await createDesktopServices({
+        userDataDir: join(workDir, "user-data"),
+        resourcesPath: join(workDir, "empty-resources"),
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+      });
+      try {
+        const scanRes = await services.plaud.scanDevices();
+        expect(scanRes.ok).toBe(false);
+        if (!scanRes.ok) {
+          expect(scanRes.error.kind).toBe("plaud-cli-not-configured");
+        }
+      } finally {
+        services.close();
+      }
+
+      const cwdDir = join(workDir, "cwd");
+      const pathDir = join(workDir, "bin");
+      await mkdir(cwdDir, { recursive: true });
+      await mkdir(pathDir, { recursive: true });
+      const cwdCli = join(cwdDir, "plaud-cli");
+      const pathCli = join(pathDir, "plaud-cli");
+      await writeFile(
+        cwdCli,
+        "#!/bin/sh\necho id=cwd-hijack model=X portVersion=1\n",
+      );
+      await writeFile(
+        pathCli,
+        "#!/bin/sh\necho id=path-hijack model=X portVersion=1\n",
+      );
+      await chmod(cwdCli, 0o700);
+      await chmod(pathCli, 0o700);
+
+      process.chdir(cwdDir);
+      process.env.PATH = `${pathDir}:${prevPath ?? ""}`;
+      process.env.COMINUTES_PLAUD_CLI_PATH = "plaud-cli";
+
+      expect(resolvePinnedPlaudCliPath()).toBeUndefined();
+      expect(resolvePinnedPlaudCliPath({ explicitPath: "./plaud-cli" })).toBe(
+        resolve(process.cwd(), "plaud-cli"),
+      );
+
+      const servicesBareEnv = await createDesktopServices({
+        userDataDir: join(workDir, "user-data-bare"),
+        resourcesPath: join(workDir, "empty-resources"),
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+      });
+      try {
+        const bareScan = await servicesBareEnv.plaud.scanDevices();
+        expect(bareScan.ok).toBe(false);
+        if (!bareScan.ok) {
+          expect(bareScan.error.kind).toBe("plaud-cli-not-configured");
+        }
+      } finally {
+        servicesBareEnv.close();
+      }
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath !== undefined) {
+        process.env.PATH = prevPath;
+      } else {
+        delete process.env.PATH;
+      }
+      if (prevEnv !== undefined) {
+        process.env.COMINUTES_PLAUD_CLI_PATH = prevEnv;
+      } else {
+        delete process.env.COMINUTES_PLAUD_CLI_PATH;
+      }
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("renderer shell ships strict CSP HTML and loads without inline scripts", async () => {
+    const html = await readFile(
+      join(import.meta.dir, "..", "src", "renderer", "index.html"),
+      "utf8",
+    );
+    expect(html).toContain("Content-Security-Policy");
+    expect(html).toContain("script-src 'self'");
+    expect(html).toContain('<script type="module" src="./main.js"></script>');
+  });
+
+  test("node:sqlite adapter keeps PRAGMA busy_timeout=5000, FIFO serialization, wait-for cycle rejection, rollback tx expiry, and live canonical lockScopeKey", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-nodesql-contract-"),
+    );
+    const realTargetDir = join(workDir, "real-vault");
+    const linkDir = join(workDir, "vault-link");
+    const dbLinkPath = join(linkDir, "vault.sqlite");
+    const memSql = createNodeSqliteAdapter(":memory:");
+    let fileSql: ReturnType<typeof createNodeSqliteAdapter> | undefined;
+
+    try {
+      expect(memSql.lockScopeKey).toBeUndefined();
+
+      await mkdir(realTargetDir, { recursive: true });
+      await symlink(realTargetDir, linkDir);
+      fileSql = createNodeSqliteAdapter(dbLinkPath);
+      const canonicalDir = await realpath(realTargetDir);
+      expect(fileSql.lockScopeKey).toBe(join(canonicalDir, "vault.sqlite"));
+
+      const timeoutRow = await fileSql.get("PRAGMA busy_timeout;");
+      expect(timeoutRow.ok).toBe(true);
+      if (timeoutRow.ok && timeoutRow.value !== undefined) {
+        const value =
+          timeoutRow.value["timeout"] ?? timeoutRow.value["busy_timeout"];
+        expect(value).toBe(5000);
+      }
+
+      const initRes = await fileSql.exec(
+        "CREATE TABLE fifo_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL);",
+      );
+      expect(initRes.ok).toBe(true);
+
+      let leakedRollbackTx: SqlExecutor | undefined;
+      const rollbackRes = await fileSql.transaction<void, string | SqlError>(
+        async (tx) => {
+          leakedRollbackTx = tx;
+          const ins = await tx.run("INSERT INTO fifo_log (label) VALUES (?)", [
+            "rolled-back",
+          ]);
+          if (!ins.ok) return ins;
+          const cycleRes = await fileSql?.get(
+            "SELECT COUNT(*) AS n FROM fifo_log",
+          );
+          expect(cycleRes?.ok).toBe(false);
+          return err("abort-tx");
+        },
+      );
+      expect(rollbackRes).toEqual(err("abort-tx"));
+      expect(leakedRollbackTx).toBeDefined();
+      if (leakedRollbackTx !== undefined) {
+        const afterRollback = await leakedRollbackTx.all(
+          "SELECT label FROM fifo_log",
+        );
+        expect(afterRollback.ok).toBe(false);
+        if (!afterRollback.ok) {
+          expect(afterRollback.error.message).toContain("expired");
+        }
+      }
+
+      const order: string[] = [];
+      const activeFileSql = fileSql;
+      const txHold = activeFileSql.transaction(async (tx) => {
+        order.push("tx-start");
+        await tx.run("INSERT INTO fifo_log (label) VALUES (?)", ["first"]);
+        await Bun.sleep(15);
+        order.push("tx-end");
+        return ok(undefined);
+      });
+      const queuedRead = activeFileSql
+        .all("SELECT label FROM fifo_log ORDER BY seq ASC")
+        .then((res) => {
+          order.push("read-done");
+          return res;
+        });
+
+      const [txOutcome, readOutcome] = await Promise.all([txHold, queuedRead]);
+      expect(txOutcome.ok).toBe(true);
+      expect(readOutcome.ok).toBe(true);
+      expect(order).toEqual(["tx-start", "tx-end", "read-done"]);
+      if (readOutcome.ok) {
+        expect(readOutcome.value).toEqual([{ label: "first" }]);
+      }
+    } finally {
+      memSql.close();
+      fileSql?.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("node:sqlite and desktop BlobFsAdapter integrate cleanly with VaultRepository, deleteRecording + vault_local_identity, SqliteQueueCoordinator, and export/restore", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-stack-integ-"));
+    const srcDir = join(workDir, "src-vault");
+    const dstDir = join(workDir, "dst-vault");
+    const hash = createNodeSha256Adapter();
+    let seq = 0;
+
+    const srcSql = createNodeSqliteAdapter(join(srcDir, "vault.sqlite"));
+    const srcFs = createDesktopBlobFsAdapter(srcDir);
+    const srcBlobStore = createBlobStore({
+      fs: srcFs,
+      hash,
+      nextTempName: () => `src-tmp-${++seq}`,
+    });
+    const srcVault = createVaultRepository(srcSql, { hash });
+    const srcMeta = createDesktopMetadataStore(srcSql);
+    const srcQueue = createSqliteQueueCoordinator(srcSql);
+
+    const dstSql = createNodeSqliteAdapter(join(dstDir, "vault.sqlite"));
+    const dstFs = createDesktopBlobFsAdapter(dstDir);
+    const dstBlobStore = createBlobStore({
+      fs: dstFs,
+      hash,
+      nextTempName: () => `dst-tmp-${++seq}`,
+    });
+    const dstVault = createVaultRepository(dstSql, { hash });
+
+    try {
+      expect((await srcVault.initialize()).ok).toBe(true);
+      expect((await srcMeta.initialize()).ok).toBe(true);
+      expect((await srcQueue.initialize(1)).ok).toBe(true);
+      expect((await dstVault.initialize()).ok).toBe(true);
+
+      const actor1 = await srcVault.getOrCreateLocalActorId();
+      const actor2 = await srcVault.getOrCreateLocalActorId();
+      expect(actor1.ok).toBe(true);
+      expect(actor2).toEqual(actor1);
+
+      const oggBytes = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 50,
+      });
+      const storedBlob = await srcBlobStore.putBlob({ chunks: [oggBytes] });
+      expect(storedBlob.ok).toBe(true);
+      if (!storedBlob.ok) return;
+      expect((await srcVault.recordBlob(storedBlob.value, 10_000)).ok).toBe(
+        true,
+      );
+
+      const createdKeep = await srcVault.createRecording({
+        recordingId: "rec-keep-1",
+        title: "Keep Across Restore",
+        source: "desktop_macos",
+        policy: DEFAULT_RECORDING_POLICY,
+        durationMs: 1_000,
+        createdAtMs: 10_000,
+      });
+      expect(createdKeep.ok).toBe(true);
+      expect(
+        (
+          await srcVault.attachTrack({
+            recordingId: "rec-keep-1",
+            trackRole: "local_mic",
+            blobId: storedBlob.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const createdDelete = await srcVault.createRecording({
+        recordingId: "rec-delete-1",
+        title: "Delete With Cascade",
+        source: "plaud_note",
+        policy: DEFAULT_RECORDING_POLICY,
+        durationMs: 1_000,
+        createdAtMs: 11_000,
+      });
+      expect(createdDelete.ok).toBe(true);
+      expect(
+        (
+          await srcMeta.upsertSummary(
+            {
+              recordingId: "rec-delete-1",
+              category: "Recordings",
+              meetingFolder: "2027-01-02 Delete",
+              title: "Delete With Cascade",
+              fileName: "summary.txt",
+              format: "text",
+              content: "Temporary summary to cascade on delete.",
+            },
+            11_500,
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (await srcMeta.enqueueTranscription("rec-delete-1", 11_600)).ok,
+      ).toBe(true);
+      const enqueuedJob = await srcQueue.enqueue(
+        {
+          jobId: "job-del-1",
+          recordingId: "rec-delete-1",
+          stage: "Transcribe",
+          policy: DEFAULT_RECORDING_POLICY,
+          routing: { kind: "AnyEligible" },
+          enqueuedAtMs: 11_700,
+        },
+        {
+          stage: "Transcribe",
+          recordingId: "rec-delete-1",
+          tracks: [
+            {
+              trackRole: "plaud_mixed",
+              audioPath: storedBlob.value.relativePath,
+            },
+          ],
+        },
+      );
+      expect(enqueuedJob.ok).toBe(true);
+
+      const deleted = await srcVault.deleteRecording("rec-delete-1", {
+        deletedAtMs: 12_000,
+      });
+      expect(deleted.ok).toBe(true);
+      const gone = await srcVault.getRecording("rec-delete-1");
+      expect(gone.ok).toBe(false);
+      expect(await srcMeta.listSummaries("rec-delete-1")).toEqual(ok([]));
+      expect(await srcMeta.hasQueuedTranscription("rec-delete-1")).toEqual(
+        ok(false),
+      );
+
+      const queueState = await srcQueue.getState();
+      expect(queueState.ok).toBe(true);
+      if (queueState.ok) {
+        expect(queueState.value.jobs["job-del-1"]).toBeUndefined();
+      }
+      const revokedRow = await srcSql.get(
+        "SELECT deleted, policy_version FROM queue_recording_policies WHERE recording_id = ?",
+        ["rec-delete-1"],
+      );
+      expect(revokedRow).toEqual(ok({ deleted: 1, policy_version: 2 }));
+
+      const syncOps = await srcVault.listSyncOps();
+      expect(syncOps.ok).toBe(true);
+      if (syncOps.ok && actor1.ok) {
+        expect(
+          syncOps.value.some(
+            (op) =>
+              op.kind === "DeleteRecording" &&
+              op.recordingId === "rec-delete-1" &&
+              op.hlc.deviceId === actor1.value,
+          ),
+        ).toBe(true);
+      }
+
+      const exported = await exportVault({
+        blobStore: srcBlobStore,
+        repository: srcVault,
+        hash,
+        exportedAtMs: 13_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+
+      const restored = await restoreVault(exported.value, {
+        blobStore: dstBlobStore,
+        repository: dstVault,
+        hash,
+        restoredAtMs: 14_000,
+      });
+      expect(restored.ok).toBe(true);
+      if (restored.ok) {
+        expect(restored.value.recordingCount).toBe(1);
+        expect(restored.value.blobCount).toBe(1);
+      }
+      const restoredRec = await dstVault.getRecording("rec-keep-1");
+      expect(restoredRec.ok).toBe(true);
+      if (restoredRec.ok) {
+        expect(restoredRec.value.title).toBe("Keep Across Restore");
+      }
+    } finally {
+      srcSql.close();
+      dstSql.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("desktop BlobFsAdapter promoteExclusive cleans up orphaned links on fsync failure and hasAnyFiles fails closed", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-blobfs-contract-"));
+    const realRoot = join(workDir, "real-root");
+    const linkRoot = join(workDir, "link-root");
+    try {
+      await mkdir(realRoot, { recursive: true });
+      await symlink(realRoot, linkRoot);
+      const canonicalRoot = await realpath(realRoot);
+
+      let failNextSync = true;
+      const fsAdapter = createDesktopBlobFsAdapter(linkRoot, {
+        async syncDir() {
+          if (failNextSync) {
+            failNextSync = false;
+            const errSync = Object.assign(new Error("simulated EIO on fsync"), {
+              code: "EIO",
+            });
+            throw errSync;
+          }
+        },
+      });
+
+      expect(fsAdapter.lockScopeKey).toBe(canonicalRoot);
+      expect(await fsAdapter.hasAnyFiles("blobs/sha256")).toEqual(ok(false));
+
+      const tempRes = await fsAdapter.writeTemp("p1", [
+        new Uint8Array([1, 2, 3, 4]),
+      ]);
+      expect(tempRes.ok).toBe(true);
+      if (!tempRes.ok) return;
+
+      const destRel = "blobs/sha256/ab/abcdef";
+      const firstPromote = await fsAdapter.promoteExclusive(
+        tempRes.value,
+        destRel,
+      );
+      expect(firstPromote.ok).toBe(false);
+      if (!firstPromote.ok) {
+        expect(firstPromote.error.kind).toBe("io-error");
+      }
+      expect(await fsAdapter.exists(destRel)).toEqual(ok(false));
+
+      const retryPromote = await fsAdapter.promoteExclusive(
+        tempRes.value,
+        destRel,
+      );
+      expect(retryPromote).toEqual(ok(undefined));
+      expect(await fsAdapter.exists(destRel)).toEqual(ok(true));
+      expect(await fsAdapter.hasAnyFiles("blobs/sha256")).toEqual(ok(true));
+
+      const tempRes2 = await fsAdapter.writeTemp("p2", [
+        new Uint8Array([5, 6, 7, 8]),
+      ]);
+      expect(tempRes2.ok).toBe(true);
+      if (!tempRes2.ok) return;
+      const dupPromote = await fsAdapter.promoteExclusive(
+        tempRes2.value,
+        destRel,
+      );
+      expect(dupPromote).toEqual(
+        err({ kind: "already-exists", path: destRel }),
+      );
+
+      const filePrefix = "not-a-dir";
+      await writeFile(join(realRoot, filePrefix), "plain-file");
+      const notDirCheck = await fsAdapter.hasAnyFiles(filePrefix);
+      expect(notDirCheck.ok).toBe(false);
+      if (!notDirCheck.ok) {
+        expect(notDirCheck.error.kind).toBe("io-error");
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("desktop BlobFsAdapter aligns lockScopeKey with lexical resolve(rootDir) across alias/../vault and serializes exclusive restores", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-blobfs-alias-"));
+    const nestedTarget = join(workDir, "nested", "other");
+    const aliasPath = join(workDir, "alias");
+    const directVaultDir = join(workDir, "vault");
+    const aliasParentVaultDir = `${aliasPath}/../vault`;
+    const srcDir = join(workDir, "src-vault");
+    const hash = createNodeSha256Adapter();
+    let seq = 0;
+
+    await mkdir(nestedTarget, { recursive: true });
+    await mkdir(directVaultDir, { recursive: true });
+    await symlink(nestedTarget, aliasPath);
+
+    const directFs = createDesktopBlobFsAdapter(directVaultDir);
+    const aliasFs = createDesktopBlobFsAdapter(aliasParentVaultDir);
+    const srcSql = createNodeSqliteAdapter(join(srcDir, "vault.sqlite"));
+    const dstSqlA = createNodeSqliteAdapter(
+      join(directVaultDir, "vault.sqlite"),
+    );
+    const dstSqlB = createNodeSqliteAdapter(
+      join(directVaultDir, "vault.sqlite"),
+    );
+
+    try {
+      expect(aliasFs.lockScopeKey).toBe(directFs.lockScopeKey);
+
+      const srcBlobStore = createBlobStore({
+        fs: createDesktopBlobFsAdapter(srcDir),
+        hash,
+        nextTempName: () => `src-${++seq}`,
+      });
+      const srcVault = createVaultRepository(srcSql, { hash });
+      expect((await srcVault.initialize()).ok).toBe(true);
+      const ogg = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 50,
+      });
+      const putRes = await srcBlobStore.putBlob({ chunks: [ogg] });
+      expect(putRes.ok).toBe(true);
+      if (!putRes.ok) return;
+      expect((await srcVault.recordBlob(putRes.value, 1_000)).ok).toBe(true);
+      const archiveRes = await exportVault({
+        blobStore: srcBlobStore,
+        repository: srcVault,
+        hash,
+        exportedAtMs: 2_000,
+      });
+      expect(archiveRes.ok).toBe(true);
+      if (!archiveRes.ok) return;
+
+      const dstVaultA = createVaultRepository(dstSqlA, { hash });
+      const dstVaultB = createVaultRepository(dstSqlB, { hash });
+      expect((await dstVaultA.initialize()).ok).toBe(true);
+      expect((await dstVaultB.initialize()).ok).toBe(true);
+
+      const dstStoreA = createBlobStore({
+        fs: directFs,
+        hash,
+        nextTempName: () => `dst-a-${++seq}`,
+      });
+      const dstStoreB = createBlobStore({
+        fs: aliasFs,
+        hash,
+        nextTempName: () => `dst-b-${++seq}`,
+      });
+      expect(dstStoreB.lockScopeKey).toBe(dstStoreA.lockScopeKey);
+
+      const [resA, resB] = await Promise.all([
+        restoreVault(archiveRes.value, {
+          blobStore: dstStoreA,
+          repository: dstVaultA,
+          hash,
+          restoredAtMs: 3_000,
+        }),
+        restoreVault(archiveRes.value, {
+          blobStore: dstStoreB,
+          repository: dstVaultB,
+          hash,
+          restoredAtMs: 3_001,
+        }),
+      ]);
+
+      const successes = [resA, resB].filter((r) => r.ok);
+      const failures = [resA, resB].filter((r) => !r.ok);
+      expect(successes).toHaveLength(1);
+      expect(failures).toHaveLength(1);
+      if (failures[0] !== undefined && !failures[0].ok) {
+        expect(failures[0].error.kind).toBe("target-vault-not-empty");
+      }
+    } finally {
+      srcSql.close();
+      dstSqlA.close();
+      dstSqlB.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("canonicalScopePath lowercases Windows UNC root prefixes after realpathNative and reads non-enumerable =D: env properties", () => {
+    const uncDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\Work",
+      env: {},
+      lstatSync: () => ({ isSymbolicLink: () => false }),
+      readlinkSync: () => {
+        throw new Error("ENOENT");
+      },
+      realpathNative: (p: string) => p,
+    };
+    expect(
+      canonicalScopePath("\\\\FileServer\\VaultShare\\vault.sqlite", uncDeps),
+    ).toBe("\\\\fileserver\\vaultshare\\vault.sqlite");
+    expect(
+      canonicalScopePath("\\\\FILESERVER\\VAULTSHARE\\vault.sqlite", uncDeps),
+    ).toBe("\\\\fileserver\\vaultshare\\vault.sqlite");
+
+    const hiddenEnv: Record<string, string | undefined> = {};
+    Object.defineProperty(hiddenEnv, "=D:", {
+      value: "D:\\Active",
+      enumerable: false,
+    });
+    expect(
+      canonicalScopePath("D:vault\\vault.sqlite", {
+        pathMod: win32,
+        cwd: () => "C:\\Work",
+        env: hiddenEnv,
+        lstatSync: () => {
+          throw new Error("ENOENT");
+        },
+        readlinkSync: () => {
+          throw new Error("ENOENT");
+        },
+        realpathNative: (p: string) => p,
+      }),
+    ).toBe("D:\\Active\\vault\\vault.sqlite");
+  });
+
+  test("node:sqlite detects reciprocal cross-adapter deadlocks across :memory: transactions without stalling", async () => {
+    const adapterA = createNodeSqliteAdapter(":memory:");
+    const adapterB = createNodeSqliteAdapter(":memory:");
+
+    try {
+      expect(
+        (
+          await adapterA.exec(
+            "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO kv VALUES ('a', 1);",
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await adapterB.exec(
+            "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO kv VALUES ('b', 2);",
+          )
+        ).ok,
+      ).toBe(true);
+
+      let markBothInTx: () => void = () => {};
+      const bothInTx = new Promise<void>((resolveGate) => {
+        markBothInTx = resolveGate;
+      });
+      let entered = 0;
+      const enterTxBarrier = async (): Promise<void> => {
+        entered += 1;
+        if (entered === 2) {
+          markBothInTx();
+        }
+        await bothInTx;
+      };
+
+      let aSawB: Awaited<ReturnType<typeof adapterB.get>> | undefined;
+      let bSawA: Awaited<ReturnType<typeof adapterA.get>> | undefined;
+
+      const txA = adapterA.transaction<string, SqlError>(async (tx) => {
+        await tx.run("UPDATE kv SET v = 10 WHERE k = 'a'");
+        await enterTxBarrier();
+        aSawB = await adapterB.get("SELECT v FROM kv WHERE k = 'b'");
+        if (!aSawB.ok) return aSawB;
+        return ok("a-committed");
+      });
+
+      const txB = adapterB.transaction<string, SqlError>(async (tx) => {
+        await tx.run("UPDATE kv SET v = 20 WHERE k = 'b'");
+        await enterTxBarrier();
+        bSawA = await adapterA.get("SELECT v FROM kv WHERE k = 'a'");
+        if (!bSawA.ok) return bSawA;
+        return ok("b-committed");
+      });
+
+      const raced = await Promise.race([
+        Promise.all([txA, txB]).then((results) => ({
+          timedOut: false as const,
+          results,
+        })),
+        Bun.sleep(250).then(() => ({ timedOut: true as const })),
+      ]);
+
+      expect(raced.timedOut).toBe(false);
+      if (raced.timedOut) return;
+
+      const [resA, resB] = raced.results;
+      const committed = [resA, resB].filter((r) => r.ok);
+      const failed = [resA, resB].filter((r) => !r.ok);
+      expect(committed).toHaveLength(1);
+      expect(failed).toHaveLength(1);
+      if (failed[0] !== undefined && !failed[0].ok) {
+        expect(failed[0].error.kind).toBe("sql-error");
+        expect(failed[0].error.message).toContain("deadlock");
+      }
+      expect(aSawB !== undefined && bSawA !== undefined).toBe(true);
+    } finally {
+      adapterA.close();
+      adapterB.close();
+    }
+  });
+
+  test("node:sqlite expires outgoing wait edges when originating transaction commits so B can read A without false deadlock", async () => {
+    const adapterA = createNodeSqliteAdapter(":memory:");
+    const adapterB = createNodeSqliteAdapter(":memory:");
+
+    try {
+      expect(
+        (
+          await adapterA.exec(
+            "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO kv VALUES ('a', 42);",
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await adapterB.exec(
+            "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO kv VALUES ('b', 7);",
+          )
+        ).ok,
+      ).toBe(true);
+
+      let markBEntered: () => void = () => {};
+      const bEntered = new Promise<void>((resolveGate) => {
+        markBEntered = resolveGate;
+      });
+      let releaseB: () => void = () => {};
+      const bCanReadA = new Promise<void>((resolveGate) => {
+        releaseB = resolveGate;
+      });
+
+      const txB = adapterB.transaction<
+        Awaited<ReturnType<typeof adapterA.get>>,
+        SqlError
+      >(async (tx) => {
+        await tx.run("UPDATE kv SET v = 7 WHERE k = 'b'");
+        markBEntered();
+        await bCanReadA;
+        const readA = await adapterA.get("SELECT v FROM kv WHERE k = 'a'");
+        return ok(readA);
+      });
+
+      await bEntered;
+
+      let queuedBRead: ReturnType<typeof adapterB.get> | undefined;
+      const txA = await adapterA.transaction<number, SqlError>(async (tx) => {
+        queuedBRead = adapterB.get("SELECT v FROM kv WHERE k = 'b'");
+        const winner = await Promise.race([
+          queuedBRead.then(() => "remote" as const),
+          tx.get("SELECT v FROM kv WHERE k = 'a'").then(() => "local" as const),
+        ]);
+        expect(winner).toBe("local");
+        return ok(42);
+      });
+      expect(txA).toEqual(ok(42));
+
+      releaseB();
+      const txBRes = await txB;
+      expect(txBRes).toEqual(ok(ok({ v: 42 })));
+      expect(queuedBRead).toBeDefined();
+      if (queuedBRead !== undefined) {
+        expect(await queuedBRead).toEqual(ok({ v: 7 }));
+      }
+    } finally {
+      adapterA.close();
+      adapterB.close();
+    }
+  });
+});

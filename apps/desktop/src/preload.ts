@@ -1,5 +1,61 @@
-import { contextBridge } from "electron";
+import { contextBridge, ipcRenderer } from "electron";
+import type { CaptureTelemetryEvent } from "./capture/types";
+import {
+  IPC_CHANNELS,
+  type DesktopIpcChannelMap,
+  type DesktopIpcInvokeChannel,
+  type DesktopPreloadApi,
+} from "./ipc-contract";
 
-contextBridge.exposeInMainWorld("cominutes", {
+function invokeTyped<K extends DesktopIpcInvokeChannel>(
+  channel: K,
+  ...args: DesktopIpcChannelMap[K]["request"] extends undefined
+    ? []
+    : [payload: DesktopIpcChannelMap[K]["request"]]
+): Promise<DesktopIpcChannelMap[K]["response"]> {
+  return ipcRenderer.invoke(channel, ...args);
+}
+
+const desktopApi: DesktopPreloadApi = {
   version: "0.1.0",
-});
+  capture: {
+    getState: () => invokeTyped(IPC_CHANNELS.captureGetState),
+    getStartupRecovery: () =>
+      invokeTyped(IPC_CHANNELS.captureGetStartupRecovery),
+    start: (payload) => invokeTyped(IPC_CHANNELS.captureStart, payload),
+    stop: () => invokeTyped(IPC_CHANNELS.captureStop),
+    recover: () => invokeTyped(IPC_CHANNELS.captureRecover),
+    onTelemetry: (listener: (event: CaptureTelemetryEvent) => void) => {
+      const wrapped = (_ipcEvent: unknown, event: CaptureTelemetryEvent) => {
+        listener(event);
+      };
+      ipcRenderer.on(IPC_CHANNELS.captureTelemetry, wrapped);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.captureTelemetry, wrapped);
+      };
+    },
+  },
+  plaud: {
+    scan: () => invokeTyped(IPC_CHANNELS.plaudScan),
+    probe: () => invokeTyped(IPC_CHANNELS.plaudProbe),
+    bootstrapKeys: (payload) =>
+      invokeTyped(IPC_CHANNELS.plaudBootstrapKeys, payload),
+    pair: (payload) => invokeTyped(IPC_CHANNELS.plaudPair, payload),
+    status: (payload) => invokeTyped(IPC_CHANNELS.plaudStatus, payload),
+    list: (payload) => invokeTyped(IPC_CHANNELS.plaudList, payload),
+    sync: (payload) => invokeTyped(IPC_CHANNELS.plaudSync, payload),
+    syncAll: (payload) => invokeTyped(IPC_CHANNELS.plaudSyncAll, payload),
+    deleteFromDevice: (payload) =>
+      invokeTyped(IPC_CHANNELS.plaudDelete, payload),
+    importFile: (payload) => invokeTyped(IPC_CHANNELS.plaudImportFile, payload),
+    importExport: (payload) =>
+      invokeTyped(IPC_CHANNELS.plaudImportExport, payload),
+  },
+  credentials: {
+    listStatuses: () => invokeTyped(IPC_CHANNELS.credentialsListStatuses),
+    set: (payload) => invokeTyped(IPC_CHANNELS.credentialsSet, payload),
+    clear: (payload) => invokeTyped(IPC_CHANNELS.credentialsClear, payload),
+  },
+};
+
+contextBridge.exposeInMainWorld("cominutes", desktopApi);
