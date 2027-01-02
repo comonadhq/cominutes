@@ -155,6 +155,46 @@ describe("Standalone cominutes-hubd Bun daemon [I2.2, I2.5, A4, A5, A6]", () => 
     },
   );
 
+  test.each([
+    ["::1", "::1", "[::1]"],
+    ["[::1]", "::1", "[::1]"],
+    ["127.0.0.1", "127.0.0.1", "127.0.0.1"],
+    ["localhost", "localhost", "localhost"],
+  ])(
+    "provides a usable daemon URL for %s",
+    async (hostname, address, urlHost) => {
+      const vaultDir = mkdtempSync(join(tmpdir(), "cominutes-hubd-url-"));
+      try {
+        const started = await startHubDaemon({ vaultDir, hostname, port: 0 });
+        if (started.ok === false)
+          throw new Error(JSON.stringify(started.error));
+        const daemon = started.value;
+        try {
+          expect(daemon.address).toBe(address);
+          expect(daemon.baseUrl).toBe(`http://${urlHost}:${daemon.port}`);
+          expect(new URL(daemon.baseUrl).hostname).toBe(urlHost);
+          const client = createHubHttpClient({
+            baseUrl: daemon.baseUrl,
+            identity: daemon.identity,
+            route: "loopback",
+            crypto: createNodeEd25519CryptoAdapter(),
+          });
+          expect(await client.health()).toMatchObject({
+            ok: true,
+            value: {
+              status: "HubActive",
+              hubDeviceId: daemon.identity.deviceId,
+            },
+          });
+        } finally {
+          await daemon.stop();
+        }
+      } finally {
+        rmSync(vaultDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   test("starts cominutes-hubd on ephemeral port 0, runs authenticated health + worker queue roundtrip, persists across restart and drains with 0 open listeners [I2.2, I2.5, A4, A5]", async () => {
     const vaultDir = mkdtempSync(join(tmpdir(), "cominutes-hubd-e2e-"));
     const crypto = createNodeEd25519CryptoAdapter();

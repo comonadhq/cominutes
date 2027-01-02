@@ -423,6 +423,12 @@ async function loadOrCreateHubIdentity(
   return ok(identity);
 }
 
+function formatUrlHost(host: string): string {
+  return host.includes(":") && host.startsWith("[") === false
+    ? `[${host}]`
+    : host;
+}
+
 export async function startHubDaemon(
   config: HubDaemonConfig,
 ): Promise<Result<RunningHubDaemon, HubDaemonError>> {
@@ -433,7 +439,11 @@ export async function startHubDaemon(
       message: "vaultDir cannot be empty",
     });
   }
-  const hostname = (config.hostname ?? DEFAULT_HUBD_HOST).trim();
+  const host = (config.hostname ?? DEFAULT_HUBD_HOST).trim();
+  const hostname =
+    host.startsWith("[") && host.endsWith("]") && host.includes(":")
+      ? host.slice(1, -1)
+      : host;
   if (hostname.length === 0) {
     return err({
       kind: "invalid-config",
@@ -602,7 +612,7 @@ export async function startHubDaemon(
     address: boundAddress,
     port: boundPort,
     route,
-    baseUrl: `${scheme}://${boundAddress}:${boundPort}`,
+    baseUrl: `${scheme}://${formatUrlHost(boundAddress)}:${boundPort}`,
     async stop(
       reason = "shutdown",
       timeoutMs = drainTimeoutMs,
