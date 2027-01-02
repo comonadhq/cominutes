@@ -6,7 +6,11 @@ import {
   type OAuth21Client,
   type OAuthFetchFn,
 } from "./oauth";
-import { defaultMcpHttpTransport } from "./transport";
+import {
+  defaultMcpHttpTransport,
+  type McpHttpRequest,
+  type McpHttpResponse,
+} from "./transport";
 import {
   DEFAULT_MCP_MAX_RESPONSE_BYTES,
   DEFAULT_MCP_REQUEST_TIMEOUT_MS,
@@ -32,6 +36,16 @@ export type HttpExternalMcpClientOptions = {
   readonly oauthClient?: OAuth21Client | undefined;
   readonly fetchFn?: OAuthFetchFn | undefined;
 };
+
+function parseSessionId(
+  headers: McpHttpResponse["headers"],
+): Result<string | undefined, ExternalMcpClientError> {
+  const id = headers["mcp-session-id"];
+  if (id !== undefined && !/^[\x21-\x7e]+$/.test(id)) {
+    return err({ kind: "invalid-response", message: "Invalid MCP session ID" });
+  }
+  return ok(id);
+}
 
 function parseSseFrame(
   block: string,
@@ -141,7 +155,10 @@ export function createHttpExternalMcpClient(
   let closed = false;
   let nextRequestId = 1;
 
-  function buildBaseHeaders(accessToken?: string): Record<string, string> {
+  function buildBaseHeaders(
+    accessToken: string | undefined,
+    requestSessionId = sessionId,
+  ): Record<string, string> {
     const headers: Record<string, string> = Object.create(null);
     if (config.headers !== undefined) {
       for (const [key, value] of Object.entries(config.headers)) {
@@ -156,8 +173,8 @@ export function createHttpExternalMcpClient(
     }
     headers["content-type"] = "application/json";
     headers["accept"] = "application/json, text/event-stream";
-    if (sessionId !== undefined) {
-      headers["mcp-session-id"] = sessionId;
+    if (requestSessionId !== undefined) {
+      headers["mcp-session-id"] = requestSessionId;
     }
     if (accessToken !== undefined) {
       headers["authorization"] = `Bearer ${accessToken}`;
@@ -210,15 +227,22 @@ export function createHttpExternalMcpClient(
     let accessToken = initialTokenRes.value;
 
     for (let attempt = 0; attempt < 2; attempt++) {
+      let responseSession: ReturnType<typeof parseSessionId> | undefined;
       const post = async (
         payload: Record<string, unknown>,
-        onEventStreamChunk?: (text: string) => boolean,
+        callbacks: Pick<
+          McpHttpRequest,
+          "onHeaders" | "onEventStreamChunk"
+        > = {},
       ) =>
         fetchFn({
-          onEventStreamChunk,
+          ...callbacks,
           url: validatedUrl.value.toString(),
           method: "POST",
-          headers: buildBaseHeaders(accessToken),
+          headers: buildBaseHeaders(
+            accessToken,
+            responseSession?.ok ? responseSession.value : undefined,
+          ),
           body: JSON.stringify(payload),
           timeoutMs,
           maxResponseBytes,
@@ -230,15 +254,25 @@ export function createHttpExternalMcpClient(
           : createSseReader(input.expectedId, (request) => {
               void post(serverRequestReply(request)).catch(() => undefined);
             });
-      const transportRes = await post(input.payload, reader?.consume);
+      const transportRes = await post(input.payload, {
+        onHeaders(headers) {
+          responseSession = parseSessionId(headers);
+        },
+        onEventStreamChunk:
+          reader === undefined
+            ? undefined
+            : (text) => responseSession?.ok === false || reader.consume(text),
+      });
       if (!transportRes.ok) {
         return transportRes;
       }
 
       const response = transportRes.value;
-      const returnedSessionId = response.headers["mcp-session-id"]?.trim();
-      if (returnedSessionId !== undefined && returnedSessionId.length > 0) {
-        sessionId = returnedSessionId;
+      if (response.status >= 200 && response.status < 300) {
+        const returnedSession =
+          responseSession ?? parseSessionId(response.headers);
+        if (!returnedSession.ok) return returnedSession;
+        sessionId = returnedSession.value ?? sessionId;
       }
 
       if (response.status === 401) {

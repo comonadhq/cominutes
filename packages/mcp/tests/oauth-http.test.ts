@@ -494,6 +494,129 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
     },
   );
 
+  test.each(["application/json", "text/event-stream"])(
+    "an invalid session ID on %s prevents all follow-up posts",
+    async (contentType) => {
+      let posts = 0;
+      const client = createHttpExternalMcpClient(
+        {
+          transport: "http",
+          serverId: "echo",
+          displayName: "Echo",
+          endpointUrl: oauthInput.resource,
+        },
+        {
+          credentialStore: createInMemoryCredentialStore(),
+          fetchFn: async ({ onHeaders, onEventStreamChunk }) => {
+            if (++posts > 1)
+              return ok({ status: 202, headers: {}, bodyText: "" });
+            const headers = {
+              "content-type": contentType,
+              "mcp-session-id": "session\r\nX-Other: fixture",
+            };
+            const result = '{"jsonrpc":"2.0","id":1,"result":{}}';
+            if (contentType === "text/event-stream") {
+              onHeaders?.(headers);
+              onEventStreamChunk?.(
+                'data: {"jsonrpc":"2.0","id":"srv","method":"ping"}\n\n' +
+                  "data: " +
+                  result +
+                  "\n\n",
+              );
+              return ok({ status: 200, headers, bodyText: "" });
+            }
+            return ok({ status: 200, headers, bodyText: result });
+          },
+        },
+      );
+      const connection = await client.connect();
+      expect(posts).toBe(1);
+      expect(connection).toMatchObject({
+        ok: false,
+        error: { kind: "invalid-response" },
+      });
+    },
+  );
+
+  test.each(["ping", "roots/list"])(
+    "the SSE initialize response assigns the session before the %s reply",
+    async (method) => {
+      const accepted = Promise.withResolvers<boolean>();
+      const posts: unknown[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const rpc: unknown = await req.json();
+          if (!isRecord(rpc)) return new Response(null, { status: 400 });
+          if (rpc["method"] === "initialize") {
+            const stream = new ReadableStream<Uint8Array>({
+              async start(controller) {
+                const send = (message: unknown) =>
+                  controller.enqueue(
+                    new TextEncoder().encode(
+                      "data: " + JSON.stringify(message) + "\n\n",
+                    ),
+                  );
+                send({ jsonrpc: "2.0", id: "srv-1", method });
+                if (await accepted.promise) {
+                  send({ jsonrpc: "2.0", id: rpc["id"], result: {} });
+                }
+                controller.close();
+              },
+            });
+            return new Response(stream, {
+              headers: {
+                "content-type": "text/event-stream",
+                "mcp-session-id": "sess-init-1",
+              },
+            });
+          }
+          const session = req.headers.get("mcp-session-id");
+          posts.push({ method: req.method, session, rpc });
+          const valid = session === "sess-init-1";
+          if (rpc["id"] === "srv-1") accepted.resolve(valid);
+          return new Response(null, { status: valid ? 202 : 400 });
+        },
+      });
+      servers.push(server);
+      const client = createHttpExternalMcpClient(
+        {
+          transport: "http",
+          serverId: "echo",
+          displayName: "Echo",
+          endpointUrl: "http://127.0.0.1:" + server.port + "/mcp",
+          timeoutMs: 1500,
+        },
+        { credentialStore: createInMemoryCredentialStore() },
+      );
+      try {
+        const connection = await client.connect();
+        expect(posts[0]).toEqual({
+          method: "POST",
+          session: "sess-init-1",
+          rpc: {
+            jsonrpc: "2.0",
+            id: "srv-1",
+            ...(method === "ping"
+              ? { result: {} }
+              : { error: { code: -32601, message: "Method not found" } }),
+          },
+        });
+        expect(connection).toMatchObject({
+          ok: true,
+          value: { sessionId: "sess-init-1" },
+        });
+        expect(posts[1]).toMatchObject({
+          session: "sess-init-1",
+          rpc: { method: "notifications/initialized" },
+        });
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   test("answers server requests on SSE before the tools/list response", async () => {
     const reply = Promise.withResolvers<unknown>();
     const server = Bun.serve({

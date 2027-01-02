@@ -7,6 +7,8 @@ export type McpHttpRequest = {
   readonly method: "GET" | "POST" | "DELETE";
   readonly headers: Readonly<Record<string, string>>;
   readonly body?: string | undefined;
+  readonly onHeaders?:
+    ((headers: McpHttpResponse["headers"]) => void) | undefined;
   readonly onEventStreamChunk?: ((text: string) => boolean) | undefined;
   readonly timeoutMs: number;
   readonly maxResponseBytes: number;
@@ -161,9 +163,10 @@ export const defaultMcpHttpTransport: McpHttpTransport = (
           }
         }
 
+        const successful = status >= 200 && status < 300;
+        if (successful) request.onHeaders?.(headers);
         const consume =
-          status >= 200 &&
-          status < 300 &&
+          successful &&
           headers["content-type"]?.toLowerCase().includes("text/event-stream")
             ? request.onEventStreamChunk
             : undefined;
