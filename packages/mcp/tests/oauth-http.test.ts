@@ -11,6 +11,7 @@ import {
   createHttpExternalMcpClient,
   createInMemoryCredentialStore,
   createOAuth21Client,
+  defaultMcpHttpTransport,
   discoverAuthorizationServerMetadata,
   discoverProtectedResourceMetadata,
   generatePkcePair,
@@ -1668,7 +1669,22 @@ test("close aborts an SSE reply after the stream returns its result", async () =
 
 async function holdRefresh() {
   const credentialStore = createInMemoryCredentialStore();
-  const client = createOAuth21Client({ credentialStore, timeoutMs: 10000 });
+  let aborts = 0;
+  const client = createOAuth21Client({
+    async fetchFn(request) {
+      const response = await defaultMcpHttpTransport(request);
+      if (!response.ok && response.error.kind === "request-aborted") aborts++;
+      return response;
+    },
+    credentialStore: {
+      ...credentialStore,
+      async getToken(id) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return credentialStore.getToken(id);
+      },
+    },
+    timeoutMs: 10000,
+  });
   const resource = "https://calendar.example.test/mcp";
   const serverId = "calendar";
   await credentialStore.setToken(serverId, {
@@ -1685,9 +1701,15 @@ async function holdRefresh() {
     port: 0,
     async fetch(request) {
       requests++;
-      await request.text();
+      const grant = new URLSearchParams(await request.text());
+      if (requests !== 1 || grant.get("refresh_token") !== "fixture")
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
       await refresh.wait(request);
-      return Response.json({ access_token: "fresh", expires_in: 3600 });
+      return Response.json({
+        access_token: "fresh",
+        refresh_token: "rotated",
+        expires_in: 3600,
+      });
     },
   });
   return {
@@ -1699,6 +1721,9 @@ async function holdRefresh() {
       clientId: "desktop",
       tokenEndpoint: server.url.href,
       resource,
+    },
+    get aborts() {
+      return aborts;
     },
     get requests() {
       return requests;
@@ -1800,3 +1825,59 @@ test("a late caller can join a shared refresh and keep it active", async () => {
     await server.stop(true);
   }
 });
+
+test.each(["succeeds", "aborts before joining", "aborts after joining"])(
+  "a late token lookup %s during a rotating refresh",
+  async (outcome) => {
+    const fixture = await holdRefresh();
+    const { client, input, refresh, server } = fixture;
+    const first = new AbortController();
+    const second = new AbortController();
+    const late = new AbortController();
+    const lookup = (signal: AbortSignal) =>
+      client.getValidAccessToken({ ...input, signal });
+    const aborted = { ok: false, error: { kind: "request-aborted" } };
+    try {
+      const original = lookup(first.signal);
+      const other = lookup(second.signal);
+      await refresh.started;
+      second.abort();
+      expect(await other).toMatchObject(aborted);
+      if (outcome === "aborts before joining") late.abort();
+      const joined = lookup(late.signal);
+      if (late.signal.aborted) expect(await joined).toMatchObject(aborted);
+      first.abort();
+      expect(await original).toMatchObject(aborted);
+
+      if (outcome === "succeeds") {
+        refresh.release();
+        expect({
+          result: await joined,
+          requests: fixture.requests,
+          aborts: fixture.aborts,
+        }).toMatchObject({
+          result: {
+            ok: true,
+            value: { accessToken: "fresh", refreshToken: "rotated" },
+          },
+          requests: 1,
+          aborts: 0,
+        });
+      } else {
+        if (outcome === "aborts after joining") {
+          expect(fixture.aborts).toBe(0);
+          late.abort();
+          expect(await joined).toMatchObject(aborted);
+        }
+        await refresh.done;
+        expect(refresh.aborted).toBe(true);
+        expect(fixture.requests).toBe(1);
+        expect(fixture.aborts).toBe(1);
+      }
+      expect(getEventListeners(late.signal, "abort")).toHaveLength(0);
+    } finally {
+      refresh.release();
+      await server.stop(true);
+    }
+  },
+);

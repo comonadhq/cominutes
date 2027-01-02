@@ -617,6 +617,15 @@ export function createOAuth21Client(
     });
   const consumedStates = new Map<string, number>();
 
+  function refreshKey(input: RefreshAccessTokenInput): string {
+    return JSON.stringify([
+      input.serverId.trim(),
+      input.resource,
+      input.clientId,
+      input.tokenEndpoint,
+    ]);
+  }
+
   function validAt(token: ExternalMcpOAuthTokenSet, timeMs: number): boolean {
     return (
       token.expiresAtMs === undefined ||
@@ -824,12 +833,7 @@ export function createOAuth21Client(
     },
 
     async refreshAccessToken(input) {
-      const key = JSON.stringify([
-        input.serverId.trim(),
-        input.resource,
-        input.clientId,
-        input.tokenEndpoint,
-      ]);
+      const key = refreshKey(input);
       if (input.serverId.trim().length === 0) {
         return err({ kind: "invalid-input", field: "serverId" });
       }
@@ -870,15 +874,17 @@ export function createOAuth21Client(
 
     async getValidAccessToken(input) {
       if (input.signal?.aborted) return aborted();
-      const stored = await boundToken(input.serverId, input.resource);
-      if (input.signal?.aborted) return aborted();
-      if (!stored.ok || validAt(stored.value, nowMs() + expirySkewMs))
-        return stored;
-      if (stored.value.refreshToken?.trim()) {
-        const refreshed = await this.refreshAccessToken(input);
+      if (!inFlightRefreshes.has(refreshKey(input))) {
+        const stored = await boundToken(input.serverId, input.resource);
         if (input.signal?.aborted) return aborted();
-        if (refreshed.ok && validAt(refreshed.value, nowMs())) return refreshed;
+        if (!stored.ok || validAt(stored.value, nowMs() + expirySkewMs))
+          return stored;
+        if (!stored.value.refreshToken?.trim())
+          return err({ kind: "oauth-token-expired", serverId: input.serverId });
       }
+      const refreshed = await this.refreshAccessToken(input);
+      if (input.signal?.aborted) return aborted();
+      if (refreshed.ok && validAt(refreshed.value, nowMs())) return refreshed;
       return err({ kind: "oauth-token-expired", serverId: input.serverId });
     },
   };
