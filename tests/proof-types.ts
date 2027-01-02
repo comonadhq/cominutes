@@ -513,3 +513,67 @@ export const arrows = {
   ...b03S1ArrowWitnesses,
   pairingQrRoundTrip,
 };
+
+import {
+  computeToolCallPayloadDigest,
+  evaluateCloudAssistantDispatch,
+  evaluateExternalMcpTaint,
+  redactErrorMessage,
+  redactSecrets,
+  stepToolCall,
+  type CloudAssistantDispatchDecision,
+  type CloudAssistantDispatchInput,
+  type ExternalMcpTaintAssessment,
+  type ExternalMcpTaintInput,
+  type PayloadDigest,
+  type PayloadDigestError,
+  type ToolCallDigestInput,
+  type ToolCallError,
+  type ToolCallEvent,
+  type ToolCallState,
+} from "../packages/core/src/assistant/index";
+import {
+  createAuthorizationRequest,
+  createExternalMcpGateway,
+  createSqliteAuditLogRepository,
+  type AuthorizationRequestResult,
+  type CreateAuthorizationRequestInput,
+  type ExternalMcpGateway,
+  type ExternalMcpGatewayOptions,
+  type OAuthClientError,
+  type SqliteAuditLogRepository,
+} from "../packages/mcp/src/index";
+import type { SqlAdapter } from "../packages/core/src/db/schema";
+
+export type AuditText = string;
+
+export const b10S1ArrowWitnesses = {
+  redactSecrets: redactSecrets satisfies (text: AuditText) => AuditText,
+  redactErrorMessage: redactErrorMessage satisfies (
+    text: AuditText,
+  ) => AuditText,
+  redactAuditError: (text: AuditText): AuditText =>
+    redactErrorMessage(redactSecrets(text)),
+  computeToolCallPayloadDigest: computeToolCallPayloadDigest satisfies (
+    input: ToolCallDigestInput,
+  ) => Result<PayloadDigest, PayloadDigestError>,
+  stepToolCall: stepToolCall satisfies (
+    state: ToolCallState,
+    event: ToolCallEvent,
+  ) => Result<ToolCallState, ToolCallError>,
+  evaluateExternalMcpTaint: evaluateExternalMcpTaint satisfies (
+    input: ExternalMcpTaintInput,
+  ) => ExternalMcpTaintAssessment,
+  evaluateCloudAssistantDispatch: evaluateCloudAssistantDispatch satisfies (
+    input: CloudAssistantDispatchInput,
+  ) => CloudAssistantDispatchDecision,
+  createAuthorizationRequest: createAuthorizationRequest satisfies (
+    input: CreateAuthorizationRequestInput,
+  ) => Result<AuthorizationRequestResult, OAuthClientError>,
+  createExternalMcpGateway: createExternalMcpGateway satisfies (
+    options: ExternalMcpGatewayOptions,
+  ) => ExternalMcpGateway,
+  createSqliteAuditLogRepository: createSqliteAuditLogRepository satisfies (
+    sql: SqlAdapter,
+  ) => SqliteAuditLogRepository,
+};

@@ -1,0 +1,308 @@
+{
+  "version": 1,
+  "change": "b10-s1-external-mcp",
+  "base": "020d9795f8715a1bde49207786ed657e5f4cfe91",
+  "scope": [
+    {
+      "path": ".astack/proof-coverage.json",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": ".astack/proof/b10-s1-external-mcp.json",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": ".astack/proof/web.json",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "docs/b10-s1-spec.md",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/core/src/assistant/audit.ts",
+      "obligation": "MCP-AUDIT-1"
+    },
+    {
+      "path": "packages/core/src/assistant/digest.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/core/src/assistant/index.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/core/src/assistant/redaction.ts",
+      "obligation": "MCP-AUDIT-1"
+    },
+    {
+      "path": "packages/core/src/assistant/taint.ts",
+      "obligation": "MCP-TAINT-1"
+    },
+    {
+      "path": "packages/core/src/assistant/tool-call.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/core/src/index.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/core/tests/assistant.test.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/src/client/credentials.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/src/client/endpoints.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/src/client/http.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/src/client/index.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/src/client/oauth.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/src/client/registry.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/src/client/stdio.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/src/client/transport.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/src/client/types.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/src/guard/audit.ts",
+      "obligation": "MCP-AUDIT-1"
+    },
+    {
+      "path": "packages/mcp/src/guard/gateway.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/src/guard/index.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/src/index.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/tests/gateway.test.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/tests/oauth-http.test.ts",
+      "obligation": "MCP-OAUTH-1"
+    },
+    {
+      "path": "packages/mcp/tests/registry.test.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "packages/mcp/tests/stdio.test.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "tests/b10-s1.test.ts",
+      "obligation": "MCP-APPROVAL-1"
+    },
+    {
+      "path": "tests/proof-types.ts",
+      "obligation": "MCP-APPROVAL-1"
+    }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/mcp/src/guard/gateway.ts",
+      "symbol": "ExternalMcpGateway"
+    },
+    "terms": [
+      "Vault owner",
+      "ExternalMcp",
+      "InferencePolicy",
+      "McpVisibility",
+      "LocalOnly"
+    ],
+    "invariants": [
+      {
+        "name": "The gateway blocks cloud dispatch of LocalOnly audio and text without an owner override.",
+        "modelRef": "NoPostDowngradeDispatch"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D5"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D5"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": [
+        "MCP-OAUTH-1",
+        "MCP-APPROVAL-1",
+        "MCP-TAINT-1",
+        "MCP-AUDIT-1",
+        "LOCALONLY-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "AuditText",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "AuditText"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "redactSecrets",
+        "from": "AuditText",
+        "to": "AuditText",
+        "link": {
+          "path": "packages/core/src/assistant/redaction.ts",
+          "symbol": "redactSecrets"
+        },
+        "effects": []
+      },
+      {
+        "name": "redactErrorMessage",
+        "from": "AuditText",
+        "to": "AuditText",
+        "link": {
+          "path": "packages/core/src/assistant/redaction.ts",
+          "symbol": "redactErrorMessage"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["redactErrorMessage", "redactSecrets"],
+        "op": "o"
+      }
+    ],
+    "equality": "Exact string equality preserves the redaction marker and all remaining text after each operation.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:mcp-redaction"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:mcp-redaction"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:mcp-redaction"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "The gateway checks tool risk, binds approval to the argument digest and records decisions in SQLite.",
+    "callersKnow": [
+      "The OAuth client binds each token to one resource.",
+      "Each write needs owner approval. A change to the arguments invalidates the approval.",
+      "The owner must acknowledge each LocalOnly recording before an external call."
+    ],
+    "deletionTest": "Without the gateway, each caller must enforce approval, check taint and redact audit data before dispatch.",
+    "alternatives": [
+      {
+        "name": "Approve a tool by name.",
+        "rejectedBecause": "The caller could change the arguments after approval."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/core/src/assistant/taint.ts",
+          "symbol": "evaluateCloudAssistantDispatch"
+        },
+        "modelAction": "SendCloudText"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/assistant/taint.ts",
+          "symbol": "evaluateCloudAssistantDispatch"
+        },
+        "modelAction": "SendCloudAudio"
+      }
+    ],
+    "omitted": [
+      "The model covers cloud inference without an owner override. It excludes tool calls and owner overrides."
+    ]
+  },
+  "model": {
+    "module": "formal/LocalOnlyBarrier.tla",
+    "config": "formal/LocalOnlyBarrier.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two stage policies for audio and text across generations 1 to 3",
+      "Four visibility values",
+      "In-flight cloud dispatches and weak-fairness downgrade draining"
+    ],
+    "fairness": [
+      "WF_vars(CancelInFlightCloudLease)",
+      "WF_vars(MirrorApplyTombstone)"
+    ],
+    "invariants": [
+      "TypeOK",
+      "NoForbiddenAudioCommit",
+      "NoForbiddenTextCommit",
+      "NoPostDowngradeDispatch",
+      "LocalOnlyAudioNeverInCloud",
+      "LocalOnlyTextNeverInCloud",
+      "LocalOnlyOrHubMcpNeverMirrored",
+      "PendingDowngradeConsistent",
+      "LocalOnlyBarrier"
+    ],
+    "properties": ["TombstoneEventuallyDrains", "CloudCancelEventuallyDrains"]
+  },
+  "negative": {
+    "file": "formal/LocalOnlyBarrier.tla",
+    "action": "SendCloudAudio",
+    "original": "/\\ audioPolicy = \"CloudAllowed\"",
+    "replacement": "/\\ TRUE",
+    "defect": "LocalOnly audio can dispatch to a cloud worker.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoPostDowngradeDispatch"
+    }
+  },
+  "limits": [
+    "LocalOnlyBarrier checks three policy generations. It does not model OAuth, approval tokens or SQLite.",
+    "The tests use a synthetic transport and an in-memory database. The composition laws cover error text only."
+  ]
+}

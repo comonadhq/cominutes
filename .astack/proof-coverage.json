@@ -9,7 +9,8 @@
     "docs/b04-s1-spec.md",
     "docs/b04-s2-spec.md",
     "docs/b03-s1-spec.md",
-    "docs/web-spec.md"
+    "docs/web-spec.md",
+    "docs/b10-s1-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -48,7 +49,8 @@
     "apps/web/tests/meeting.test.ts",
     "apps/web/tests/demos.test.tsx",
     "apps/web/tests/waitlist.test.tsx",
-    "apps/web/tests/deploy.test.ts"
+    "apps/web/tests/deploy.test.ts",
+    "tests/b10-s1.test.ts"
   ],
   "links": [
     {
@@ -214,6 +216,22 @@
     {
       "criterion": "WEB-DEPLOY-1",
       "controls": ["web-deploy"]
+    },
+    {
+      "criterion": "MCP-OAUTH-1",
+      "controls": ["mcp-oauth"]
+    },
+    {
+      "criterion": "MCP-APPROVAL-1",
+      "controls": ["mcp-approval"]
+    },
+    {
+      "criterion": "MCP-TAINT-1",
+      "controls": ["mcp-taint"]
+    },
+    {
+      "criterion": "MCP-AUDIT-1",
+      "controls": ["mcp-audit", "mcp-redaction"]
     }
   ],
   "exemptions": [
