@@ -4185,4 +4185,168 @@ describe("B04/S2 Desktop workspace IPC, scratchpad, media protocol, worker engin
     expect(docB.actionItems[0]?.completed).toBe(false);
     expect(docARev2.actionItems[0]?.completed).toBe(false);
   });
+
+  test("renameSpeaker supports validated unlabeledTrackRole and segmentId targeting without altering other tracks", async () => {
+    const id = <T>(x: T): T => x;
+    const validUnlabeled = {
+      recordingId: "rec-unlabeled-1",
+      unlabeledTrackRole: "local_mic",
+      newSpeakerLabel: "  Alice  ",
+    };
+    const expectedUnlabeled = {
+      ok: true as const,
+      value: {
+        recordingId: "rec-unlabeled-1",
+        unlabeledTrackRole: "local_mic" as const,
+        newSpeakerLabel: "Alice",
+      },
+    };
+    assertExactStructuralEquality(
+      parseRenameSpeakerPayload(validUnlabeled),
+      expectedUnlabeled,
+    );
+    assertExactStructuralEquality(
+      id(parseRenameSpeakerPayload(validUnlabeled)),
+      expectedUnlabeled,
+    );
+    assertExactStructuralEquality(
+      parseRenameSpeakerPayload(id(validUnlabeled)),
+      expectedUnlabeled,
+    );
+
+    expect(
+      parseRenameSpeakerPayload({
+        recordingId: "rec-unlabeled-1",
+        unlabeledTrackRole: "invalid_track",
+        newSpeakerLabel: "Alice",
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseRenameSpeakerPayload({
+        recordingId: "rec-unlabeled-1",
+        unlabeledTrackRole: 42,
+        newSpeakerLabel: "Alice",
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseRenameSpeakerPayload({
+        recordingId: "rec-unlabeled-1",
+        newSpeakerLabel: "Alice",
+      }).ok,
+    ).toBe(false);
+
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-rename-unlabeled-"),
+    );
+    let clock = 1_760_610_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+    });
+
+    try {
+      const table = createDesktopIpcHandlerTable(services);
+      await services.vault.createRecording({
+        recordingId: "rec-unlabeled-1",
+        title: "Whisper Unlabeled Meeting",
+        source: "desktop_macos",
+        durationMs: 12_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-unlabeled-1", [
+        {
+          segmentId: "seg-mic-null-1",
+          trackRole: "local_mic",
+          startMs: 0,
+          endMs: 2_000,
+          text: "First mic line without stored speaker label.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-mic-blank-2",
+          trackRole: "local_mic",
+          speakerLabel: "   ",
+          startMs: 2_000,
+          endMs: 4_000,
+          text: "Second mic line with whitespace speaker label.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-mic-named-3",
+          trackRole: "local_mic",
+          speakerLabel: "Existing Named",
+          startMs: 4_000,
+          endMs: 6_000,
+          text: "Third mic line with explicit speaker label.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-sys-null-4",
+          trackRole: "system_audio",
+          startMs: 6_000,
+          endMs: 8_000,
+          text: "Remote system audio line without stored speaker label.",
+          revision: 1,
+        },
+      ]);
+
+      const renamedMic = await table[IPC_CHANNELS.recordingsRenameSpeaker]({
+        recordingId: "rec-unlabeled-1",
+        unlabeledTrackRole: "local_mic",
+        newSpeakerLabel: "Alice",
+      });
+      expect(renamedMic).toEqual({
+        ok: true,
+        value: {
+          recordingId: "rec-unlabeled-1",
+          updatedSegments: 2,
+        },
+      });
+
+      const segsAfterMic =
+        await services.vault.listTranscriptSegments("rec-unlabeled-1");
+      expect(segsAfterMic.ok).toBe(true);
+      if (!segsAfterMic.ok) return;
+      const byId = new Map(
+        segsAfterMic.value.map((seg) => [seg.segmentId, seg]),
+      );
+      expect(byId.get("seg-mic-null-1")?.speakerLabel).toBe("Alice");
+      expect(byId.get("seg-mic-blank-2")?.speakerLabel).toBe("Alice");
+      expect(byId.get("seg-mic-named-3")?.speakerLabel).toBe("Existing Named");
+      expect(byId.get("seg-sys-null-4")?.speakerLabel).toBeUndefined();
+
+      const renamedSingle = await table[IPC_CHANNELS.recordingsRenameSpeaker]({
+        recordingId: "rec-unlabeled-1",
+        segmentId: "seg-sys-null-4",
+        newSpeakerLabel: "Bob",
+      });
+      expect(renamedSingle).toEqual({
+        ok: true,
+        value: {
+          recordingId: "rec-unlabeled-1",
+          updatedSegments: 1,
+        },
+      });
+      const segsAfterSingle =
+        await services.vault.listTranscriptSegments("rec-unlabeled-1");
+      expect(segsAfterSingle.ok).toBe(true);
+      if (segsAfterSingle.ok) {
+        const sysSeg = segsAfterSingle.value.find(
+          (seg) => seg.segmentId === "seg-sys-null-4",
+        );
+        expect(sysSeg?.speakerLabel).toBe("Bob");
+      }
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

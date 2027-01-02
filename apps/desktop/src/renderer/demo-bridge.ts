@@ -1063,11 +1063,24 @@ export function createDemoPreloadApi(options?: {
         }
         let updated = 0;
         found.segments = found.segments.map((seg) => {
-          const matches =
-            payload.previousSpeakerLabel !== undefined
-              ? seg.speakerLabel === payload.previousSpeakerLabel
-              : seg.segmentId === payload.segmentId;
-          if (!matches) return seg;
+          const isUnlabeled =
+            seg.speakerLabel === undefined ||
+            seg.speakerLabel.trim().length === 0;
+          const matchesPrevious =
+            payload.previousSpeakerLabel !== undefined &&
+            seg.speakerLabel === payload.previousSpeakerLabel;
+          const matchesUnlabeledRole =
+            payload.unlabeledTrackRole !== undefined &&
+            isUnlabeled &&
+            seg.trackRole === payload.unlabeledTrackRole;
+          const matchesSegment =
+            payload.previousSpeakerLabel === undefined &&
+            payload.unlabeledTrackRole === undefined &&
+            payload.segmentId !== undefined &&
+            seg.segmentId === payload.segmentId;
+          if (!matchesPrevious && !matchesUnlabeledRole && !matchesSegment) {
+            return seg;
+          }
           updated += 1;
           return { ...seg, speakerLabel: payload.newSpeakerLabel };
         });

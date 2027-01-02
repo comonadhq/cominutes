@@ -2940,4 +2940,152 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("renaming fallback Vault Owner updates unlabeled local_mic segments while leaving unlabeled system_audio untouched", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-fallback-spk-"));
+    let clock = 1_760_530_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-unlabeled-ui",
+        title: "Unlabeled Dual Track",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-unlabeled-ui", [
+        {
+          segmentId: "seg-ui-mic-1",
+          trackRole: "local_mic",
+          startMs: 0,
+          endMs: 3_000,
+          text: "First local microphone statement",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ui-mic-2",
+          trackRole: "local_mic",
+          startMs: 3_000,
+          endMs: 6_000,
+          text: "Second local microphone statement",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ui-sys-1",
+          trackRole: "system_audio",
+          startMs: 6_000,
+          endMs: 9_000,
+          text: "Remote participant statement",
+          revision: 1,
+        },
+      ]);
+
+      const inProcess = createInProcessPreloadApi(services);
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("fallback-speaker-root");
+        await slot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector(
+              '[aria-label="Identify speaker Vault Owner"]',
+            ) !== null &&
+            slot.container.querySelector(
+              '[aria-label="Identify speaker Remote Speaker"]',
+            ) !== null,
+          "fallback speaker chips rendered for unlabeled tracks",
+        );
+
+        const ownerTrigger = slot.container.querySelector(
+          '[aria-label="Identify speaker Vault Owner"]',
+        );
+        expect(ownerTrigger).not.toBeNull();
+        const ownerPopover = ownerTrigger?.closest(
+          '[data-component="speaker-chip-popover"]',
+        );
+        expect(ownerPopover).not.toBeNull();
+
+        await dom.flush(() => {
+          ownerTrigger?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        await dom.waitFor(
+          () =>
+            ownerPopover?.querySelector(
+              'input[aria-label="Speaker display name"]',
+            ) !== null,
+          "speaker rename popover opened",
+        );
+
+        const nameInput = ownerPopover?.querySelector(
+          'input[aria-label="Speaker display name"]',
+        );
+        expect(nameInput).not.toBeNull();
+        await dom.flush(() => {
+          setControlValue(dom.window, nameInput, "Alice");
+        });
+
+        const saveBtn = Array.from(
+          ownerPopover?.querySelectorAll("button") ?? [],
+        ).find((btn) => (btn.textContent ?? "").trim() === "Save");
+        expect(saveBtn).toBeDefined();
+        await dom.flush(() => {
+          saveBtn?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector(
+              '[aria-label="Identify speaker Alice"]',
+            ) !== null,
+          "UI displays renamed speaker Alice",
+          1_500,
+        );
+        expect(
+          slot.container.querySelector(
+            '[aria-label="Identify speaker Remote Speaker"]',
+          ),
+        ).not.toBeNull();
+        expect(
+          slot.container.querySelector(
+            '[aria-label="Identify speaker Vault Owner"]',
+          ),
+        ).toBeNull();
+
+        const persisted =
+          await services.vault.listTranscriptSegments("rec-unlabeled-ui");
+        expect(persisted.ok).toBe(true);
+        if (persisted.ok) {
+          const byId = new Map(
+            persisted.value.map((seg) => [seg.segmentId, seg]),
+          );
+          expect(byId.get("seg-ui-mic-1")?.speakerLabel).toBe("Alice");
+          expect(byId.get("seg-ui-mic-2")?.speakerLabel).toBe("Alice");
+          expect(byId.get("seg-ui-sys-1")?.speakerLabel).toBeUndefined();
+        }
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

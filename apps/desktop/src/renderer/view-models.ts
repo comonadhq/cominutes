@@ -1,6 +1,7 @@
 import type {
   MinutesArtefact,
   RecordingSource,
+  TrackRole,
   TranscriptSegmentRecord,
   WordTiming,
 } from "@cominutes/core";
@@ -122,6 +123,36 @@ function wordsMatchSegment(
   return true;
 }
 
+export function fallbackSpeakerLabelForTrackRole(trackRole: TrackRole): string {
+  switch (trackRole) {
+    case "local_mic":
+      return "Vault Owner";
+    case "system_audio":
+      return "Remote Speaker";
+    case "plaud_mixed":
+      return "Speaker";
+    default: {
+      const exhaustive: never = trackRole;
+      return exhaustive;
+    }
+  }
+}
+
+export function fallbackTrackRoleForSpeakerLabel(
+  displayLabel: string,
+): TrackRole | undefined {
+  switch (displayLabel) {
+    case "Vault Owner":
+      return "local_mic";
+    case "Remote Speaker":
+      return "system_audio";
+    case "Speaker":
+      return "plaud_mixed";
+    default:
+      return undefined;
+  }
+}
+
 export function buildTranscriptLines(
   segments: readonly TranscriptSegmentViewInput[],
 ): readonly TranscriptLine[] {
@@ -160,11 +191,7 @@ export function buildTranscriptLines(
       speakerLabel:
         seg.speakerLabel !== undefined && seg.speakerLabel.trim().length > 0
           ? seg.speakerLabel
-          : seg.trackRole === "local_mic"
-            ? "Vault Owner"
-            : seg.trackRole === "system_audio"
-              ? "Remote Speaker"
-              : "Speaker",
+          : fallbackSpeakerLabelForTrackRole(seg.trackRole),
       startMs: seg.startMs,
       endMs: seg.endMs,
       text: seg.text,

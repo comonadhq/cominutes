@@ -6,6 +6,7 @@ import {
 } from "@cominutes/contracts";
 import {
   parseBlobId,
+  parseTrackRole,
   type BlobId,
   type MinutesArtefact,
   type RecordingPolicy,
@@ -214,6 +215,7 @@ export type RenameSpeakerIpcPayload = {
   readonly recordingId: string;
   readonly segmentId?: string;
   readonly previousSpeakerLabel?: string;
+  readonly unlabeledTrackRole?: TrackRole;
   readonly newSpeakerLabel: string;
 };
 
@@ -793,6 +795,7 @@ export function parseRenameSpeakerPayload(
   const newSpeakerLabel = input["newSpeakerLabel"];
   const segmentId = input["segmentId"];
   const previousSpeakerLabel = input["previousSpeakerLabel"];
+  const rawUnlabeledTrackRole = input["unlabeledTrackRole"];
   if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
     return err({
       kind: "ipc-invalid-input",
@@ -831,11 +834,37 @@ export function parseRenameSpeakerPayload(
       message: "previousSpeakerLabel must be a non-empty string when provided",
     });
   }
+  let unlabeledTrackRole: TrackRole | undefined;
+  if (rawUnlabeledTrackRole !== undefined) {
+    const parsedRole = parseTrackRole(rawUnlabeledTrackRole);
+    if (parsedRole === undefined) {
+      return err({
+        kind: "ipc-invalid-input",
+        field: "unlabeledTrackRole",
+        message:
+          "unlabeledTrackRole must be local_mic, system_audio, or plaud_mixed",
+      });
+    }
+    unlabeledTrackRole = parsedRole;
+  }
+  if (
+    segmentId === undefined &&
+    previousSpeakerLabel === undefined &&
+    unlabeledTrackRole === undefined
+  ) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "target",
+      message:
+        "At least one of segmentId, previousSpeakerLabel, or unlabeledTrackRole is required",
+    });
+  }
   return ok({
     recordingId,
     newSpeakerLabel: newSpeakerLabel.trim(),
     ...(segmentId !== undefined ? { segmentId } : {}),
     ...(previousSpeakerLabel !== undefined ? { previousSpeakerLabel } : {}),
+    ...(unlabeledTrackRole !== undefined ? { unlabeledTrackRole } : {}),
   });
 }
 

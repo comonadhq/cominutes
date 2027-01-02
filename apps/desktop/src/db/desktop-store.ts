@@ -8,6 +8,7 @@ import {
   type SqlAdapter,
   type SqlError,
   type SqlRow,
+  type TrackRole,
   type TranscriptSegmentInput,
   type WordTiming,
 } from "@cominutes/core";
@@ -180,6 +181,7 @@ export function parseDesktopProviderRoutingInput(
 export type RenameSpeakerInput = {
   readonly segmentId?: string;
   readonly previousSpeakerLabel?: string;
+  readonly unlabeledTrackRole?: TrackRole;
   readonly newSpeakerLabel: string;
 };
 
@@ -700,15 +702,54 @@ export function createDesktopMetadataStore(
       input: RenameSpeakerInput,
     ): Promise<Result<{ readonly updatedSegments: number }, SqlError>> {
       const nextLabel = input.newSpeakerLabel.trim();
-      if (
+      const previousSpeakerLabel =
         input.previousSpeakerLabel !== undefined &&
         input.previousSpeakerLabel.trim().length > 0
+          ? input.previousSpeakerLabel
+          : undefined;
+      const unlabeledTrackRole = input.unlabeledTrackRole;
+      if (
+        unlabeledTrackRole !== undefined &&
+        parseTrackRole(unlabeledTrackRole) === undefined
+      ) {
+        return err({
+          kind: "sql-error",
+          message: `Invalid track role for speaker rename: ${String(unlabeledTrackRole)}`,
+        });
+      }
+      if (
+        previousSpeakerLabel !== undefined &&
+        unlabeledTrackRole !== undefined
       ) {
         const res = await sql.run(
           `UPDATE transcript_segments
            SET speaker_label = ?
+           WHERE recording_id = ?
+             AND (
+               speaker_label = ?
+               OR ((speaker_label IS NULL OR TRIM(speaker_label) = '') AND track_role = ?)
+             )`,
+          [nextLabel, recordingId, previousSpeakerLabel, unlabeledTrackRole],
+        );
+        return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
+      }
+      if (previousSpeakerLabel !== undefined) {
+        const res = await sql.run(
+          `UPDATE transcript_segments
+           SET speaker_label = ?
            WHERE recording_id = ? AND speaker_label = ?`,
-          [nextLabel, recordingId, input.previousSpeakerLabel],
+          [nextLabel, recordingId, previousSpeakerLabel],
+        );
+        return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
+      }
+      if (unlabeledTrackRole !== undefined) {
+        const res = await sql.run(
+          `UPDATE transcript_segments
+           SET speaker_label = ?
+           WHERE recording_id = ?
+             AND (speaker_label IS NULL OR TRIM(speaker_label) = '')
+             AND track_role = ?`,
+          [nextLabel, recordingId, unlabeledTrackRole],
         );
         return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
       }
@@ -724,13 +765,7 @@ export function createDesktopMetadataStore(
         );
         return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
       }
-      const res = await sql.run(
-        `UPDATE transcript_segments
-         SET speaker_label = ?
-         WHERE recording_id = ? AND (speaker_label IS NULL OR length(trim(speaker_label)) = 0)`,
-        [nextLabel, recordingId],
-      );
-      return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
+      return ok({ updatedSegments: 0 });
     },
 
     async getScratchpad(

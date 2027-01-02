@@ -44,6 +44,7 @@ import {
 import type {
   DesktopPreloadApi,
   DesktopRecordingDetail,
+  RenameSpeakerIpcPayload,
 } from "../ipc-contract";
 import type { DesktopProviderInfo } from "../worker-engine";
 import { MiniRecorderView } from "./components/MiniRecorderView";
@@ -58,6 +59,7 @@ import {
   buildTranscriptLines,
   buildWaveformTracks,
   describeRecordingSource,
+  fallbackTrackRoleForSpeakerLabel,
   formatRelativeTimestamp,
   minutesArtefactToDocument,
 } from "./view-models";
@@ -1358,11 +1360,38 @@ export function DesktopApp({
     async (previousLabel: string, nextLabel: string): Promise<void> => {
       if (activeDetail === undefined) return;
       const targetRecordingId = activeDetail.recordingId;
-      const res = await api.recordings.renameSpeaker({
-        recordingId: targetRecordingId,
-        previousSpeakerLabel: previousLabel,
-        newSpeakerLabel: nextLabel,
-      });
+      const hasStoredLabel = activeDetail.segments.some(
+        (seg) => seg.speakerLabel === previousLabel,
+      );
+      const fallbackRole = fallbackTrackRoleForSpeakerLabel(previousLabel);
+      const hasUnlabeledFallback =
+        fallbackRole !== undefined &&
+        activeDetail.segments.some(
+          (seg) =>
+            seg.trackRole === fallbackRole &&
+            (seg.speakerLabel === undefined ||
+              seg.speakerLabel.trim().length === 0),
+        );
+      const payload: RenameSpeakerIpcPayload =
+        hasStoredLabel && hasUnlabeledFallback
+          ? {
+              recordingId: targetRecordingId,
+              previousSpeakerLabel: previousLabel,
+              unlabeledTrackRole: fallbackRole,
+              newSpeakerLabel: nextLabel,
+            }
+          : hasUnlabeledFallback
+            ? {
+                recordingId: targetRecordingId,
+                unlabeledTrackRole: fallbackRole,
+                newSpeakerLabel: nextLabel,
+              }
+            : {
+                recordingId: targetRecordingId,
+                previousSpeakerLabel: previousLabel,
+                newSpeakerLabel: nextLabel,
+              };
+      const res = await api.recordings.renameSpeaker(payload);
       if (!mountedRef.current) return;
       if (!res.ok) {
         setBanner({

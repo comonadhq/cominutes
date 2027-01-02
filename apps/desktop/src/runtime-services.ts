@@ -671,6 +671,9 @@ export async function createDesktopServices(options: {
         ...(input.previousSpeakerLabel !== undefined
           ? { previousSpeakerLabel: input.previousSpeakerLabel }
           : {}),
+        ...(input.unlabeledTrackRole !== undefined
+          ? { unlabeledTrackRole: input.unlabeledTrackRole }
+          : {}),
         newSpeakerLabel: input.newSpeakerLabel,
       });
       if (!renamed.ok) {
