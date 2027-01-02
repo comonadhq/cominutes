@@ -25,12 +25,12 @@ type Session = {
   release: () => void;
   handle: Awaited<ReturnType<BackgroundEncoder["start"]>>;
   pending: Promise<CaptureResult<void>>;
-  stopping: boolean;
+  encoderPhase: "recording" | "stopping" | "stopped";
   serials: Set<number>;
 };
 
 function snapshot(chunk: MobileAudioChunk): MobileAudioChunk {
-  return { ...chunk, bytes: new Uint8Array(chunk.bytes) };
+  return { ...chunk, bytes: Uint8Array.prototype.slice.call(chunk.bytes) };
 }
 
 export function createMobileCaptureSupervisor(deps: Dependencies) {
@@ -146,10 +146,14 @@ export function createMobileCaptureSupervisor(deps: Dependencies) {
           return { ok: true, value: undefined };
         }
         const owner = session;
-        if (!owner || owner !== active || owner.stopping)
+        if (!owner || owner !== active || owner.encoderPhase === "stopped")
           return { ok: false, error: "invalid-transition" };
         const result = await enqueue(owner, snapshot(chunk));
-        if (!result.ok && !owner.stopping && owner === active)
+        if (
+          !result.ok &&
+          owner.encoderPhase === "recording" &&
+          owner === active
+        )
           void stopAndSeal();
         return result;
       });
@@ -157,7 +161,7 @@ export function createMobileCaptureSupervisor(deps: Dependencies) {
         release,
         handle,
         pending: Promise.resolve({ ok: true, value: undefined }),
-        stopping: false,
+        encoderPhase: "recording",
         serials: new Set(),
       };
       active = session;
@@ -166,7 +170,11 @@ export function createMobileCaptureSupervisor(deps: Dependencies) {
       const drained = session.pending;
       setState(ready.value);
       const result = await drained;
-      if (!result.ok && !session.stopping && session === active)
+      if (
+        !result.ok &&
+        session.encoderPhase === "recording" &&
+        session === active
+      )
         await stopAndSeal();
       return result;
     } catch {
@@ -180,22 +188,25 @@ export function createMobileCaptureSupervisor(deps: Dependencies) {
     CaptureResult<MobileRecoveredRecording>
   > {
     const session = active;
-    if (!session || session.stopping || current.kind !== "Recording")
+    if (
+      !session ||
+      session.encoderPhase !== "recording" ||
+      current.kind !== "Recording"
+    )
       return { ok: false, error: "invalid-transition" };
-    session.stopping = true;
+    session.encoderPhase = "stopping";
     const { release } = session;
-    const pending = await session.pending;
-    let final: MobileAudioChunk | undefined;
     try {
-      final = await session.handle.stop();
+      const final = await session.handle.stop();
+      session.encoderPhase = "stopped";
+      if (final) enqueue(session, snapshot(final));
     } catch {
+      session.encoderPhase = "stopped";
+      await session.pending;
       return fail(release, "encoder");
     }
+    const pending = await session.pending;
     if (!pending.ok) return fail(release, pending.error);
-    if (final) {
-      const saved = await flush(snapshot(final));
-      if (!saved.ok) return fail(release, saved.error);
-    }
     try {
       const files = await storage.listFiles(current.meta.sessionId);
       const result = await seal(deps, current.meta, files, {

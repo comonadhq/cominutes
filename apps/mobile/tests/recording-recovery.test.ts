@@ -1,7 +1,11 @@
 import { once } from "node:events";
 import { afterEach, expect, test } from "bun:test";
 import { stepMobileCaptureState as step } from "../src/recording/state-machine";
-import type { CaptureResult, MobileCaptureState } from "../src/recording/types";
+import type {
+  CaptureResult,
+  MobileAudioChunk,
+  MobileCaptureState,
+} from "../src/recording/types";
 import { existsSync } from "node:fs";
 import {
   lstat,
@@ -193,6 +197,117 @@ test("stop drains queued and final chunks before publishing Sealed and releasing
   expect(await deps.storage.listSessions()).toEqual([]);
   expect((await capture.start("next")).ok).toBe(true);
 });
+
+async function blockFirstChunk() {
+  const deps = await fixture();
+  const final = Promise.withResolvers<MobileAudioChunk>();
+  const startEncoder = deps.encoder.start;
+  deps.encoder.start = async (meta, emit) => {
+    await startEncoder(meta, emit);
+    return { stop: () => final.promise };
+  };
+  const capture = createMobileCaptureSupervisor(deps);
+  expect((await capture.start("live")).ok).toBe(true);
+  const blocked = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const promote = deps.storage.promoteExclusive;
+  deps.storage.promoteExclusive = async (temp, path) => {
+    blocked.resolve();
+    await resume.promise;
+    await promote(temp, path);
+  };
+  const first = deps.flush(silence(1));
+  await blocked.promise;
+  return { deps, capture, first, final, release: resume.resolve };
+}
+
+test("stop accepts encoder chunks until the final chunk and seals the original bytes in order", async () => {
+  const { deps, capture, first, final, release } = await blockFirstChunk();
+  const sequences: number[] = [];
+  capture.subscribe(() => {
+    const state = capture.state();
+    if (state.kind === "Recording") sequences.push(state.sequence);
+  });
+  const stopping = capture.stopAndSeal();
+  const second = silence(2);
+  const writing = deps.flush(second);
+  second.bytes.fill(0);
+  const third = silence(3);
+  final.resolve(third);
+  await final.promise;
+  third.bytes.fill(0);
+  const late = deps.flush(silence(4));
+  const duplicate = capture.stopAndSeal();
+  const restart = capture.start("next");
+  release();
+  const result = await stopping;
+  expect(await first).toEqual({ ok: true, value: undefined });
+  expect(await writing).toEqual({ ok: true, value: undefined });
+  for (const attempt of [late, duplicate, restart])
+    expect(await attempt).toEqual({ ok: false, error: "invalid-transition" });
+  expect(sequences).toEqual([1, 2, 3]);
+  const bytes = Buffer.concat([
+    silence(1).bytes,
+    silence(2).bytes,
+    silence(3).bytes,
+  ]);
+  expect(result).toMatchObject({
+    ok: true,
+    value: {
+      chunkCount: 3,
+      recovered: false,
+      blobId: createHash("sha256").update(bytes).digest("hex"),
+    },
+  });
+  if (!result.ok) throw Error(result.error);
+  expect(capture.state()).toEqual({ kind: "Sealed", recording: result.value });
+  expect(await deps.blobs.getVerifiedBlob(result.value.blobId)).toEqual({
+    ok: true,
+    value: bytes,
+  });
+});
+
+test.each(["encoder", "storage"])(
+  "stop keeps the lease until pending writes settle on %s failure",
+  async (error) => {
+    const { deps, capture, first, final, release } = await blockFirstChunk();
+    const stopping = capture.stopAndSeal();
+    if (error === "storage") {
+      deps.storage.promoteExclusive = async () => {
+        throw Error("write failed");
+      };
+    }
+    const second = deps.flush(silence(2));
+    if (error === "encoder") final.reject(Error("stop failed"));
+    else final.resolve(silence(3));
+    const other = createMobileCaptureSupervisor(deps);
+    const during = await other.recoverInterruptedSessions();
+    const state = capture.state().kind;
+    release();
+    expect(await stopping).toEqual({ ok: false, error });
+    expect(during).toEqual({ recordings: [], failures: [] });
+    expect(state).toBe("Recording");
+    expect(await first).toEqual({ ok: true, value: undefined });
+    expect(await second).toEqual(
+      error === "encoder"
+        ? { ok: true, value: undefined }
+        : { ok: false, error: "storage" },
+    );
+    expect(capture.state()).toEqual({ kind: "Failed", error });
+    expect(deps.records.size).toBe(0);
+    const recovered = await other.recoverInterruptedSessions();
+    expect(recovered).toMatchObject({
+      failures: [],
+      recordings: [
+        {
+          sessionId: "live",
+          recovered: true,
+          chunkCount: error === "encoder" ? 2 : 1,
+        },
+      ],
+    });
+  },
+);
 
 test("occupied directories and competing publications never lose the first writer's bytes", async () => {
   const deps = await fixture();
