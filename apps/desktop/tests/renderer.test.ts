@@ -3088,4 +3088,219 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("Generate Minutes flushes and awaits pending or dirty scratchpad saves before invoking generation and aborts on save failure", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-flush-minutes-"));
+    let clock = 1_760_540_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+    const observedPrompts: string[] = [];
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+      httpFetcher: async (request) => {
+        const bodyText =
+          typeof request.body === "string"
+            ? request.body
+            : new TextDecoder().decode(request.body);
+        observedPrompts.push(bodyText);
+        const payload = JSON.stringify({
+          summary: `Minutes generated with prompt #${observedPrompts.length}`,
+          decisions: [],
+          actionItems: [],
+          topics: [],
+          citations: [
+            {
+              recordingId: "rec-flush-min",
+              segmentId: "seg-flush-1",
+              trackRole: "local_mic",
+              startMs: 0,
+              endMs: 2_000,
+              quote: "Already transcribed meeting line",
+            },
+          ],
+        });
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            message: { role: "assistant", content: payload },
+          }),
+        };
+      },
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-flush-min",
+        title: "Minutes Flush Check",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-flush-min", [
+        {
+          segmentId: "seg-flush-1",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 0,
+          endMs: 2_000,
+          text: "Already transcribed meeting line",
+          revision: 1,
+        },
+      ]);
+      await services.metadata.saveScratchpad(
+        "rec-flush-min",
+        "Stale old notes",
+        tick(),
+      );
+
+      const inProcess = createInProcessPreloadApi(services);
+      const origSave = inProcess.api.recordings.saveScratchpad;
+      const origGenerate = inProcess.api.minutes.generate;
+      const events: string[] = [];
+      let failNextSave = false;
+      let generateCalls = 0;
+
+      const wrappedApi = {
+        ...inProcess.api,
+        recordings: {
+          ...inProcess.api.recordings,
+          saveScratchpad: async (req: Parameters<typeof origSave>[0]) => {
+            events.push(`save:start:${req.markdownText}`);
+            await new Promise<void>((resolve) => setTimeout(resolve, 40));
+            if (failNextSave) {
+              events.push(`save:fail:${req.markdownText}`);
+              return {
+                ok: false as const,
+                error: {
+                  kind: "storage-error" as const,
+                  message: "Scratchpad write rejected",
+                },
+              };
+            }
+            const res = await origSave(req);
+            events.push(`save:end:${req.markdownText}`);
+            return res;
+          },
+        },
+        minutes: {
+          ...inProcess.api.minutes,
+          generate: async (req: Parameters<typeof origGenerate>[0]) => {
+            generateCalls += 1;
+            events.push(`generate:start:${generateCalls}`);
+            return origGenerate(req);
+          },
+        },
+      };
+
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("flush-minutes-root");
+        const getPadValue = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Owner scratchpad"]') ??
+              {},
+            "value",
+          );
+        const getGenerateButton = () =>
+          slot.container.querySelector('[aria-label="Generate Minutes"]');
+
+        await slot.render(
+          createElement(DesktopApp, {
+            api: wrappedApi,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () => getPadValue() === "Stale old notes",
+          "initial persisted scratchpad loaded",
+        );
+
+        await dom.flush(() => {
+          setControlValue(
+            dom.window,
+            slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+            "Urgent fresh cue before debounce",
+          );
+        });
+        await dom.flush(() => {
+          getGenerateButton()?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+
+        await dom.waitFor(
+          () =>
+            (
+              slot.container.querySelector('[data-slot="workspace-banner"]')
+                ?.textContent ?? ""
+            ).includes("Generated Minutes Rev 1"),
+          "Minutes Rev 1 generated after scratchpad flush",
+          2_000,
+        );
+
+        expect(events).toEqual([
+          "save:start:Urgent fresh cue before debounce",
+          "save:end:Urgent fresh cue before debounce",
+          "generate:start:1",
+        ]);
+        expect(observedPrompts[0]).toContain(
+          "Urgent fresh cue before debounce",
+        );
+        expect(observedPrompts[0]).not.toContain("Stale old notes");
+
+        failNextSave = true;
+        await dom.flush(() => {
+          setControlValue(
+            dom.window,
+            slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+            "Draft whose save fails",
+          );
+        });
+        await dom.flush(() => {
+          getGenerateButton()?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+
+        await dom.waitFor(
+          () =>
+            (
+              slot.container.querySelector('[data-slot="workspace-banner"]')
+                ?.textContent ?? ""
+            ).includes("Scratchpad write rejected"),
+          "failed scratchpad save aborted Generate Minutes with error banner",
+          1_500,
+        );
+        expect(generateCalls).toBe(1);
+        expect(Reflect.get(getGenerateButton() ?? {}, "disabled")).toBe(false);
+
+        failNextSave = false;
+        await dom.flush(() => {
+          getGenerateButton()?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        await dom.waitFor(
+          () =>
+            (
+              slot.container.querySelector('[data-slot="workspace-banner"]')
+                ?.textContent ?? ""
+            ).includes("Generated Minutes Rev 2"),
+          "retrying Generate Minutes flushed dirty scratchpad and generated Rev 2",
+          2_000,
+        );
+        expect(generateCalls).toBe(2);
+        expect(observedPrompts[1]).toContain("Draft whose save fails");
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

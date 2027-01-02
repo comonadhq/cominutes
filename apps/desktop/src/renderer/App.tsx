@@ -4,7 +4,7 @@ import {
   type WireRecordingPolicy,
   type WireSearchHit,
 } from "@cominutes/contracts";
-import type { RecordingRecord } from "@cominutes/core";
+import type { RecordingRecord, Result } from "@cominutes/core";
 import {
   ActionButton,
   AgentBridgeProvider,
@@ -253,6 +253,7 @@ export function DesktopApp({
         readonly markdownText: string;
         readonly persisted: DesktopRecordingDetail["scratchpad"];
         readonly saveState: "saved" | "dirty" | "saving";
+        readonly lastError?: string;
       }
     >
   >(new Map());
@@ -363,19 +364,22 @@ export function DesktopApp({
           if (!mountedRef.current) return;
           if (!res.ok) {
             bumpScratchpadEditRev(recordingId);
+            const message =
+              "message" in res.error ? res.error.message : res.error.kind;
             const currentLocal =
               latestLocalScratchpadRef.current.get(recordingId);
             latestLocalScratchpadRef.current.set(recordingId, {
               markdownText: entry.pendingMarkdown ?? markdownToSave,
               persisted: currentLocal?.persisted,
               saveState: "dirty",
+              lastError: message,
             });
             if (activeDetailIdRef.current === recordingId) {
               setScratchpadStatus("dirty");
             }
             setBanner({
               tone: "error",
-              text: "message" in res.error ? res.error.message : res.error.kind,
+              text: message,
             });
             return;
           }
@@ -404,19 +408,22 @@ export function DesktopApp({
         .catch((cause: unknown) => {
           if (!mountedRef.current) return;
           bumpScratchpadEditRev(recordingId);
+          const message =
+            cause instanceof Error ? cause.message : String(cause);
           const currentLocal =
             latestLocalScratchpadRef.current.get(recordingId);
           latestLocalScratchpadRef.current.set(recordingId, {
             markdownText: entry.pendingMarkdown ?? markdownToSave,
             persisted: currentLocal?.persisted,
             saveState: "dirty",
+            lastError: message,
           });
           if (activeDetailIdRef.current === recordingId) {
             setScratchpadStatus("dirty");
           }
           setBanner({
             tone: "error",
-            text: cause instanceof Error ? cause.message : String(cause),
+            text: message,
           });
         })
         .finally(() => {
@@ -451,6 +458,67 @@ export function DesktopApp({
       drainScratchpadQueue(recordingId);
     },
     [drainScratchpadQueue],
+  );
+
+  const flushAndAwaitScratchpad = useCallback(
+    async (recordingId: string): Promise<Result<void, string>> => {
+      const cachedAtStart = latestLocalScratchpadRef.current.get(recordingId);
+      const existingEntry = scratchpadQueueRef.current.get(recordingId);
+      if (
+        cachedAtStart?.saveState === "dirty" &&
+        existingEntry?.pendingMarkdown === undefined &&
+        existingEntry?.inFlight === undefined
+      ) {
+        const retryEntry = getOrCreateScratchpadEntry(recordingId);
+        if (retryEntry.debounceTimer !== undefined) {
+          clearTimeout(retryEntry.debounceTimer);
+          retryEntry.debounceTimer = undefined;
+        }
+        retryEntry.pendingMarkdown = cachedAtStart.markdownText;
+        drainScratchpadQueue(recordingId);
+      }
+
+      const maxSteps = 64;
+      for (let step = 0; step < maxSteps; step += 1) {
+        const entry = scratchpadQueueRef.current.get(recordingId);
+        if (entry === undefined) {
+          break;
+        }
+        if (entry.debounceTimer !== undefined) {
+          clearTimeout(entry.debounceTimer);
+          entry.debounceTimer = undefined;
+        }
+        if (
+          entry.inFlight === undefined &&
+          entry.pendingMarkdown !== undefined
+        ) {
+          drainScratchpadQueue(recordingId);
+        }
+        const activeFlight = entry.inFlight;
+        if (activeFlight === undefined) {
+          break;
+        }
+        await activeFlight;
+      }
+
+      const finalEntry = scratchpadQueueRef.current.get(recordingId);
+      const finalLocal = latestLocalScratchpadRef.current.get(recordingId);
+      if (
+        finalEntry?.pendingMarkdown !== undefined ||
+        finalEntry?.inFlight !== undefined ||
+        finalLocal?.saveState === "dirty" ||
+        finalLocal?.saveState === "saving"
+      ) {
+        return {
+          ok: false,
+          error:
+            finalLocal?.lastError ??
+            "Failed to save owner scratchpad before generating Minutes.",
+        };
+      }
+      return { ok: true, value: undefined };
+    },
+    [drainScratchpadQueue, getOrCreateScratchpadEntry],
   );
 
   useEffect(() => {
@@ -1277,6 +1345,13 @@ export function DesktopApp({
     const targetRecordingId = activeDetail.recordingId;
     setGeneratingMinutes(true);
     setBanner(undefined);
+    const flushed = await flushAndAwaitScratchpad(targetRecordingId);
+    if (!mountedRef.current) return;
+    if (!flushed.ok) {
+      setGeneratingMinutes(false);
+      setBanner({ tone: "error", text: flushed.error });
+      return;
+    }
     const res = await api.minutes.generate({
       recordingId: targetRecordingId,
       audioProviderId: routing.audioProviderId,
@@ -1308,7 +1383,14 @@ export function DesktopApp({
     if (mountedRef.current && qRes.ok) {
       setPendingJobs(qRes.value.pendingCount + qRes.value.leasedCount);
     }
-  }, [activeDetail, api, currentTimeMs, loadRecordingDetail, routing]);
+  }, [
+    activeDetail,
+    api,
+    currentTimeMs,
+    flushAndAwaitScratchpad,
+    loadRecordingDetail,
+    routing,
+  ]);
 
   const handleConfirmDelete = useCallback(async (): Promise<void> => {
     if (activeDetail === undefined) return;
