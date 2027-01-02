@@ -1,12 +1,18 @@
 import {
+  applySyncOps,
   canCloudWorkerReceive,
   canLocalHubMcpServe,
   canMirrorReceive,
   commitWithFencingToken,
   designateHub,
+  emptySyncLogState,
   evaluateCloudWorkerEligibility,
+  materializeVaultState,
+  mergeSyncLogStates,
+  parseVaultArchive,
   recordingInference,
   recordingVisibility,
+  serializeVaultArchive,
   transitionBlob,
 } from "../packages/core/src/index";
 import { scanCore, scanWorkspaceBoundaries } from "../tooling/boundaries";
@@ -23,4 +29,10 @@ export const arrows = {
   recordingVisibility,
   transitionBlob,
   designateHub,
+  emptySyncLogState,
+  applySyncOps,
+  mergeSyncLogStates,
+  materializeVaultState,
+  serializeVaultArchive,
+  parseVaultArchive,
 };

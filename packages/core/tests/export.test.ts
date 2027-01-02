@@ -281,7 +281,7 @@ function createTestVault() {
   return { memFs, blobStore, sql, repository };
 }
 
-describe("Vault export and restore engine (I2.9, A3)", () => {
+describe("Vault export and restore engine (I2.9, A3) [control:vault-export-restore]", () => {
   test("exports and restores verified blobs, orthogonal policies, waveform peaks, transcripts, FTS5, devices and sync log identically with hosted services disabled", async () => {
     const source = createTestVault();
     const target = createTestVault();
