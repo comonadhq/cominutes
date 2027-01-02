@@ -1,0 +1,870 @@
+import { describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DEFAULT_RECORDING_POLICY,
+  applySyncOps,
+  blobRelativePath,
+  computeWaveformPeaks,
+  createBlobStore,
+  createHlc,
+  createPairedDevice,
+  createVaultRepository,
+  deriveDeviceId,
+  emptySyncLogState,
+  err,
+  exportVault,
+  makeOpId,
+  materializeVaultState,
+  ok,
+  parseBlobId,
+  restoreVaultFromJson,
+  revokeDevice,
+  serializeVaultArchive,
+  type RecordingPolicy,
+  type SyncOp,
+} from "@cominutes/core";
+import {
+  createBunBlobFsAdapter,
+  createBunSqliteAdapter,
+  createNodeCryptoAdapter,
+} from "../src/bun";
+
+function openDiskVault(rootDir: string) {
+  const crypto = createNodeCryptoAdapter();
+  const fsAdapter = createBunBlobFsAdapter(rootDir);
+  let tempSeq = 0;
+  const blobStore = createBlobStore({
+    fs: fsAdapter,
+    hash: crypto,
+    nextTempName: () => `tmp-${++tempSeq}`,
+  });
+  const sql = createBunSqliteAdapter(join(rootDir, "vault.sqlite"));
+  const repository = createVaultRepository(sql);
+  return { crypto, fsAdapter, blobStore, sql, repository };
+}
+
+describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", () => {
+  test("exports a full on-disk vault and restores identically into a brand new empty vault with hosted services disabled", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-export-src-"));
+    const restoreDir = mkdtempSync(join(tmpdir(), "cominutes-export-dst-"));
+    const bundlePath = join(sourceDir, "vault-export.json");
+
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      expect(src.sql.journalMode()).toBe("wal");
+
+      const micBytes = new TextEncoder().encode(
+        "OggS-dual-track-mic-48k-opus-synthetic-payload-01",
+      );
+      const sysBytes = new TextEncoder().encode(
+        "OggS-dual-track-sys-48k-opus-synthetic-payload-02",
+      );
+      const plaudBytes = new TextEncoder().encode(
+        "OggS-plaud-note-48k-opus-synthetic-payload-03",
+      );
+
+      const micBlob = await src.blobStore.putBlob({ chunks: [micBytes] });
+      const sysBlob = await src.blobStore.putBlob({ chunks: [sysBytes] });
+      const plaudBlob = await src.blobStore.putBlob({ chunks: [plaudBytes] });
+      expect(micBlob.ok && sysBlob.ok && plaudBlob.ok).toBe(true);
+      if (!micBlob.ok || !sysBlob.ok || !plaudBlob.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(micBlob.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (await src.repository.recordBlob(sysBlob.value, 1_700_000_000_100)).ok,
+      ).toBe(true);
+      expect(
+        (await src.repository.recordBlob(plaudBlob.value, 1_700_000_000_200))
+          .ok,
+      ).toBe(true);
+
+      const badExpected = parseBlobId("d".repeat(64));
+      expect(badExpected.ok).toBe(true);
+      if (!badExpected.ok) return;
+      const quarantined = await src.blobStore.putBlob({
+        chunks: [new TextEncoder().encode("corrupt-capture-chunk")],
+        expectedBlobId: badExpected.value,
+      });
+      expect(quarantined.ok).toBe(false);
+      if (quarantined.ok || quarantined.error.kind !== "quarantined") return;
+      expect(
+        (
+          await src.repository.recordQuarantinedBlob(
+            quarantined.error.state,
+            21,
+            1_700_000_000_300,
+          )
+        ).ok,
+      ).toBe(true);
+
+      const hubPolicy: RecordingPolicy = {
+        inference: { audio: "LocalOnly", text: "CloudAllowed" },
+        visibility: "HubMcpOnly",
+      };
+      const mirrorPolicy: RecordingPolicy = {
+        inference: { audio: "LocalOnly", text: "LocalOnly" },
+        visibility: "CloudMirrorEncrypted",
+      };
+
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-meeting-1",
+            title: "Q1 Architecture Review",
+            source: "desktop_macos",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 240_000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.updateRecordingPolicy(
+            "rec-meeting-1",
+            hubPolicy,
+            {
+              expectedPolicyVersion: 1,
+              updatedAtMs: 1_700_000_005_000,
+            },
+          )
+        ).ok,
+      ).toBe(true);
+
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-meeting-2",
+            title: "Field Note Sync",
+            source: "plaud_note",
+            policy: mirrorPolicy,
+            durationMs: 60_000,
+            createdAtMs: 1_700_000_001_000,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const peaks = computeWaveformPeaks([0.0, 0.35, -0.75, 0.95], 4);
+      expect(peaks.ok).toBe(true);
+      if (!peaks.ok) return;
+
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-meeting-1",
+            trackRole: "local_mic",
+            blobId: micBlob.value.blobId,
+            waveformPeaks: peaks.value,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-meeting-1",
+            trackRole: "system_audio",
+            blobId: sysBlob.value.blobId,
+            waveformPeaks: peaks.value,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-meeting-2",
+            trackRole: "plaud_mixed",
+            blobId: plaudBlob.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      expect(
+        (
+          await src.repository.upsertTranscriptSegments("rec-meeting-1", [
+            {
+              segmentId: "seg-101",
+              trackRole: "local_mic",
+              speakerLabel: "Owner",
+              startMs: 0,
+              endMs: 2500,
+              text: "Every vault backup must pass SHA-256 verification before restore.",
+              revision: 1,
+            },
+            {
+              segmentId: "seg-102",
+              trackRole: "system_audio",
+              speakerLabel: "Collaborator",
+              startMs: 2600,
+              endMs: 5400,
+              text: "Causal CRDT sync logs guarantee identical convergence offline.",
+              revision: 1,
+            },
+          ])
+        ).ok,
+      ).toBe(true);
+
+      expect(
+        (
+          await src.repository.upsertTranscriptSegments("rec-meeting-2", [
+            {
+              segmentId: "seg-201",
+              trackRole: "plaud_mixed",
+              startMs: 0,
+              endMs: 3000,
+              text: "Encrypted mirror visibility never unlocks cloud audio inference.",
+              revision: 1,
+            },
+          ])
+        ).ok,
+      ).toBe(true);
+
+      const kp1 = src.crypto.generateEd25519KeyPair();
+      const kp2 = src.crypto.generateEd25519KeyPair();
+      const dev1Res = await deriveDeviceId(kp1.publicKeyHex, src.crypto);
+      const dev2Res = await deriveDeviceId(kp2.publicKeyHex, src.crypto);
+      expect(dev1Res.ok && dev2Res.ok).toBe(true);
+      if (!dev1Res.ok || !dev2Res.ok) return;
+
+      const paired1 = await createPairedDevice({
+        deviceId: dev1Res.value,
+        label: "Primary Mac",
+        publicKeyHex: kp1.publicKeyHex,
+        createdAtMs: 1_700_000_000_000,
+        hash: src.crypto,
+      });
+      const paired2 = await createPairedDevice({
+        deviceId: dev2Res.value,
+        label: "Retired Laptop",
+        publicKeyHex: kp2.publicKeyHex,
+        createdAtMs: 1_700_000_000_500,
+        hash: src.crypto,
+      });
+      expect(paired1.ok && paired2.ok).toBe(true);
+      if (!paired1.ok || !paired2.ok) return;
+
+      expect((await src.repository.registerDevice(paired1.value)).ok).toBe(
+        true,
+      );
+      expect((await src.repository.registerDevice(paired2.value)).ok).toBe(
+        true,
+      );
+      expect(
+        (
+          await src.repository.revokeDevice(
+            revokeDevice(paired2.value, 1_700_000_009_000, "rotated"),
+          )
+        ).ok,
+      ).toBe(true);
+
+      const op1Id = makeOpId(dev1Res.value, 1);
+      const op2Id = makeOpId(dev1Res.value, 2);
+      const op3Id = makeOpId(dev1Res.value, 3);
+      const hlc1 = createHlc(dev1Res.value, 1_700_000_000_000, 0);
+      const hlc2 = createHlc(dev1Res.value, 1_700_000_005_000, 0);
+      const hlc3 = createHlc(dev1Res.value, 1_700_000_006_000, 0);
+      expect(
+        op1Id.ok && op2Id.ok && op3Id.ok && hlc1.ok && hlc2.ok && hlc3.ok,
+      ).toBe(true);
+      if (
+        !op1Id.ok ||
+        !op2Id.ok ||
+        !op3Id.ok ||
+        !hlc1.ok ||
+        !hlc2.ok ||
+        !hlc3.ok
+      ) {
+        return;
+      }
+
+      const ops: readonly SyncOp[] = [
+        {
+          kind: "CreateRecording",
+          opId: op1Id.value,
+          hlc: hlc1.value,
+          deps: [],
+          recordingId: "rec-meeting-1",
+          title: "Q1 Architecture Review",
+          source: "desktop_macos",
+          policy: DEFAULT_RECORDING_POLICY,
+          durationMs: 240_000,
+          createdAtMs: 1_700_000_000_000,
+        },
+        {
+          kind: "SetRecordingPolicy",
+          opId: op2Id.value,
+          hlc: hlc2.value,
+          deps: [op1Id.value],
+          recordingId: "rec-meeting-1",
+          policy: hubPolicy,
+        },
+        {
+          kind: "AddTag",
+          opId: op3Id.value,
+          hlc: hlc3.value,
+          deps: [op2Id.value],
+          recordingId: "rec-meeting-1",
+          tag: "milestone-1",
+        },
+      ];
+
+      expect((await src.repository.appendSyncOps(ops)).ok).toBe(true);
+      const duplicateBatch = await src.repository.appendSyncOps(ops);
+      expect(duplicateBatch).toEqual(ok({ insertedCount: 0 }));
+
+      const srcRecordings = await src.repository.listRecordings();
+      const srcSegments = await src.repository.listTranscriptSegments();
+      const srcDevices = await src.repository.listDevices();
+      const srcSyncOps = await src.repository.listSyncOps();
+      const srcSearch1 = await src.repository.searchTranscripts({
+        text: "SHA-256 verification",
+        limit: 10,
+      });
+      const srcSearch2 = await src.repository.searchTranscripts({
+        text: "convergence offline",
+        limit: 10,
+      });
+      expect(
+        srcRecordings.ok &&
+          srcSegments.ok &&
+          srcDevices.ok &&
+          srcSyncOps.ok &&
+          srcSearch1.ok &&
+          srcSearch2.ok,
+      ).toBe(true);
+      if (
+        !srcRecordings.ok ||
+        !srcSegments.ok ||
+        !srcDevices.ok ||
+        !srcSyncOps.ok ||
+        !srcSearch1.ok ||
+        !srcSearch2.ok
+      ) {
+        return;
+      }
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_050_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      expect(exported.value.hostedServicesEnabled).toBe(false);
+
+      const bundleJson = serializeVaultArchive(exported.value);
+      writeFileSync(bundlePath, bundleJson, "utf8");
+      src.sql.close();
+
+      const dst = openDiskVault(restoreDir);
+      try {
+        const rawBundle = readFileSync(bundlePath, "utf8");
+        const restoreRes = await restoreVaultFromJson(rawBundle, {
+          blobStore: dst.blobStore,
+          repository: dst.repository,
+          hash: dst.crypto,
+          restoredAtMs: 1_700_000_060_000,
+        });
+        expect(restoreRes.ok).toBe(true);
+        if (!restoreRes.ok) return;
+
+        expect(dst.sql.journalMode()).toBe("wal");
+        expect(restoreRes.value.blobCount).toBe(3);
+        expect(restoreRes.value.recordingCount).toBe(2);
+        expect(restoreRes.value.transcriptSegmentCount).toBe(3);
+        expect(restoreRes.value.deviceCount).toBe(2);
+        expect(restoreRes.value.syncOpCount).toBe(3);
+
+        const expectedBlobMap = new Map([
+          [micBlob.value.blobId, micBytes],
+          [sysBlob.value.blobId, sysBytes],
+          [plaudBlob.value.blobId, plaudBytes],
+        ]);
+        for (const [blobId, expectedBytes] of expectedBlobMap.entries()) {
+          expect(existsSync(join(restoreDir, blobRelativePath(blobId)))).toBe(
+            true,
+          );
+          const verified = await dst.blobStore.getVerifiedBlob(blobId);
+          expect(verified.ok).toBe(true);
+          if (!verified.ok) return;
+          expect(verified.value).toEqual(expectedBytes);
+        }
+
+        expect(await dst.repository.listRecordings()).toEqual(
+          ok(srcRecordings.value),
+        );
+        expect(await dst.repository.listTranscriptSegments()).toEqual(
+          ok(srcSegments.value),
+        );
+        expect(await dst.repository.listDevices()).toEqual(
+          ok(srcDevices.value),
+        );
+        expect(await dst.repository.listSyncOps()).toEqual(
+          ok(srcSyncOps.value),
+        );
+        expect(
+          await dst.repository.searchTranscripts({
+            text: "SHA-256 verification",
+            limit: 10,
+          }),
+        ).toEqual(ok(srcSearch1.value));
+        expect(
+          await dst.repository.searchTranscripts({
+            text: "convergence offline",
+            limit: 10,
+          }),
+        ).toEqual(ok(srcSearch2.value));
+
+        expect(materializeVaultState(restoreRes.value.syncLog)).toEqual(
+          materializeVaultState(applySyncOps(emptySyncLogState(), ops)),
+        );
+
+        const reExported = await exportVault({
+          blobStore: dst.blobStore,
+          repository: dst.repository,
+          hash: dst.crypto,
+          exportedAtMs: 1_700_000_050_000,
+        });
+        expect(reExported.ok).toBe(true);
+        if (!reExported.ok) return;
+        expect(serializeVaultArchive(reExported.value)).toBe(bundleJson);
+      } finally {
+        dst.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(restoreDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects tampered on-disk archive by quarantining corrupt blob and leaving fresh vault empty", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-tamper-src-"));
+    const targetDir = mkdtempSync(join(tmpdir(), "cominutes-tamper-dst-"));
+
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const originalBytes = new TextEncoder().encode(
+        "OggS-original-verified-audio",
+      );
+      const stored = await src.blobStore.putBlob({ chunks: [originalBytes] });
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(stored.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-secure",
+            title: "Sensitive review",
+            source: "desktop_macos",
+            durationMs: 15_000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-secure",
+            trackRole: "local_mic",
+            blobId: stored.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.upsertTranscriptSegments("rec-secure", [
+            {
+              segmentId: "seg-sec-1",
+              trackRole: "local_mic",
+              startMs: 0,
+              endMs: 1000,
+              text: "Secret keyword must never enter a tampered restore.",
+              revision: 1,
+            },
+          ])
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const rawOriginal = serializeVaultArchive(exported.value);
+      const originalB64 = Buffer.from(originalBytes).toString("base64");
+      const corruptB64 = Buffer.from(
+        "OggS-tampered-verified-audio",
+        "utf8",
+      ).toString("base64");
+      const tamperedJson = rawOriginal.replace(originalB64, corruptB64);
+      expect(tamperedJson).not.toBe(rawOriginal);
+
+      const dst = openDiskVault(targetDir);
+      try {
+        const res = await restoreVaultFromJson(tamperedJson, {
+          blobStore: dst.blobStore,
+          repository: dst.repository,
+          hash: dst.crypto,
+          restoredAtMs: 1_700_000_020_000,
+        });
+        expect(res.ok).toBe(false);
+        if (res.ok) return;
+        expect(res.error.kind).toBe("blob-tampered");
+        if (res.error.kind !== "blob-tampered") return;
+
+        expect(
+          existsSync(join(targetDir, blobRelativePath(stored.value.blobId))),
+        ).toBe(false);
+        expect(
+          existsSync(join(targetDir, res.error.quarantined.quarantinePath)),
+        ).toBe(true);
+        expect(await dst.repository.listRecordings()).toEqual(ok([]));
+        expect(await dst.repository.listTranscriptSegments()).toEqual(ok([]));
+        expect(await dst.repository.listDevices()).toEqual(ok([]));
+        expect(await dst.repository.listSyncOps()).toEqual(ok([]));
+        expect(
+          await dst.repository.searchTranscripts({
+            text: "Secret keyword",
+            limit: 10,
+          }),
+        ).toEqual(ok([]));
+      } finally {
+        dst.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects policy-tampered on-disk archive before writing any blobs or SQLite metadata", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-policy-src-"));
+    const targetDir = mkdtempSync(join(tmpdir(), "cominutes-policy-dst-"));
+
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const stored = await src.blobStore.putBlob({
+        chunks: [new TextEncoder().encode("OggS-local-policy-guard")],
+      });
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(stored.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-policy",
+            title: "LocalOnly Meeting",
+            source: "desktop_macos",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 12_000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const tampered = serializeVaultArchive(exported.value).replace(
+        '"audio":"LocalOnly"',
+        '"audio":"CloudAllowed"',
+      );
+
+      const dst = openDiskVault(targetDir);
+      try {
+        const res = await restoreVaultFromJson(tampered, {
+          blobStore: dst.blobStore,
+          repository: dst.repository,
+          hash: dst.crypto,
+          restoredAtMs: 1_700_000_020_000,
+        });
+        expect(res.ok).toBe(false);
+        if (res.ok) return;
+        expect(res.error.kind).toBe("manifest-tampered");
+        expect(
+          existsSync(join(targetDir, blobRelativePath(stored.value.blobId))),
+        ).toBe(false);
+        expect(await dst.repository.listRecordings()).toEqual(ok([]));
+      } finally {
+        dst.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Bun SQLite serializes transactions so concurrent writes never roll back across transactions or tear snapshots", async () => {
+    const sql = createBunSqliteAdapter(":memory:");
+    const repo = createVaultRepository(sql);
+    try {
+      expect((await repo.initialize()).ok).toBe(true);
+
+      let txStarted: () => void = () => {};
+      const txStartedPromise = new Promise<void>((resolve) => {
+        txStarted = resolve;
+      });
+      let allowRollback: () => void = () => {};
+      const rollbackGate = new Promise<void>((resolve) => {
+        allowRollback = resolve;
+      });
+
+      const txPromise = sql.transaction<void, { readonly kind: "abort" }>(
+        async (tx) => {
+          const ins = await tx.run(
+            `INSERT INTO recordings
+               (recording_id, title, source, audio_inference_policy, text_inference_policy, mcp_visibility, duration_ms, created_at_ms, updated_at_ms)
+             VALUES ('rec-rolled-back', 'Transient', 'import', 'LocalOnly', 'LocalOnly', 'LocalOnly', 1000, 1000, 1000)`,
+          );
+          expect(ins.ok).toBe(true);
+          txStarted();
+          await rollbackGate;
+          return err({ kind: "abort" });
+        },
+      );
+
+      await txStartedPromise;
+      const concurrentWritePromise = repo.createRecording({
+        recordingId: "rec-concurrent-survivor",
+        title: "Must survive rollback of other transaction",
+        source: "desktop_macos",
+        durationMs: 2000,
+        createdAtMs: 2000,
+      });
+
+      allowRollback();
+      const [txRes, writeRes] = await Promise.all([
+        txPromise,
+        concurrentWritePromise,
+      ]);
+      expect(txRes.ok).toBe(false);
+      expect(writeRes.ok).toBe(true);
+
+      const listed = await repo.listRecordings();
+      expect(listed.ok).toBe(true);
+      if (!listed.ok) return;
+      expect(listed.value.map((r) => r.recordingId)).toEqual([
+        "rec-concurrent-survivor",
+      ]);
+
+      const [snapRes, secondWriteRes] = await Promise.all([
+        repo.readVaultSnapshot(),
+        repo.createRecording({
+          recordingId: "rec-after-snap",
+          title: "After snapshot",
+          source: "import",
+          durationMs: 1000,
+          createdAtMs: 3000,
+        }),
+      ]);
+      expect(snapRes.ok).toBe(true);
+      expect(secondWriteRes.ok).toBe(true);
+      if (!snapRes.ok) return;
+      expect(snapRes.value.recordings.map((r) => r.recordingId)).toEqual([
+        "rec-concurrent-survivor",
+      ]);
+
+      const sql2 = createBunSqliteAdapter(":memory:");
+      const repo2 = createVaultRepository(sql2);
+      try {
+        expect((await repo2.initialize()).ok).toBe(true);
+        const [restoreSnapRes, concurrentCreateRes] = await Promise.all([
+          repo2.restoreVaultSnapshot({
+            blobs: [],
+            recordings: [
+              {
+                recordingId: "rec-restored-1",
+                title: "Restored recording",
+                source: "desktop_macos",
+                policy: DEFAULT_RECORDING_POLICY,
+                policyVersion: 1,
+                durationMs: 1000,
+                createdAtMs: 1000,
+                updatedAtMs: 1000,
+                tracks: [],
+              },
+            ],
+            transcriptSegments: [],
+            devices: [],
+            syncOps: [],
+          }),
+          repo2.createRecording({
+            recordingId: "rec-created-concurrent",
+            title: "Concurrent create",
+            source: "import",
+            durationMs: 500,
+            createdAtMs: 2000,
+          }),
+        ]);
+        expect(restoreSnapRes.ok).toBe(true);
+        expect(concurrentCreateRes.ok).toBe(true);
+        const finalRecs = await repo2.listRecordings();
+        expect(finalRecs.ok).toBe(true);
+        if (!finalRecs.ok) return;
+        expect(finalRecs.value.map((r) => r.recordingId)).toEqual([
+          "rec-created-concurrent",
+          "rec-restored-1",
+        ]);
+      } finally {
+        sql2.close();
+      }
+    } finally {
+      sql.close();
+    }
+  });
+
+  test("rejects on-disk restore when an unrelated canonical blob file exists under blobs/sha256", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-dirty-src-"));
+    const targetDir = mkdtempSync(join(tmpdir(), "cominutes-dirty-dst-"));
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const dst = openDiskVault(targetDir);
+      try {
+        const unrelated = await dst.blobStore.putBlob({
+          chunks: [new TextEncoder().encode("OggS-unrelated-disk-blob")],
+        });
+        expect(unrelated.ok).toBe(true);
+
+        const res = await restoreVaultFromJson(
+          serializeVaultArchive(exported.value),
+          {
+            blobStore: dst.blobStore,
+            repository: dst.repository,
+            hash: dst.crypto,
+            restoredAtMs: 1_700_000_020_000,
+          },
+        );
+        expect(res).toEqual(err({ kind: "target-vault-not-empty" }));
+      } finally {
+        dst.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("serializes concurrent on-disk restores across two distinct BlobStore and VaultRepository instances on the same directory", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-share-src-"));
+    const targetDir = mkdtempSync(join(tmpdir(), "cominutes-share-dst-"));
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const audioBytes = new TextEncoder().encode(
+        "OggS-shared-lock-concurrent-restore",
+      );
+      const stored = await src.blobStore.putBlob({ chunks: [audioBytes] });
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+      expect(
+        (await src.repository.recordBlob(stored.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-shared-lock",
+            title: "Shared lock restore",
+            source: "desktop_macos",
+            durationMs: 2000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-shared-lock",
+            trackRole: "local_mic",
+            blobId: stored.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const dst1 = openDiskVault(targetDir);
+      const dst2 = openDiskVault(targetDir);
+      try {
+        const [r1, r2] = await Promise.all([
+          restoreVaultFromJson(serializeVaultArchive(exported.value), {
+            blobStore: dst1.blobStore,
+            repository: dst1.repository,
+            hash: dst1.crypto,
+            restoredAtMs: 1_700_000_020_000,
+          }),
+          restoreVaultFromJson(serializeVaultArchive(exported.value), {
+            blobStore: dst2.blobStore,
+            repository: dst2.repository,
+            hash: dst2.crypto,
+            restoredAtMs: 1_700_000_021_000,
+          }),
+        ]);
+        const successes = [r1, r2].filter((r) => r.ok);
+        const failures = [r1, r2].filter((r) => !r.ok);
+        expect(successes.length).toBe(1);
+        expect(failures.length).toBe(1);
+        expect(failures[0]?.error).toEqual({ kind: "target-vault-not-empty" });
+
+        const verified = await dst1.blobStore.getVerifiedBlob(
+          stored.value.blobId,
+        );
+        expect(verified).toEqual(ok(audioBytes));
+      } finally {
+        dst1.sql.close();
+        dst2.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -29,6 +29,7 @@ export {
 export {
   MAX_WAVEFORM_BUCKETS,
   computeWaveformPeaks,
+  decodeWaveformPeaks,
   parseWaveformPeaks,
   serializeWaveformPeaks,
   type WaveformError,

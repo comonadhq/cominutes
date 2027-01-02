@@ -1,14 +1,17 @@
+import { realpathSync } from "node:fs";
 import {
   access,
+  link,
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   realpath,
   rename,
   unlink,
 } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
   err,
   ok,
@@ -18,6 +21,19 @@ import {
 } from "@cominutes/core";
 
 const UNSUPPORTED_DIR_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
+
+function canonicalScopePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    try {
+      return join(realpathSync(dirname(abs)), basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
 
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
@@ -116,7 +132,7 @@ export function createBunBlobFsAdapter(
   const syncDir = options?.syncDir ?? defaultSyncDirectory;
   const openFile = options?.openFile ?? open;
   const unlinkFile = options?.unlinkFile ?? unlink;
-  const lockScopeKey = resolve(rootDir);
+  const lockScopeKey = canonicalScopePath(rootDir);
 
   async function syncDirChecked(
     dirPath: string,
@@ -232,6 +248,36 @@ export function createBunBlobFsAdapter(
       }
     },
 
+    async promoteExclusive(
+      from: string,
+      to: string,
+    ): Promise<Result<void, BlobIoError>> {
+      const fromAbs = await resolveSafePath(rootDir, from);
+      if (!fromAbs.ok) return fromAbs;
+      const toAbs = await resolveSafePath(rootDir, to);
+      if (!toAbs.ok) return toAbs;
+      try {
+        const destDir = dirname(toAbs.value);
+        await mkdir(destDir, { recursive: true, mode: 0o700 });
+        await link(fromAbs.value, toAbs.value);
+        try {
+          await unlinkFile(fromAbs.value);
+        } catch {
+          return await syncDirChecked(destDir, to);
+        }
+        return await syncDirChecked(destDir, to);
+      } catch (cause) {
+        if (errorCode(cause) === "EEXIST") {
+          return err({ kind: "already-exists", path: to });
+        }
+        return err({
+          kind: "io-error",
+          path: to,
+          message: errorMessage(cause),
+        });
+      }
+    },
+
     async syncParentDir(
       relativePath: string,
     ): Promise<Result<void, BlobIoError>> {
@@ -287,6 +333,36 @@ export function createBunBlobFsAdapter(
           message: errorMessage(cause),
         });
       }
+    },
+
+    async hasAnyFiles(prefix: string): Promise<Result<boolean, BlobIoError>> {
+      const absRes = await resolveSafePath(rootDir, prefix);
+      if (!absRes.ok) return absRes;
+      const dirs: string[] = [absRes.value];
+      while (dirs.length > 0) {
+        const current = dirs.pop();
+        if (current === undefined) break;
+        try {
+          const entries = await readdir(current, { withFileTypes: true });
+          for (const entry of entries) {
+            if (entry.isDirectory()) {
+              dirs.push(join(current, entry.name));
+            } else {
+              return ok(true);
+            }
+          }
+        } catch (cause) {
+          if (errorCode(cause) === "ENOENT") {
+            continue;
+          }
+          return err({
+            kind: "io-error",
+            path: prefix,
+            message: errorMessage(cause),
+          });
+        }
+      }
+      return ok(false);
     },
   };
 }

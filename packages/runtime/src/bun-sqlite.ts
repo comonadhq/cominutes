@@ -1,4 +1,6 @@
 import { Database } from "bun:sqlite";
+import { realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   err,
   ok,
@@ -9,6 +11,19 @@ import {
   type SqlParam,
   type SqlRow,
 } from "@cominutes/core";
+
+function canonicalScopePath(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    try {
+      return join(realpathSync(dirname(abs)), basename(abs));
+    } catch {
+      return abs;
+    }
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -23,18 +38,18 @@ function toSqlError(cause: unknown): SqlError {
 
 export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
   const db = new Database(dbPath, { create: true });
-  let tail: Promise<void> = Promise.resolve();
+  let queueTail: Promise<void> = Promise.resolve();
 
-  function serialize<T>(work: () => Promise<T>): Promise<T> {
-    const run = tail.then(work, work);
-    tail = run.then(
+  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = queueTail.then(task, task);
+    queueTail = run.then(
       () => undefined,
       () => undefined,
     );
     return run;
   }
 
-  const rawExecutor: SqlExecutor = {
+  const direct: SqlExecutor = {
     async exec(sql: string): Promise<Result<void, SqlError>> {
       try {
         db.exec(sql);
@@ -109,43 +124,71 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     },
   };
 
-  return {
+  const adapterBase = {
     exec(sql: string): Promise<Result<void, SqlError>> {
-      return serialize(() => rawExecutor.exec(sql));
+      return enqueue(() => direct.exec(sql));
     },
 
     run(
       sql: string,
-      params?: readonly SqlParam[],
+      params: readonly SqlParam[] = [],
     ): Promise<Result<{ readonly changes: number }, SqlError>> {
-      return serialize(() => rawExecutor.run(sql, params));
+      return enqueue(() => direct.run(sql, params));
     },
 
     get(
       sql: string,
-      params?: readonly SqlParam[],
+      params: readonly SqlParam[] = [],
     ): Promise<Result<SqlRow | undefined, SqlError>> {
-      return serialize(() => rawExecutor.get(sql, params));
+      return enqueue(() => direct.get(sql, params));
     },
 
     all(
       sql: string,
-      params?: readonly SqlParam[],
+      params: readonly SqlParam[] = [],
     ): Promise<Result<readonly SqlRow[], SqlError>> {
-      return serialize(() => rawExecutor.all(sql, params));
+      return enqueue(() => direct.all(sql, params));
     },
 
     transaction<A, E>(
       fn: (tx: SqlExecutor) => Promise<Result<A, E>>,
     ): Promise<Result<A, E | SqlError>> {
-      return serialize(async () => {
+      return enqueue(async () => {
         try {
           db.exec("BEGIN IMMEDIATE");
         } catch (cause) {
           return err(toSqlError(cause));
         }
+        let active = true;
+        const inactiveError: SqlError = {
+          kind: "sql-error",
+          message: "Transaction executor is no longer active",
+        };
+        const tx: SqlExecutor = {
+          exec(sql) {
+            return active
+              ? direct.exec(sql)
+              : Promise.resolve(err(inactiveError));
+          },
+          run(sql, params) {
+            return active
+              ? direct.run(sql, params)
+              : Promise.resolve(err(inactiveError));
+          },
+          get(sql, params) {
+            return active
+              ? direct.get(sql, params)
+              : Promise.resolve(err(inactiveError));
+          },
+          all(sql, params) {
+            return active
+              ? direct.all(sql, params)
+              : Promise.resolve(err(inactiveError));
+          },
+        };
         try {
-          const result = await fn(rawExecutor);
+          const result = await fn(tx);
+          active = false;
           if (result.ok) {
             db.exec("COMMIT");
             return result;
@@ -153,6 +196,7 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
           db.exec("ROLLBACK");
           return result;
         } catch (cause) {
+          active = false;
           try {
             db.exec("ROLLBACK");
           } catch {
@@ -175,4 +219,8 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       db.close();
     },
   };
+
+  return dbPath === ":memory:" || dbPath === ""
+    ? adapterBase
+    : { ...adapterBase, lockScopeKey: canonicalScopePath(dbPath) };
 }

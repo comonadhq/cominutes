@@ -14,22 +14,32 @@ import {
 export type PutBlobInput = {
   readonly chunks: readonly Uint8Array[];
   readonly expectedBlobId?: BlobId;
+  readonly rejectIfExists?: boolean;
 };
 
 export type BlobStoreError =
   | { readonly kind: "empty-payload" }
   | { readonly kind: "invalid-digest"; readonly rawDigest: string }
+  | { readonly kind: "already-exists"; readonly blobId: BlobId }
   | { readonly kind: "quarantined"; readonly state: BlobQuarantined }
   | { readonly kind: "hash-error"; readonly message: string }
   | { readonly kind: "io"; readonly error: BlobIoError };
 
 export type BlobStore = {
+  readonly lockScopeKey: string;
   readonly putBlob: (
     input: PutBlobInput,
   ) => Promise<Result<BlobVerified, BlobStoreError>>;
   readonly getVerifiedBlob: (
     blobId: BlobId,
   ) => Promise<Result<Uint8Array, BlobStoreError>>;
+  readonly hasBlob: (
+    blobId: BlobId,
+  ) => Promise<Result<boolean, BlobStoreError>>;
+  readonly hasAnyBlobs: () => Promise<Result<boolean, BlobStoreError>>;
+  readonly removeBlob: (
+    blobId: BlobId,
+  ) => Promise<Result<void, BlobStoreError>>;
 };
 
 export type BlobStoreDeps = {
@@ -82,9 +92,22 @@ const adapterLockTables = new WeakMap<
   Map<string, Promise<void>>
 >();
 const scopedLockTables = new Map<string, Map<string, Promise<void>>>();
+const adapterScopeKeys = new WeakMap<BlobFsAdapter, string>();
+let nextFsScopeId = 1;
+
+function resolveFsLockScopeKey(fs: BlobFsAdapter): string {
+  if (fs.lockScopeKey !== undefined && fs.lockScopeKey.length > 0) {
+    return `blobfs:${fs.lockScopeKey}`;
+  }
+  const existing = adapterScopeKeys.get(fs);
+  if (existing !== undefined) return existing;
+  const generated = `blobfs-instance:${nextFsScopeId++}`;
+  adapterScopeKeys.set(fs, generated);
+  return generated;
+}
 
 function getLockTable(fs: BlobFsAdapter): Map<string, Promise<void>> {
-  if (fs.lockScopeKey !== undefined) {
+  if (fs.lockScopeKey !== undefined && fs.lockScopeKey.length > 0) {
     let table = scopedLockTables.get(fs.lockScopeKey);
     if (table === undefined) {
       table = new Map<string, Promise<void>>();
@@ -101,6 +124,7 @@ function getLockTable(fs: BlobFsAdapter): Map<string, Promise<void>> {
 }
 
 export function createBlobStore(deps: BlobStoreDeps): BlobStore {
+  const lockScopeKey = resolveFsLockScopeKey(deps.fs);
   const blobLocks = getLockTable(deps.fs);
 
   function withBlobLock<T>(blobId: BlobId, work: () => Promise<T>): Promise<T> {
@@ -121,6 +145,8 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
   }
 
   return {
+    lockScopeKey,
+
     async putBlob(
       input: PutBlobInput,
     ): Promise<Result<BlobVerified, BlobStoreError>> {
@@ -191,6 +217,35 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
 
       return withBlobLock(actualBlobId, async () => {
         const relativePath = blobRelativePath(actualBlobId);
+
+        if (input.rejectIfExists === true) {
+          if (typeof deps.fs.promoteExclusive !== "function") {
+            return err(
+              await cleanupTemp(deps.fs, tempPath, {
+                kind: "io",
+                error: { kind: "unsupported", operation: "promoteExclusive" },
+              }),
+            );
+          }
+          const promoted = await deps.fs.promoteExclusive(
+            tempPath,
+            relativePath,
+          );
+          if (!promoted.ok) {
+            const primary: BlobStoreError =
+              promoted.error.kind === "already-exists"
+                ? { kind: "already-exists", blobId: actualBlobId }
+                : { kind: "io", error: promoted.error };
+            return err(await cleanupTemp(deps.fs, tempPath, primary));
+          }
+          return ok({
+            status: "Verified",
+            blobId: actualBlobId,
+            byteLength: persistedBytes.byteLength,
+            relativePath,
+          });
+        }
+
         const alreadyExists = await deps.fs.exists(relativePath);
         if (!alreadyExists.ok) {
           return err(
@@ -312,6 +367,33 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
           });
         }
         return ok(read.value);
+      });
+    },
+
+    async hasBlob(blobId: BlobId): Promise<Result<boolean, BlobStoreError>> {
+      const exists = await deps.fs.exists(blobRelativePath(blobId));
+      return exists.ok
+        ? ok(exists.value)
+        : err({ kind: "io", error: exists.error });
+    },
+
+    async hasAnyBlobs(): Promise<Result<boolean, BlobStoreError>> {
+      if (typeof deps.fs.hasAnyFiles !== "function") {
+        return err({
+          kind: "io",
+          error: { kind: "unsupported", operation: "hasAnyFiles" },
+        });
+      }
+      const res = await deps.fs.hasAnyFiles("blobs/sha256");
+      return res.ok ? ok(res.value) : err({ kind: "io", error: res.error });
+    },
+
+    removeBlob(blobId: BlobId): Promise<Result<void, BlobStoreError>> {
+      return withBlobLock(blobId, async () => {
+        const removed = await deps.fs.remove(blobRelativePath(blobId));
+        return removed.ok
+          ? ok(undefined)
+          : err({ kind: "io", error: removed.error });
       });
     },
   };

@@ -4,6 +4,7 @@ import {
   blobRelativePath,
   computeWaveformPeaks,
   createBlobStore,
+  decodeWaveformPeaks,
   err,
   ok,
   parseBlobId,
@@ -68,6 +69,22 @@ function createMemoryFs(options?: {
       ops.push(`renameAtomic:${from}->${to}`);
       return ok(undefined);
     },
+    async promoteExclusive(
+      from: string,
+      to: string,
+    ): Promise<Result<void, BlobIoError>> {
+      const data = files.get(from);
+      if (data === undefined) {
+        return err({ kind: "io-error", path: from, message: "missing source" });
+      }
+      if (files.has(to)) {
+        return err({ kind: "already-exists", path: to });
+      }
+      files.set(to, data);
+      files.delete(from);
+      ops.push(`promoteExclusive:${from}->${to}`);
+      return ok(undefined);
+    },
     async readFile(
       relativePath: string,
     ): Promise<Result<Uint8Array, BlobIoError>> {
@@ -84,6 +101,15 @@ function createMemoryFs(options?: {
       files.delete(relativePath);
       ops.push(`remove:${relativePath}`);
       return ok(undefined);
+    },
+    async hasAnyFiles(prefix: string): Promise<Result<boolean, BlobIoError>> {
+      const normalized = prefix.endsWith("/") ? prefix : `${prefix}/`;
+      for (const key of files.keys()) {
+        if (key.startsWith(normalized)) {
+          return ok(true);
+        }
+      }
+      return ok(false);
     },
   };
 
@@ -211,7 +237,6 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     expect(mem.files.has(stored.value.relativePath)).toBe(false);
     expect(mem.files.has(readCorrupt.error.state.quarantinePath)).toBe(true);
 
-    // Put corrupt bytes directly back at canonical path, then resubmit good bytes
     mem.files.set(
       stored.value.relativePath,
       new TextEncoder().encode("OggS-corrupt-again"),
@@ -221,6 +246,81 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     if (!repaired.ok) return;
     const readGood = await store.getVerifiedBlob(repaired.value.blobId);
     expect(readGood.ok).toBe(true);
+  });
+
+  test("putBlob repairs corrupt bytes already sitting at the canonical blob path", async () => {
+    const mem = createMemoryFs();
+    let seq = 0;
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => `tmp-repair-${++seq}`,
+    });
+
+    const authentic = new TextEncoder().encode("OggS-authentic-canonical");
+    const expectedHex = await nodeSha256.sha256Hex([authentic]);
+    const expectedId = parseBlobId(expectedHex);
+    expect(expectedId.ok).toBe(true);
+    if (!expectedId.ok) return;
+
+    mem.files.set(
+      blobRelativePath(expectedId.value),
+      new TextEncoder().encode("CORRUPT-PREEXISTING-BYTES"),
+    );
+
+    const stored = await store.putBlob({
+      chunks: [authentic],
+      expectedBlobId: expectedId.value,
+    });
+    expect(stored.ok).toBe(true);
+    if (!stored.ok) return;
+
+    const readBack = await store.getVerifiedBlob(expectedId.value);
+    expect(readBack).toEqual(ok(authentic));
+  });
+
+  test("putBlob with rejectIfExists uses atomic promoteExclusive and hasAnyBlobs fails closed on enumeration error", async () => {
+    const mem = createMemoryFs();
+    let seq = 0;
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => `tmp-excl-${++seq}`,
+    });
+
+    const bytes = new TextEncoder().encode("OggS-exclusive-blob-check");
+    const first = await store.putBlob({
+      chunks: [bytes],
+      rejectIfExists: true,
+    });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    const second = await store.putBlob({
+      chunks: [bytes],
+      rejectIfExists: true,
+    });
+    expect(second).toEqual(
+      err({ kind: "already-exists", blobId: first.value.blobId }),
+    );
+    expect(await store.hasAnyBlobs()).toEqual(ok(true));
+
+    const unreadableStore = createBlobStore({
+      fs: {
+        ...mem.adapter,
+        async hasAnyFiles(prefix) {
+          return err({
+            kind: "io-error",
+            path: prefix,
+            message: "enumeration denied",
+          });
+        },
+      },
+      hash: nodeSha256,
+      nextTempName: () => `tmp-unreadable-${++seq}`,
+    });
+    const checkUnreadable = await unreadableStore.hasAnyBlobs();
+    expect(checkUnreadable.ok).toBe(false);
   });
 
   test("serializes concurrent getVerifiedBlob and putBlob repair for the same BlobId", async () => {
@@ -394,5 +494,23 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     expect(computeWaveformPeaks([0.1], 0).ok).toBe(false);
     expect(parseWaveformPeaks('{"version":1,"peaks":[300]}').ok).toBe(false);
     expect(parseWaveformPeaks("not-json").ok).toBe(false);
+
+    const nullProtoPeaks: unknown = Object.create(null);
+    expect(
+      decodeWaveformPeaks({
+        version: 1,
+        bucketCount: 1,
+        peaks: nullProtoPeaks,
+      }).ok,
+    ).toBe(false);
+
+    const nullProtoArray: unknown = Object.setPrototypeOf([10, 20], null);
+    expect(
+      decodeWaveformPeaks({
+        version: 1,
+        bucketCount: 2,
+        peaks: nullProtoArray,
+      }).ok,
+    ).toBe(false);
   });
 });
