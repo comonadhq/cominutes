@@ -75,9 +75,26 @@ export function validatePlaudApiBase(
   return ok(url.origin);
 }
 
+function isUnreservedDeviceIdByte(byte: number): boolean {
+  return (
+    (byte >= 0x30 && byte <= 0x39) ||
+    (byte >= 0x41 && byte <= 0x5a) ||
+    (byte >= 0x61 && byte <= 0x7a) ||
+    byte === 0x2d ||
+    byte === 0x2e ||
+    byte === 0x5f
+  );
+}
+
 export function plaudRecordingId(deviceId: string, sessionId: number): string {
-  const sanitized = deviceId.replaceAll(/[^a-zA-Z0-9._-]/g, "_");
-  return `plaud:${sanitized}:${sessionId}`;
+  const bytes = new TextEncoder().encode(deviceId);
+  let encoded = "";
+  for (const byte of bytes) {
+    encoded += isUnreservedDeviceIdByte(byte)
+      ? String.fromCharCode(byte)
+      : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return `plaud:${encoded}:${sessionId}`;
 }
 
 export function parseScanOutput(

@@ -403,7 +403,13 @@ async function computeOptionalPcmPeaks(
 }
 
 function sanitizeSegmentForPath(raw: string): string {
-  return raw.replaceAll(/[^a-zA-Z0-9._-]/g, "_");
+  const safePrefix = raw
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9._-]/g, "_")
+    .replace(/^\.+/, "_")
+    .slice(0, 48);
+  const digest = createHash("sha256").update(raw).digest("hex");
+  return safePrefix.length > 0 ? `${safePrefix}-${digest}` : digest;
 }
 
 async function fileExists(path: string): Promise<boolean> {

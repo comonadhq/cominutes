@@ -1185,6 +1185,163 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
     }
   });
 
+  test("preserves distinct recording IDs and pull directories across device IDs differing by punctuation or case", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-devid-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    const deviceColon = "AA:BB:CC:DD:EE:01";
+    const deviceUnderscore = "AA_BB_CC_DD_EE_01";
+    const deviceLower = "aa:bb:cc:dd:ee:01";
+
+    const idVariants = [
+      deviceColon,
+      deviceUnderscore,
+      deviceLower,
+      "AA%3ABB%3ACC%3ADD%3AEE%3A01",
+      "AA.BB.CC.DD.EE.01",
+      "AA-BB-CC-DD-EE-01",
+    ].map((deviceId) => plaudRecordingId(deviceId, 7));
+
+    expect(new Set(idVariants).size).toBe(idVariants.length);
+    expect(plaudRecordingId(deviceColon, 7)).not.toBe(
+      plaudRecordingId(deviceUnderscore, 7),
+    );
+    expect(plaudRecordingId("plaud-note-01", 7)).toBe("plaud:plaud-note-01:7");
+    expect(plaudRecordingId(deviceColon, 7)).toBe(
+      "plaud:AA%3ABB%3ACC%3ADD%3AEE%3A01:7",
+    );
+    expect(plaudRecordingId(deviceUnderscore, 7)).toBe(
+      "plaud:AA_BB_CC_DD_EE_01:7",
+    );
+    expect(plaudRecordingId("AA%3ABB", 7)).toBe("plaud:AA%253ABB:7");
+
+    const oggColon = buildSyntheticOggOpus({
+      trackRole: "plaud_mixed",
+      channelCount: 1,
+      frameCount: 50,
+      serial: 0xaa01,
+    });
+    const oggUnderscore = buildSyntheticOggOpus({
+      trackRole: "plaud_mixed",
+      channelCount: 1,
+      frameCount: 80,
+      serial: 0xbb02,
+    });
+    const oggLower = buildSyntheticOggOpus({
+      trackRole: "plaud_mixed",
+      channelCount: 1,
+      frameCount: 100,
+      serial: 0xcc03,
+    });
+
+    try {
+      const pullPathsByDevice = new Map<string, string>();
+      const fake = createFakePlaudRunner(async (req) => {
+        if (req.args[0] === "pull") {
+          const devIdx = req.args.indexOf("--device");
+          const outIdx = req.args.indexOf("--out");
+          const dev = devIdx >= 0 ? (req.args[devIdx + 1] ?? "") : "";
+          const outPath = outIdx >= 0 ? (req.args[outIdx + 1] ?? "") : "";
+          pullPathsByDevice.set(dev, outPath);
+          const payload =
+            dev === deviceColon
+              ? oggColon
+              : dev === deviceUnderscore
+                ? oggUnderscore
+                : oggLower;
+          await writeFile(outPath, payload);
+          return { exitCode: 0, stdout: "pulled\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected command" };
+      });
+
+      const bridge = createPlaudDesktopBridge({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        runner: fake.runner,
+        pullStagingDir: join(workDir, "pulls"),
+      });
+
+      const syncedColon = await bridge.syncRecording(deviceColon, 7);
+      const syncedUnderscore = await bridge.syncRecording(deviceUnderscore, 7);
+      const syncedLower = await bridge.syncRecording(deviceLower, 7);
+
+      expect(syncedColon.ok).toBe(true);
+      expect(syncedUnderscore.ok).toBe(true);
+      expect(syncedLower.ok).toBe(true);
+      if (!syncedColon.ok || !syncedUnderscore.ok || !syncedLower.ok) return;
+
+      expect(fake.calls).toHaveLength(3);
+      expect(syncedColon.value.deduplicated).toBe(false);
+      expect(syncedUnderscore.value.deduplicated).toBe(false);
+      expect(syncedLower.value.deduplicated).toBe(false);
+
+      expect(
+        new Set([
+          syncedColon.value.recordingId,
+          syncedUnderscore.value.recordingId,
+          syncedLower.value.recordingId,
+        ]).size,
+      ).toBe(3);
+      expect(
+        new Set([
+          syncedColon.value.blobId,
+          syncedUnderscore.value.blobId,
+          syncedLower.value.blobId,
+        ]).size,
+      ).toBe(3);
+
+      const colonOut = pullPathsByDevice.get(deviceColon) ?? "";
+      const underscoreOut = pullPathsByDevice.get(deviceUnderscore) ?? "";
+      const lowerOut = pullPathsByDevice.get(deviceLower) ?? "";
+      expect(
+        new Set([
+          dirname(colonOut).toLowerCase(),
+          dirname(underscoreOut).toLowerCase(),
+          dirname(lowerOut).toLowerCase(),
+        ]).size,
+      ).toBe(3);
+
+      const colonDiskBytes: Uint8Array = new Uint8Array(
+        await readFile(colonOut),
+      );
+      const underscoreDiskBytes: Uint8Array = new Uint8Array(
+        await readFile(underscoreOut),
+      );
+      const lowerDiskBytes: Uint8Array = new Uint8Array(
+        await readFile(lowerOut),
+      );
+      expect(colonDiskBytes).toEqual(oggColon);
+      expect(underscoreDiskBytes).toEqual(oggUnderscore);
+      expect(lowerDiskBytes).toEqual(oggLower);
+
+      const storedColonBlob = await fixture.blobStore.getVerifiedBlob(
+        syncedColon.value.blobId,
+      );
+      const storedUnderscoreBlob = await fixture.blobStore.getVerifiedBlob(
+        syncedUnderscore.value.blobId,
+      );
+      const storedLowerBlob = await fixture.blobStore.getVerifiedBlob(
+        syncedLower.value.blobId,
+      );
+      expect(storedColonBlob).toEqual(ok(oggColon));
+      expect(storedUnderscoreBlob).toEqual(ok(oggUnderscore));
+      expect(storedLowerBlob).toEqual(ok(oggLower));
+
+      const dedupColon = await bridge.syncRecording(deviceColon, 7);
+      expect(dedupColon.ok).toBe(true);
+      if (dedupColon.ok) {
+        expect(dedupColon.value.deduplicated).toBe(true);
+        expect(dedupColon.value.blobId).toBe(syncedColon.value.blobId);
+        expect(dedupColon.value.verifiedBackupPath).toBe(colonOut);
+      }
+      expect(fake.calls).toHaveLength(3);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("parseScanOutput and validatePlaudDeviceId satisfy exact structural equality [control:plaud-ble-sync]", () => {
     expect(
       parseScanOutput(
