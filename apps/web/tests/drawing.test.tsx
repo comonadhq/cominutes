@@ -79,6 +79,27 @@ async function drawingCanvas(tool: string) {
   return canvas;
 }
 
+async function sendPointer(
+  canvas: HTMLCanvasElement,
+  pointerType: "mouse" | "touch",
+  type: "pointerdown" | "pointermove" | "pointerup",
+  clientX: number,
+  clientY: number,
+) {
+  await act(() => {
+    canvas.dispatchEvent(
+      new window.PointerEvent(type, {
+        bubbles: true,
+        isPrimary: true,
+        pointerId: 1,
+        pointerType,
+        clientX,
+        clientY,
+      }),
+    );
+  });
+}
+
 async function gesture(
   canvas: HTMLCanvasElement,
   pointerType: "mouse" | "touch",
@@ -91,18 +112,7 @@ async function gesture(
         : i === points.length - 1
           ? "pointerup"
           : "pointermove";
-    await act(() => {
-      canvas.dispatchEvent(
-        new window.PointerEvent(type, {
-          bubbles: true,
-          isPrimary: true,
-          pointerId: 1,
-          pointerType,
-          clientX,
-          clientY,
-        }),
-      );
-    });
+    await sendPointer(canvas, pointerType, type, clientX, clientY);
   }
 }
 
@@ -113,8 +123,61 @@ function expectAnnotations(count: number) {
   }
 }
 
+test("a container scroll cancels a drag even when the slide returns to its starting position", async () => {
+  const canvas = await drawingCanvas("Pen");
+  await sendPointer(canvas, "mouse", "pointerdown", 100, 100);
+  await sendPointer(canvas, "mouse", "pointermove", 200, 150);
+  await act(() => {
+    document.body.dispatchEvent(new window.Event("scroll"));
+  });
+  await sendPointer(canvas, "mouse", "pointerup", 300, 200);
+  expectAnnotations(0);
+});
+
+test("a shifted slide invalidates a drag before a scroll event arrives", async () => {
+  const canvas = await drawingCanvas("Rectangle");
+  await sendPointer(canvas, "touch", "pointerdown", 100, 100);
+  canvas.getBoundingClientRect = () => new window.DOMRect(-10, -300, 960, 540);
+  await sendPointer(canvas, "touch", "pointerup", 200, 150);
+  expectAnnotations(0);
+});
+
+test("a scaled slide still requires two pixels of viewport travel", async () => {
+  const canvas = await drawingCanvas("Pen");
+  canvas.getBoundingClientRect = () => new window.DOMRect(0, 0, 320, 180);
+  await gesture(canvas, "touch", [100, 100], [101, 101]);
+  expectAnnotations(0);
+  await gesture(canvas, "touch", [100, 100], [102, 100]);
+  expectAnnotations(1);
+});
+
 for (const tool of ["Pen", "Highlight", "Rectangle", "Arrow"]) {
   for (const pointer of ["mouse", "touch"] as const) {
+    test(
+      tool + " ignores a stationary " + pointer + " during scroll",
+      async () => {
+        const canvas = await drawingCanvas(tool);
+        await sendPointer(canvas, pointer, "pointerdown", 480, 270);
+        canvas.getBoundingClientRect = () =>
+          new window.DOMRect(0, -300, 960, 540);
+        if (pointer === "mouse") {
+          await act(() => {
+            canvas.dispatchEvent(
+              new window.WheelEvent("wheel", { bubbles: true, deltaY: 300 }),
+            );
+            window.dispatchEvent(new window.Event("scroll"));
+          });
+        }
+        await sendPointer(canvas, pointer, "pointerup", 480, 270);
+        expectAnnotations(0);
+        await sendPointer(canvas, pointer, "pointerdown", 100, 100);
+        canvas.getBoundingClientRect = () =>
+          new window.DOMRect(-20, 0, 960, 540);
+        await sendPointer(canvas, pointer, "pointerup", 100, 100);
+        expectAnnotations(0);
+      },
+    );
+
     test(
       tool + " ignores stationary " + pointer + " input and saves a drag",
       async () => {

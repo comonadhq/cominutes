@@ -12,6 +12,15 @@ const tools = ["Pen", "Arrow", "Highlight", "Rectangle"] as const;
 type Tool = (typeof tools)[number];
 type Point = { x: number; y: number };
 type Stroke = { tool: Tool; points: readonly Point[] };
+type Draft = {
+  stroke: Stroke;
+  startClientX: number;
+  startClientY: number;
+  startRectLeft: number;
+  startRectTop: number;
+  maxClientDistance: number;
+};
+const minPixels = 2;
 const ink = DesignTokens.palettes.dark.accentText;
 const colors = {
   Pen: ink.citation,
@@ -24,7 +33,6 @@ function isVisibleStroke({ tool, points }: Stroke) {
   const start = points[0];
   const end = points.at(-1);
   if (!start || !end) return false;
-  const minPixels = 2;
   const moved = (p: Point) =>
     Math.hypot(p.x - start.x, p.y - start.y) >= minPixels;
   switch (tool) {
@@ -84,8 +92,7 @@ function paint(ctx: CanvasRenderingContext2D, { tool, points }: Stroke) {
   ctx.stroke();
 }
 
-function point(e: PointerEvent<HTMLCanvasElement>) {
-  const box = e.currentTarget.getBoundingClientRect();
+function point(e: PointerEvent<HTMLCanvasElement>, box: DOMRect) {
   return {
     x: ((e.clientX - box.left) * 960) / box.width,
     y: ((e.clientY - box.top) * 540) / box.height,
@@ -142,7 +149,68 @@ function Slide({
     }
     e.preventDefault();
   }
+  const active = useRef<Draft | null>(null);
   const [draft, preview] = useState<Stroke | null>(null);
+  function cancelDraft() {
+    active.current = null;
+    preview(null);
+  }
+  useEffect(() => {
+    if (!drawing) return;
+    function onScroll({ target }: Event) {
+      if (
+        target === window ||
+        (target instanceof window.Node && target.contains(canvas.current))
+      ) {
+        cancelDraft();
+      }
+    }
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      cancelDraft();
+    };
+  }, [drawing]);
+  function startStroke(e: PointerEvent<HTMLCanvasElement>) {
+    if (!draw || !e.isPrimary) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const box = e.currentTarget.getBoundingClientRect();
+    active.current = {
+      stroke: { tool: draw.tool, points: [point(e, box)] },
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startRectLeft: box.left,
+      startRectTop: box.top,
+      maxClientDistance: 0,
+    };
+  }
+  function trackStroke(e: PointerEvent<HTMLCanvasElement>) {
+    const start = active.current;
+    if (!start || !e.isPrimary) return;
+    const box = e.currentTarget.getBoundingClientRect();
+    if (box.left !== start.startRectLeft || box.top !== start.startRectTop) {
+      cancelDraft();
+      return;
+    }
+    const maxClientDistance = Math.max(
+      start.maxClientDistance,
+      Math.hypot(
+        e.clientX - start.startClientX,
+        e.clientY - start.startClientY,
+      ),
+    );
+    const stroke = {
+      tool: start.stroke.tool,
+      points: [...start.stroke.points, point(e, box)],
+    };
+    if (e.type === "pointerup") {
+      cancelDraft();
+      if (maxClientDistance >= minPixels) draw?.save(stroke);
+      return;
+    }
+    active.current = { ...start, stroke, maxClientDistance };
+    if (maxClientDistance >= minPixels) preview(stroke);
+  }
   useEffect(() => {
     const ctx = canvas.current?.getContext("2d");
     if (!ctx) return;
@@ -218,23 +286,10 @@ function Slide({
           }
           aria-describedby={draw ? "drawing-keys" : undefined}
           onKeyDown={drawWithKeys}
-          onPointerDown={(e) => {
-            if (draw && e.isPrimary) {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              preview({ tool: draw.tool, points: [point(e)] });
-            }
-          }}
-          onPointerMove={(e) => {
-            if (draft && e.isPrimary)
-              preview({ ...draft, points: [...draft.points, point(e)] });
-          }}
-          onPointerCancel={() => preview(null)}
-          onPointerUp={(e) => {
-            if (draft && e.isPrimary) {
-              draw?.save({ ...draft, points: [...draft.points, point(e)] });
-              preview(null);
-            }
-          }}
+          onPointerDown={startStroke}
+          onPointerMove={trackStroke}
+          onPointerCancel={cancelDraft}
+          onPointerUp={trackStroke}
         />
       )}
       {draw && (
