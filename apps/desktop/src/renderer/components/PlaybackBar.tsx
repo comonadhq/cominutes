@@ -122,45 +122,45 @@ export function PlaybackBar({
   reportTimeMsRef.current = reportTimeMs;
 
   useEffect(() => {
-    if (seekRequest !== undefined) {
-      if (lastSeekNonceRef.current === seekRequest.nonce) {
-        return;
-      }
-      lastSeekNonceRef.current = seekRequest.nonce;
-      endedRolesRef.current.clear();
-      const clampedMs = Math.min(safeDuration, Math.max(0, seekRequest.ms));
+    const applySeek = (clampedMs: number): void => {
       const targetSec = clampedMs / 1_000;
       lastReportedTimeMsRef.current = clampedMs;
-      for (const el of audioRefs.current.values()) {
+      for (const [role, el] of audioRefs.current.entries()) {
+        if (isTrackAtOrPastEnd(el, targetSec)) {
+          endedRolesRef.current.add(role);
+          pauseAudioElement(el);
+          try {
+            el.currentTime = el.duration;
+          } catch {
+            void 0;
+          }
+          continue;
+        }
+        endedRolesRef.current.delete(role);
         try {
           el.currentTime = targetSec;
         } catch {
           void 0;
         }
-        if (
-          isPlayingRef.current &&
-          el.paused &&
-          (!Number.isFinite(el.duration) || targetSec < el.duration)
-        ) {
+        if (isPlayingRef.current && el.paused) {
           playAudioElement(el);
         }
       }
+    };
+
+    if (seekRequest !== undefined) {
+      if (lastSeekNonceRef.current === seekRequest.nonce) {
+        return;
+      }
+      lastSeekNonceRef.current = seekRequest.nonce;
+      applySeek(Math.min(safeDuration, Math.max(0, seekRequest.ms)));
       return;
     }
 
     if (lastReportedTimeMsRef.current === safeCurrent) {
       return;
     }
-    endedRolesRef.current.clear();
-    const targetSec = safeCurrent / 1_000;
-    lastReportedTimeMsRef.current = safeCurrent;
-    for (const el of audioRefs.current.values()) {
-      try {
-        el.currentTime = targetSec;
-      } catch {
-        void 0;
-      }
-    }
+    applySeek(safeCurrent);
   }, [safeCurrent, safeDuration, seekRequest, tracks]);
 
   useEffect(() => {
@@ -416,12 +416,13 @@ export function PlaybackBar({
             handleAudioEnded(track.trackRole, event.currentTarget);
           }}
           onTimeUpdate={(event) => {
+            if (!isPlayingRef.current || isTrackFinished(track.trackRole)) {
+              return;
+            }
             if (
-              index > 0 &&
-              (!isPlayingRef.current ||
-                !tracks
-                  .slice(0, index)
-                  .every((prior) => isTrackFinished(prior.trackRole)))
+              tracks
+                .slice(0, index)
+                .some((prior) => !isTrackFinished(prior.trackRole))
             ) {
               return;
             }
@@ -431,6 +432,17 @@ export function PlaybackBar({
               safeDuration,
               Math.max(0, Math.round(sec * 1_000)),
             );
+            if (
+              isTrackAtOrPastEnd(event.currentTarget, sec) &&
+              nextMs < safeCurrentRef.current &&
+              tracks.some(
+                (other) =>
+                  other.trackRole !== track.trackRole &&
+                  !isTrackFinished(other.trackRole),
+              )
+            ) {
+              return;
+            }
             reportTimeMs(nextMs);
           }}
           className="hidden"
