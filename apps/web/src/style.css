@@ -955,6 +955,12 @@ footer {
     padding: 4px;
     border-radius: 18px;
   }
+  .badge span span {
+    display: block;
+  }
+  .badge {
+    line-height: 1.25;
+  }
   .windowbar {
     height: 52px;
     padding: 0 14px;

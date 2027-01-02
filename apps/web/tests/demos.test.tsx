@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { mount, click, page, button } from "./dom";
+import { App } from "../src/App";
 import { Workspace } from "../src/Workspace";
 import { useState } from "react";
 import { Recorder } from "../src/Recorder";
@@ -22,8 +23,8 @@ test("Minutes citations seek the player and local inference is opt-in for cloud"
   ).toBe("10");
   expect(document.querySelector("mark")?.textContent).toBe("I’ll");
   await click("Pause");
-  await click("LocalOnly");
-  expect(button("CloudAllowed").title).toContain("Text");
+  await click("Text inference: LocalOnly");
+  expect(button("Text inference: CloudAllowed").title).toContain("Text");
 });
 
 test("the HUD pins the slide, logs share changes and offers drawing controls", async () => {
@@ -142,4 +143,18 @@ test("a GitHub request shows the proposed content before dispatch", async () => 
   expect(button("Draft in Gmail").disabled).toBe(true);
   await click("Reject");
   expect(page()).toContain("GitHub · rejected");
+});
+
+test("the visible workspace badge identifies text inference when audio and mirroring use the cloud", async () => {
+  await mount(<App index={[]} models={[]} />);
+  await click("Audio Inference");
+  for (let i = 0; i < 3; i++) await click("MCP Visibility");
+  expect(page()).toContain("12 MB audio uploaded");
+  expect(page()).toContain("8 KB mirrored as plaintext");
+  const badge = document.querySelector("#workspace .badge");
+  expect(badge?.textContent).toBe("Text inference: LocalOnly");
+  await click("Text Inference");
+  expect(badge?.textContent).toBe("Text inference: CloudAllowed");
+  await click("Text inference: CloudAllowed");
+  expect(button("Text Inference").getAttribute("aria-pressed")).toBe("false");
 });

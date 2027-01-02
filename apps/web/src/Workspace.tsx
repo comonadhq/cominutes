@@ -220,8 +220,9 @@ export function Workspace({
           title="Toggle Text Inference in this preview"
           onClick={onToggle}
         >
-          <Icon name="lock" size={13} />
-          {cloud ? "CloudAllowed" : "LocalOnly"}
+          <span>
+            Text inference: <span>{cloud ? "CloudAllowed" : "LocalOnly"}</span>
+          </span>
           <Icon name="chevron" size={13} />
         </button>
       </div>
