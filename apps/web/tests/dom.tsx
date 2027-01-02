@@ -1,12 +1,7 @@
-import { afterEach } from "bun:test";
+import { onTestFinished } from "bun:test";
 import { Window } from "happy-dom";
 import { act, type ReactElement } from "react";
 
-let clean: (() => Promise<void>) | undefined;
-afterEach(async () => {
-  await clean?.();
-  clean = undefined;
-});
 export async function mount(node: ReactElement) {
   const win = new Window({ url: "http://localhost/" });
   const saved = new Map<string, PropertyDescriptor | undefined>();
@@ -26,14 +21,14 @@ export async function mount(node: ReactElement) {
   }
   const { createRoot } = await import("react-dom/client");
   const root = createRoot(document.body);
-  clean = async () => {
+  onTestFinished(async () => {
     await act(async () => root.unmount());
     for (const [key, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else Reflect.deleteProperty(globalThis, key);
     }
     await win.happyDOM.close();
-  };
+  });
   await act(async () => root.render(node));
 }
 export function button(name: string) {

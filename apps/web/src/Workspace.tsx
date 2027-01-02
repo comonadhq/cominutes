@@ -46,14 +46,16 @@ function usePlayback() {
         local.find((v) => v.name === preferred) ??
         local.find((v) => v.default) ??
         local[0];
+      let progress = offset;
       function captions() {
+        current = undefined;
         setSilent(true);
-        const at = performance.now();
+        const at = window.performance.now();
         timer = window.setInterval(() => {
-          const t = offset + (performance.now() - at) / 1000;
-          if (t >= end) {
+          const t = progress + (window.performance.now() - at) / 1000;
+          if (t >= duration) {
             window.clearInterval(timer);
-            next(end);
+            next(duration);
           } else setTime(t);
         }, 50);
       }
@@ -63,23 +65,42 @@ function usePlayback() {
       }
       setSilent(false);
       const text = words.slice(index).join(" ");
-      current = new SpeechSynthesisUtterance(text);
-      current.voice = voice;
-      current.onboundary = (e) => {
+      const utterance = new window.SpeechSynthesisUtterance(text);
+      current = utterance;
+      utterance.voice = voice;
+      const started = window.performance.now();
+      const minimumMs = Math.min(250, (end - offset) * 1000);
+      utterance.onboundary = (e) => {
+        if (
+          stopped ||
+          current !== utterance ||
+          window.performance.now() - started < minimumMs
+        )
+          return;
         const word = index + text.slice(0, e.charIndex).split(" ").length - 1;
         const at = offsets[word];
-        if (!stopped && at !== undefined) setTime(at);
-      };
-      current.onend = () => {
-        if (!stopped) {
-          setTime(end);
-          next(end);
+        if (at !== undefined && at > progress) {
+          progress = at;
+          setTime(at);
         }
       };
-      current.onerror = () => {
-        if (!stopped) captions();
+      utterance.onend = () => {
+        if (stopped || current !== utterance) return;
+        const elapsedMs = window.performance.now() - started;
+        if (
+          elapsedMs < minimumMs ||
+          (progress === offset && elapsedMs < ((end - offset) * 1000) / 4)
+        ) {
+          captions();
+          return;
+        }
+        setTime(end);
+        next(end);
       };
-      engine.speak(current);
+      utterance.onerror = () => {
+        if (stopped === false && current === utterance) captions();
+      };
+      engine.speak(utterance);
     }
     const begin = () => {
       engine?.removeEventListener("voiceschanged", begin);
@@ -251,9 +272,7 @@ export function Workspace({
           </div>
         </div>
         {playing && player.silent && (
-          <small>
-            Playing captions only. No local English voice available.
-          </small>
+          <small>Playing captions only. Local speech is unavailable.</small>
         )}
       </div>
       <div className="panes">
