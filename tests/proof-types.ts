@@ -577,3 +577,74 @@ export const b10S1ArrowWitnesses = {
     sql: SqlAdapter,
   ) => SqliteAuditLogRepository,
 };
+
+import {
+  applyVoiceprintOp,
+  createPeopleDirectoryRepository,
+  matchVoiceprintCluster,
+  mergeVoiceprintStates,
+  normalizeAlias,
+  toCloudSafePersonPayload,
+  toMirrorSafePayload,
+  type CloudSafePersonPayload,
+  type MirrorSafePayload,
+  type PeopleDirectoryRepository,
+  type VoiceprintClusterInput,
+  type VoiceprintClusterMatch,
+  type VoiceprintReplicaState,
+  type VoiceprintSyncOp,
+} from "../packages/core/src/index";
+
+export type AliasText = string;
+
+export const b07S1ArrowWitnesses = {
+  normalizeAlias: normalizeAlias satisfies (text: AliasText) => AliasText,
+  normalizeAliasTwice: (text: AliasText): AliasText =>
+    normalizeAlias(normalizeAlias(text)),
+  createPeopleDirectoryRepository: createPeopleDirectoryRepository satisfies (
+    sql: SqlAdapter,
+  ) => PeopleDirectoryRepository,
+  matchVoiceprintCluster: matchVoiceprintCluster satisfies (
+    input: VoiceprintClusterInput,
+  ) => VoiceprintClusterMatch,
+  applyVoiceprintOp: applyVoiceprintOp satisfies (
+    state: VoiceprintReplicaState,
+    op: VoiceprintSyncOp,
+  ) => VoiceprintReplicaState,
+  mergeVoiceprintStates: mergeVoiceprintStates satisfies (
+    left: VoiceprintReplicaState,
+    right: VoiceprintReplicaState,
+  ) => VoiceprintReplicaState,
+  toCloudSafePersonPayload: toCloudSafePersonPayload satisfies (
+    input: unknown,
+  ) => Result<CloudSafePersonPayload, { readonly kind: "unsafe-cloud-person" }>,
+  toMirrorSafePayload: toMirrorSafePayload satisfies (
+    input: unknown,
+  ) => Result<MirrorSafePayload, { readonly kind: "unsafe-mirror-payload" }>,
+};
+
+type LocalVoiceprintField =
+  | "voiceprint"
+  | "VOICEPRINTS"
+  | "voiceprintTombstone"
+  | "embedding"
+  | "speakerEmbedding"
+  | "voiceprint_embeddings"
+  | "vector"
+  | "vectorJson"
+  | "VECTOR_JSON";
+
+type AssertNoVoiceprintValue<T extends never> = T;
+export type I4_2Cloud = AssertNoVoiceprintValue<
+  Exclude<CloudSafePersonPayload[LocalVoiceprintField], undefined>
+>;
+export type I4_2Mirror = AssertNoVoiceprintValue<
+  Exclude<MirrorSafePayload[LocalVoiceprintField], undefined>
+>;
+type NestedVoiceprint = { rows: readonly { voiceprint: number[] }[] };
+export type I4_2Nested = AssertNoVoiceprintValue<
+  NestedVoiceprint extends
+    CloudSafePersonPayload[string] | MirrorSafePayload[string]
+    ? NestedVoiceprint
+    : never
+>;
