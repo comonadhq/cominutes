@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mount, click, page, button } from "./dom";
 import { App } from "../src/App";
 import { Workspace } from "../src/Workspace";
-import { useState } from "react";
+import { act, useState } from "react";
 import { Recorder } from "../src/Recorder";
 import { Privacy } from "../src/Privacy";
 import { Doors } from "../src/Doors";
@@ -158,3 +158,25 @@ test("the visible workspace badge identifies text inference when audio and mirro
   await click("Text inference: CloudAllowed");
   expect(button("Text Inference").getAttribute("aria-pressed")).toBe("false");
 });
+
+test.each(["Navigation", "Product"])(
+  "Escape returns focus to the %s button that opened the menu",
+  async (name) => {
+    await mount(<App index={[]} models={[]} />);
+    const trigger = button(name);
+    trigger.focus();
+    await click(name);
+    const workspace = document.querySelector('nav a[href="#workspace"]');
+    if (workspace instanceof HTMLElement === false)
+      throw new Error("Missing workspace link");
+    workspace.focus();
+    expect(document.activeElement === workspace).toBe(true);
+    await act(() => {
+      workspace.dispatchEvent(
+        new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+    });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement === trigger).toBe(true);
+  },
+);

@@ -4,7 +4,7 @@ import {
   resolvePalette,
   type ColorMode,
 } from "@cominutes/ui/tokens";
-import { useRef, useState } from "react";
+import { useRef, useState, type MouseEvent } from "react";
 import { Assistant } from "./Assistant";
 import { Doors } from "./Doors";
 import { Hub } from "./Hub";
@@ -52,10 +52,18 @@ const links = [
 ] as const;
 function Nav({ mode, toggle }: { mode: ColorMode; toggle: () => void }) {
   const [menu, show] = useState(false);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  function toggleMenu(event: MouseEvent<HTMLButtonElement>) {
+    menuTriggerRef.current = event.currentTarget;
+    show((open) => open === false);
+  }
   return (
     <header
       onKeyDown={(e) => {
-        if (e.key === "Escape") show(false);
+        if (menu && e.key === "Escape") {
+          show(false);
+          menuTriggerRef.current?.focus();
+        }
       }}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) show(false);
@@ -66,7 +74,7 @@ function Nav({ mode, toggle }: { mode: ColorMode; toggle: () => void }) {
           <CoMinutesWordmark size={24} />
         </a>
         <div className="links flex items-center">
-          <button aria-expanded={menu} onClick={() => show(!menu)}>
+          <button aria-expanded={menu} onClick={toggleMenu}>
             Product
             <Icon name="chevron" size={14} />
           </button>
@@ -90,7 +98,7 @@ function Nav({ mode, toggle }: { mode: ColorMode; toggle: () => void }) {
             className="mobile-menu"
             aria-label="Navigation"
             aria-expanded={menu}
-            onClick={() => show(!menu)}
+            onClick={toggleMenu}
           >
             <Icon name={menu ? "close" : "menu"} size={21} />
           </button>
