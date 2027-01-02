@@ -20,6 +20,31 @@ const colors = {
   Rectangle: ink.localOnly,
 };
 
+function isVisibleStroke({ tool, points }: Stroke) {
+  const start = points[0];
+  const end = points.at(-1);
+  if (!start || !end) return false;
+  const minPixels = 2;
+  const moved = (p: Point) =>
+    Math.hypot(p.x - start.x, p.y - start.y) >= minPixels;
+  switch (tool) {
+    case "Pen":
+    case "Highlight":
+      return points.some(moved);
+    case "Rectangle":
+      return (
+        Math.abs(end.x - start.x) >= minPixels &&
+        Math.abs(end.y - start.y) >= minPixels
+      );
+    case "Arrow":
+      return moved(end);
+    default: {
+      const exhaustive: never = tool;
+      return exhaustive;
+    }
+  }
+}
+
 function paint(ctx: CanvasRenderingContext2D, { tool, points }: Stroke) {
   const a = points[0],
     b = points.at(-1);
@@ -123,7 +148,7 @@ function Slide({
     if (!ctx) return;
     ctx.clearRect(0, 0, 960, 540);
     for (const s of strokes) paint(ctx, s);
-    if (draft) paint(ctx, draft);
+    if (draft && isVisibleStroke(draft)) paint(ctx, draft);
   }, [strokes, draft]);
   return (
     <div className="slide">
@@ -250,9 +275,9 @@ export function Recorder() {
     open("idle");
   }
   const drawing = panel === "draw";
-  const empty = strokes.length === 0;
+  const hasVisibleAnnotations = strokes.some(isVisibleStroke);
   function addStroke(stroke: Stroke) {
-    edit((items) => [...items, stroke]);
+    if (isVisibleStroke(stroke)) edit((items) => [...items, stroke]);
   }
   return (
     <div className="recorder card">
@@ -330,16 +355,21 @@ export function Recorder() {
             <button onClick={() => addStroke(annotation(tool, center))}>
               Add sample annotation
             </button>
-            <button disabled={empty} onClick={() => edit(strokes.slice(0, -1))}>
+            <button
+              disabled={!hasVisibleAnnotations}
+              onClick={() => edit(strokes.slice(0, -1))}
+            >
               Undo
             </button>
-            <button disabled={empty} onClick={() => edit([])}>
+            <button disabled={!hasVisibleAnnotations} onClick={() => edit([])}>
               Clear
             </button>
             <button
               className="primary"
-              disabled={empty}
-              aria-describedby={empty ? "save-hint" : undefined}
+              disabled={!hasVisibleAnnotations}
+              aria-describedby={
+                !hasVisibleAnnotations ? "save-hint" : undefined
+              }
               onClick={() => {
                 pin("Annotated slide", strokes);
                 edit([]);
@@ -351,7 +381,7 @@ export function Recorder() {
               On the slide, move with the arrow keys. Press Enter or Space to
               draw with the selected tool.
             </p>
-            {empty && (
+            {!hasVisibleAnnotations && (
               <p className="hint w-full" id="save-hint">
                 Draw at least one stroke to save an annotated slide.
               </p>
