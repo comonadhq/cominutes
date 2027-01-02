@@ -7,7 +7,7 @@ files:
   - package.json
 asar: true
 forceCodeSigning: false
-electronVersion: 39.2.7
+electronVersion: 45.8.3
 mac:
   target:
     - dmg

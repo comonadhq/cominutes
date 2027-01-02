@@ -5,10 +5,12 @@ let package = Package(
   name: "MacosCapture",
   platforms: [.macOS(.v14)],
   products: [
-    .executable(name: "macos-capture", targets: ["MacosCapture"])
+    .library(name: "CaptureCore", targets: ["CaptureCore"]),
+    .executable(name: "macos-capture", targets: ["MacosCapture"]),
   ],
   targets: [
-    .executableTarget(name: "MacosCapture"),
-    .testTarget(name: "MacosCaptureTests", dependencies: ["MacosCapture"]),
+    .target(name: "CaptureCore"),
+    .executableTarget(name: "MacosCapture", dependencies: ["CaptureCore"]),
+    .testTarget(name: "CaptureCoreTests", dependencies: ["CaptureCore"]),
   ]
 )

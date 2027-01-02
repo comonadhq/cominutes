@@ -1,4 +1,24 @@
 import {
+  normalizePlaudOggBytes,
+  parseCaptureTelemetryLine,
+  recordingSourceForPlatform,
+  verifyOggOpusBytes,
+  type DesktopPlatform,
+} from "../apps/desktop/src/capture/index";
+import { parseCloudProviderId } from "../apps/desktop/src/credentials/index";
+import {
+  parseCredentialSetPayload,
+  parsePlaudBootstrapPayload,
+  parseStartCapturePayload,
+} from "../apps/desktop/src/ipc-contract";
+import { createSecureWebPreferences } from "../apps/desktop/src/ipc";
+import {
+  normalizeSafeArchivePath,
+  parseScanOutput,
+  plaudExportRecordingId,
+  validatePlaudDeviceId,
+} from "../apps/desktop/src/plaud/index";
+import {
   parseCliArgs,
   parseOggOpusStream,
   parseOpusPacketSamples,
@@ -23,6 +43,7 @@ import {
   materializeVaultState,
   mergeSyncLogStates,
   normalizeForQuoteMatch,
+  parseRecordingSource,
   parseSyncOpJson,
   parseVaultArchive,
   parseWorkerId,
@@ -37,6 +58,7 @@ import {
   type QueueError,
   type QueueState,
   type RecordingPolicy,
+  type RecordingSource,
   type Result,
   type SyncOp,
   type TranscriptSegment,
@@ -58,6 +80,11 @@ import {
   type EndpointValidationError,
 } from "../packages/worker/src/index";
 import { scanCore, scanWorkspaceBoundaries } from "../tooling/boundaries";
+import {
+  decodeRgbaPng,
+  rasterizeAppIconPng,
+  type DecodedPngInfo,
+} from "../tooling/pack-desktop";
 
 export type QueueStateObject = QueueState;
 export type JobStageObject = JobStage;
@@ -127,6 +154,14 @@ export const policyToVisibilityTier = (
   policy: RecordingPolicy,
 ): VisibilityTierInfo => describeVisibilityTier(recordingVisibility(policy));
 
+export const platformToParsedRecordingSource = (
+  platform: DesktopPlatform,
+): RecordingSource | undefined =>
+  parseRecordingSource(recordingSourceForPlatform(platform));
+
+export const rasterizeAndDecodeAppIcon = (size: number): DecodedPngInfo =>
+  decodeRgbaPng(rasterizeAppIconPng(size));
+
 export const arrows = {
   scanCore,
   scanWorkspaceBoundaries,
@@ -165,4 +200,22 @@ export const arrows = {
   parseOpusPacketSamples,
   policyToVisibilityAccent,
   policyToVisibilityTier,
+  recordingSourceForPlatform,
+  parseRecordingSource,
+  parseCaptureTelemetryLine,
+  verifyOggOpusBytes,
+  normalizePlaudOggBytes,
+  parseScanOutput,
+  validatePlaudDeviceId,
+  normalizeSafeArchivePath,
+  plaudExportRecordingId,
+  parseStartCapturePayload,
+  parsePlaudBootstrapPayload,
+  parseCredentialSetPayload,
+  parseCloudProviderId,
+  createSecureWebPreferences,
+  rasterizeAppIconPng,
+  decodeRgbaPng,
+  platformToParsedRecordingSource,
+  rasterizeAndDecodeAppIcon,
 };

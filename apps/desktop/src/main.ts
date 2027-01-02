@@ -1,30 +1,33 @@
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, ipcMain, safeStorage } from "electron";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bootDesktopApp } from "./boot";
+import { createSecureWebPreferences } from "./ipc";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
 export function createMainWindow(): BrowserWindow {
+  const securePrefs = createSecureWebPreferences(join(here, "preload.js"));
   return new BrowserWindow({
-    width: 960,
-    height: 640,
+    width: 1120,
+    height: 760,
     webPreferences: {
+      ...securePrefs,
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
-      preload: join(here, "preload.js"),
+      webSecurity: true,
     },
   });
 }
 
-async function boot(): Promise<void> {
-  await app.whenReady();
-  const window = createMainWindow();
-  await window.loadURL(
-    "data:text/html,<title>CoMinutes</title><p>CoMinutes desktop shell</p>",
-  );
-}
-
 if (process.env.COMINUTES_DESKTOP_BOOT !== "0") {
-  void boot();
+  void bootDesktopApp({
+    app,
+    ipcMain,
+    safeStorage,
+    resourcesPath: process.resourcesPath ?? "",
+    rendererHtmlPath: join(here, "renderer", "index.html"),
+    createMainWindow,
+  });
 }
