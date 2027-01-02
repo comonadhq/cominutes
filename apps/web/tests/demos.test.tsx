@@ -15,7 +15,7 @@ function Player() {
   const [cloud, toggle] = useState(false);
   return <Workspace index={[]} cloud={cloud} onToggle={() => toggle(!cloud)} />;
 }
-test("Minutes citations seek the player and local inference is opt-in for cloud", async () => {
+test("[control:web-citation] Minutes citations seek the player and local inference is opt-in for cloud", async () => {
   await mount(<Player />);
   await click("Play citation at 00:10");
   expect(
@@ -27,7 +27,7 @@ test("Minutes citations seek the player and local inference is opt-in for cloud"
   expect(button("Text inference: CloudAllowed").title).toContain("Text");
 });
 
-test("the HUD pins the slide, logs share changes and offers drawing controls", async () => {
+test("[control:web-hud] the HUD pins the slide, logs share changes and offers drawing controls", async () => {
   await mount(<Recorder />);
   await click("Capture Screenshot");
   expect(
@@ -48,7 +48,7 @@ function Simulator() {
   const [cloud, toggle] = useState(false);
   return <Privacy models={[]} cloud={cloud} onToggle={() => toggle(!cloud)} />;
 }
-test("mirroring and text never grant audio egress", async () => {
+test("[control:web-policy] mirroring and text never grant audio egress", async () => {
   await mount(<Simulator />);
   await click("MCP Visibility");
   expect(page()).toContain("HubMcpOnly");
@@ -68,7 +68,7 @@ test("mirroring and text never grant audio egress", async () => {
   expect(page()).toContain("8 KB text");
 });
 
-test("owner operations stay off scoped Doors", async () => {
+test("[control:web-doors] owner operations stay off scoped Doors", async () => {
   await mount(<Doors />);
   for (const owner of ["Desktop", "Mobile", "CLI"]) {
     await click(owner);
@@ -84,7 +84,7 @@ test("owner operations stay off scoped Doors", async () => {
   );
 });
 
-test("only a verified BLE pull permits confirmed delete", async () => {
+test("[control:web-import] only a verified BLE pull permits confirmed delete", async () => {
   await mount(<ImportDemo />);
   expect(button("Delete from device").disabled).toBe(true);
   await click("Pull recording");
@@ -99,7 +99,7 @@ test("only a verified BLE pull permits confirmed delete", async () => {
   expect(await verify("damaged")).toBe(false);
 });
 
-test("handover advances the hub epoch without reauthorising a revoked device", async () => {
+test("[control:web-hub] handover advances the hub epoch without reauthorising a revoked device", async () => {
   await mount(<Hub />);
   await click("Revoke Stolen Device");
   await click("Handover Hub");
@@ -109,7 +109,7 @@ test("handover advances the hub epoch without reauthorising a revoked device", a
   expect(page()).toContain("MacBookHub · Epoch 3");
 });
 
-test("each external write needs a new warning and decision", async () => {
+test("[control:web-approval] each external write needs a new warning and decision", async () => {
   await mount(<Assistant />);
   await click("Draft in Gmail");
   expect(page()).toContain("LocalOnly taint warning");
@@ -125,7 +125,7 @@ test("each external write needs a new warning and decision", async () => {
 test.each([
   ["Keep names", "Maya"],
   ["Anonymise", "Speaker 2"],
-])("forget embeddings with %s", async (mode, name) => {
+])("[control:web-forget] forget embeddings with %s", async (mode, name) => {
   await mount(<People />);
   expect(page()).toContain("Suggest only");
   await click("Confirm (2nd sample)");
@@ -145,7 +145,7 @@ test("a GitHub request shows the proposed content before dispatch", async () => 
   expect(page()).toContain("GitHub · rejected");
 });
 
-test("the visible workspace badge identifies text inference when audio and mirroring use the cloud", async () => {
+test("[control:web-badge] the visible workspace badge identifies text inference when audio and mirroring use the cloud", async () => {
   await mount(<App index={[]} models={[]} />);
   await click("Audio Inference");
   for (let i = 0; i < 3; i++) await click("MCP Visibility");

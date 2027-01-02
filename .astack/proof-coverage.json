@@ -8,7 +8,8 @@
     "docs/b08-spec.md",
     "docs/b04-s1-spec.md",
     "docs/b04-s2-spec.md",
-    "docs/b03-s1-spec.md"
+    "docs/b03-s1-spec.md",
+    "docs/web-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -43,7 +44,11 @@
     "tooling/release-workflow.test.ts",
     "tooling/release-artifacts.test.ts",
     "tests/b03-s1.test.ts",
-    "packages/hub/tests/hub-server.test.ts"
+    "packages/hub/tests/hub-server.test.ts",
+    "apps/web/tests/meeting.test.ts",
+    "apps/web/tests/demos.test.tsx",
+    "apps/web/tests/waitlist.test.tsx",
+    "apps/web/tests/deploy.test.ts"
   ],
   "links": [
     {
@@ -183,6 +188,32 @@
     {
       "criterion": "HUB-MODEL-1",
       "controls": ["hub-model-id"]
+    },
+    {
+      "criterion": "WEB-DEMO-1",
+      "controls": [
+        "web-cursor",
+        "web-search",
+        "web-citation",
+        "web-hud",
+        "web-doors",
+        "web-import",
+        "web-hub",
+        "web-approval",
+        "web-forget"
+      ]
+    },
+    {
+      "criterion": "WEB-POLICY-1",
+      "controls": ["web-policy", "web-badge"]
+    },
+    {
+      "criterion": "WEB-WAITLIST-1",
+      "controls": ["web-topic", "web-repeat", "web-signup", "web-failures"]
+    },
+    {
+      "criterion": "WEB-DEPLOY-1",
+      "controls": ["web-deploy"]
     }
   ],
   "exemptions": [

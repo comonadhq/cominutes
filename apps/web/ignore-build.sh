@@ -1,11 +1,15 @@
 #!/bin/sh
-# Vercel skips a build on exit 0. Missing history must not suppress a release.
 base=$VERCEL_GIT_PREVIOUS_SHA
-if [ -z "$base" ]; then
-  if [ "$VERCEL_ENV" = preview ]; then
-    base=$(git merge-base origin/main HEAD 2>/dev/null)
-  fi
-  base=${base:-HEAD^}
+if [ -n "$base" ]; then
+  git cat-file -e "$base^{commit}" 2>/dev/null ||
+    git fetch --quiet --no-tags --depth=1 origin "$base" || exit 1
+elif [ "$VERCEL_ENV" = preview ]; then
+  base=$(git merge-base origin/main HEAD 2>/dev/null) || {
+    git fetch --quiet --no-tags --depth=50 origin main || exit 1
+    base=$(git merge-base FETCH_HEAD HEAD) || exit 1
+  }
+else
+  base=HEAD^
 fi
 
 cd "$(git rev-parse --show-toplevel)" || exit 1

@@ -15,7 +15,7 @@ function post(data: unknown, origin = site) {
     body: JSON.stringify(data),
   });
 }
-test("new signups join only the release topic, even with unrelated default opt-ins", async () => {
+test("[control:web-topic] new signups join only the release topic, even with unrelated default opt-ins", async () => {
   const calls: Request[] = [];
   const response = await subscribe(
     post({ email: `  Reader+Mac@${domain.toUpperCase()}  `, note: "private" }),
@@ -80,7 +80,7 @@ test("bad input, cross-site requests, bots and missing configuration never reach
   ).toBe(503);
   expect(calls).toBe(0);
 });
-test("Resend errors never expose account details or report a signup", async () => {
+test("[control:web-failures] Resend errors never expose account details or report a signup", async () => {
   for (const send of [
     async () => Response.json({ error: "internal" }, { status: 403 }),
     async () => Response.json({}),
@@ -94,7 +94,7 @@ test("Resend errors never expose account details or report a signup", async () =
   }
 });
 
-test("repeat signups only update one topic and never reset global unsubscribes", async () => {
+test("[control:web-repeat] repeat signups only update one topic and never reset global unsubscribes", async () => {
   const calls: Request[] = [];
   const res = await subscribe(
     post({ email: "Reader+Mac@" + domain }),
@@ -116,7 +116,7 @@ test("repeat signups only update one topic and never reset global unsubscribes",
   ]);
 });
 
-test("signup preserves the address for retry and clears it after real acceptance", async () => {
+test("[control:web-signup] signup preserves the address for retry and clears it after real acceptance", async () => {
   const attempts: string[] = [];
   await mount(
     <Waitlist
