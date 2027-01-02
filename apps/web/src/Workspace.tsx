@@ -1,4 +1,4 @@
-import { formatAudioOffsetMs as clock } from "@cominutes/ui";
+import { CoMinutesWordmark, formatAudioOffsetMs as clock } from "@cominutes/ui";
 import {
   memo,
   useEffect,
@@ -206,10 +206,9 @@ export function Workspace({
   return (
     <div id="workspace" className="workspace">
       <div className="windowbar flex items-center justify-between">
-        <div className="lights flex gap-2" aria-hidden="true">
-          <i />
-          <i />
-          <i />
+        <div className="vault-title">
+          <CoMinutesWordmark size={18} />
+          <span>Local Vault</span>
         </div>
         <label className="search flex items-center gap-2">
           <Icon name="search" size={15} />
@@ -241,21 +240,9 @@ export function Workspace({
       <div className="deck">
         <div className="flex items-center justify-between gap-3">
           <h2>Product sync</h2>
-          <span className="meta">48 kHz · Ogg Opus</span>
+          <span className="meta">Mac Dual-Track · 48 kHz</span>
         </div>
         <div className="player">
-          <div className="transport">
-            <button
-              id="play"
-              aria-label={playing ? "Pause" : "Play meeting"}
-              onClick={() => (playing ? player.pause() : play(seconds))}
-            >
-              <Icon name={playing ? "pause" : "play"} size={22} />
-            </button>
-            <div>
-              <time>{clock(seconds * 1000)}</time> / {clock(duration * 1000)}
-            </div>
-          </div>
           <div className="tracks">
             <span>
               <Icon name="mic" size={15} />
@@ -284,6 +271,29 @@ export function Workspace({
             />
           </div>
         </div>
+        <div className="transport">
+          <button
+            aria-label={playing ? "Pause" : "Play meeting"}
+            onClick={() => (playing ? player.pause() : play(seconds))}
+          >
+            {playing ? "Pause" : "Play"}
+          </button>
+          <button
+            aria-label="Back 5 seconds"
+            onClick={() => player.seek(Math.max(0, seconds - 5))}
+          >
+            −5s
+          </button>
+          <button
+            aria-label="Forward 5 seconds"
+            onClick={() => player.seek(Math.min(duration, seconds + 5))}
+          >
+            +5s
+          </button>
+          <div>
+            <time>{clock(seconds * 1000)}</time> / {clock(duration * 1000)}
+          </div>
+        </div>
         {playing && player.silent && (
           <small>Playing captions only. Local speech is unavailable.</small>
         )}
@@ -299,17 +309,17 @@ export function Workspace({
             .map((line) => (
               <button
                 className="turn"
+                aria-current={active.line === line}
                 key={line.start}
                 onClick={() => jump(line.start)}
               >
-                <span
-                  className={line.speaker === "You" ? "avatar" : "avatar blue"}
-                >
-                  {line.speaker[0]}
-                </span>
+                <time>{clock(line.start * 1000)}</time>
                 <span>
-                  <strong>{line.speaker}</strong>
-                  <time>{clock(line.start * 1000)}</time>
+                  <strong
+                    className={line.speaker === "You" ? "owner" : "remote"}
+                  >
+                    {line.speaker}
+                  </strong>
                   <span className="words">
                     {line.text.split(" ").map((word, i) => (
                       <span key={i}>
@@ -350,6 +360,15 @@ export function Workspace({
               </div>
             );
           })}
+          <label className="scratch">
+            Owner scratchpad
+            <textarea
+              aria-label="Owner scratchpad"
+              placeholder="Add a local note…"
+              rows={2}
+              maxLength={2000}
+            />
+          </label>
         </section>
       </div>
     </div>

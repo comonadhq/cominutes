@@ -180,3 +180,16 @@ test.each(["Navigation", "Product"])(
     expect(document.activeElement === trigger).toBe(true);
   },
 );
+
+test("desktop playback shortcuts clamp at the beginning and the scratchpad stays local", async () => {
+  await mount(<Player />);
+  await click("Back 5 seconds");
+  expect(document.querySelector(".transport time")?.textContent).toBe("00:00");
+  await click("Forward 5 seconds");
+  expect(document.querySelector(".transport time")?.textContent).toBe("00:05");
+  const scratch = document.querySelector(
+    'textarea[aria-label="Owner scratchpad"]',
+  );
+  if (!scratch) throw new Error("Missing scratchpad");
+  expect(scratch.closest("form")).toBeNull();
+});

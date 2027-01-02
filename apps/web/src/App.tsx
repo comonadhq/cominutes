@@ -14,6 +14,7 @@ import { People } from "./People";
 import { Privacy, type Model } from "./Privacy";
 import { Recorder } from "./Recorder";
 import { Ribbon } from "./Ribbon";
+import { Waitlist } from "./Waitlist";
 import { Workspace } from "./Workspace";
 import type { Posting } from "./meeting";
 
@@ -41,6 +42,8 @@ function theme(mode: ColorMode) {
     "--sky": p.accentText.hubMcpOnly,
     "--selected": p.interactive.activeRowBg,
     "--word": p.interactive.activeWordBg,
+    "--primary": p.interactive.primaryBg,
+    "--primary-fg": p.interactive.primaryFg,
     "--active": p.interactive.activeWordFg,
   };
 }
@@ -129,6 +132,7 @@ export function App({
   index: readonly Posting[];
   models: readonly Model[];
 }) {
+  const modal = useRef<HTMLDialogElement>(null);
   const play = useRef<() => void>(null);
   const [mode, setMode] = useState<ColorMode>("dark");
   const [cloud, setCloud] = useState(false);
@@ -139,6 +143,13 @@ export function App({
         mode={mode}
         toggle={() => setMode(mode === "dark" ? "light" : "dark")}
       />
+      <dialog
+        ref={modal}
+        aria-labelledby="signup-title"
+        className="signup-dialog"
+      >
+        <Waitlist />
+      </dialog>
       <main>
         <div className="intro">
           <Ribbon />
@@ -154,21 +165,20 @@ export function App({
               leave your devices.
             </h1>
             <p>
-              Record meetings, search transcripts and trace every decision back
-              to the audio. Open source, with local AI by default.
+              Record meetings on Mac, search transcripts and trace decisions
+              back to the audio. Open source, with local AI by default.
             </p>
             <div className="actions flex items-center justify-center gap-3">
-              <a
+              <button
                 className="primary"
-                href="#workspace"
-                onClick={() => play.current?.()}
+                aria-haspopup="dialog"
+                onClick={() => modal.current?.showModal()}
               >
+                Join the waitlist <Icon name="arrow" size={16} />
+              </button>
+              <a href="#workspace" onClick={() => play.current?.()}>
                 <Icon name="play" size={16} />
                 Try live demo
-              </a>
-              <a href={docs}>
-                <Icon name="book" />
-                Read the docs
               </a>
             </div>
           </div>
@@ -178,8 +188,8 @@ export function App({
         </div>
         <div className="wrap">
           <p className="disclaimer">
-            Interactive preview with synthetic data. Everything on this page
-            runs locally. Some features are in development.
+            Try the Mac workspace with a sample meeting. Playback, search and
+            notes stay in this tab.
           </p>
           <section className="chapter" id="capture">
             <h2>Keep the moment in context.</h2>
@@ -191,25 +201,26 @@ export function App({
             </p>
             <Recorder />
             <p className="footnote">
-              The all-windows recording HUD preview simulates Electron’s
-              setContentProtection. Screen share protection depends on the
-              capture app.
+              This HUD preview captures the sample slide only. On Mac, hiding
+              the HUD from screen sharing depends on the capture app.
             </p>
           </section>
           <section className="chapter" id="privacy">
             <h2>Three choices. Local by default.</h2>
             <p>
-              Use Whisper, sherpa-onnx, Ollama or MLX without Python. Bring your
-              own key for OpenAI, Anthropic, xAI, Google, OpenRouter or Vercel
-              AI Gateway. Choose what each provider can receive.
+              Run Whisper, sherpa-onnx, Ollama or MLX locally without Python.
+              For cloud inference, choose what to share and bring your own key
+              for OpenAI, Anthropic, xAI, Google, OpenRouter or Vercel AI
+              Gateway.
             </p>
             <Privacy {...policy} models={models} />
           </section>
           <section className="chapter" id="devices">
             <h2>One vault on your devices.</h2>
             <p>
-              Your Vault Hub keeps the authoritative copy. Try a simulated
-              import, move the hub or revoke a lost phone.
+              The first Mac release focuses on recording, Plaud import and
+              searchable Minutes. Preview how the planned Vault Hub will handle
+              handovers and lost devices.
             </p>
             <div className="pair">
               <ImportDemo />
@@ -219,8 +230,8 @@ export function App({
           <section className="chapter" id="assistant">
             <h2>You decide what leaves.</h2>
             <p>
-              Explore two LocalOnly examples. Try a request for an external
-              tool, or remove a speaker’s voiceprints across every synced
+              Preview two workflows planned beyond the first release. Review an
+              assistant request or erase a speaker’s voiceprints on every synced
               device.
             </p>
             <div className="pair">
@@ -245,16 +256,22 @@ export function App({
               and content-addressed blobs. Full lossless export and restore are
               planned.
             </p>
-            <a className="primary" href={repo}>
-              <Icon name="github" />
-              Explore on GitHub
-            </a>
+            <button
+              className="primary"
+              aria-haspopup="dialog"
+              onClick={() => modal.current?.showModal()}
+            >
+              Join the waitlist <Icon name="arrow" size={16} />
+            </button>
           </section>
         </div>
       </main>
       <footer className="wrap flex items-center justify-between">
         <a href="#top">
           <CoMinutesWordmark size={20} />
+        </a>
+        <a href={docs}>
+          Docs <Icon name="external" size={13} />
         </a>
         <a href={repo + "/blob/main/LICENSE"}>AGPL-3.0</a>
       </footer>
