@@ -24,9 +24,27 @@ export type PlaybackBarProps = {
   readonly onTogglePlay: () => void;
   readonly onSeek: (offsetMs: number) => void;
   readonly onTimeUpdate?: (offsetMs: number) => void;
+  readonly onEnded?: () => void;
   readonly onCycleRate: () => void;
   readonly mode: ColorMode;
 };
+
+function playAudioElement(el: HTMLAudioElement): void {
+  if (typeof el.play !== "function") return;
+  const promise = el.play();
+  if (promise !== undefined && typeof promise.catch === "function") {
+    void promise.catch(() => undefined);
+  }
+}
+
+function pauseAudioElement(el: HTMLAudioElement): void {
+  if (typeof el.pause !== "function") return;
+  try {
+    el.pause();
+  } catch {
+    void 0;
+  }
+}
 
 function labelForTrack(role: TrackRole): string {
   switch (role) {
@@ -53,6 +71,7 @@ export function PlaybackBar({
   onTogglePlay,
   onSeek,
   onTimeUpdate,
+  onEnded,
   onCycleRate,
   mode,
 }: PlaybackBarProps) {
@@ -61,10 +80,31 @@ export function PlaybackBar({
     () => new Set(),
   );
   const audioRefs = useRef<Map<TrackRole, HTMLAudioElement>>(new Map());
+  const endedRolesRef = useRef<Set<TrackRole>>(new Set());
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
   const lastSeekNonceRef = useRef<number | undefined>(undefined);
   const lastReportedTimeMsRef = useRef<number | undefined>(undefined);
   const safeDuration = Math.max(0, durationMs);
   const safeCurrent = Math.min(safeDuration, Math.max(0, currentTimeMs));
+  const tracksKey = tracks
+    .map((track) => `${track.trackRole}:${track.blobId}`)
+    .join("|");
+
+  const isTrackFinished = (role: TrackRole): boolean => {
+    if (endedRolesRef.current.has(role)) return true;
+    const el = audioRefs.current.get(role);
+    return el === undefined || el.ended || el.paused;
+  };
+
+  const reportTimeMs = (nextMs: number): void => {
+    lastReportedTimeMsRef.current = nextMs;
+    if (onTimeUpdate !== undefined) {
+      onTimeUpdate(nextMs);
+    } else {
+      onSeek(nextMs);
+    }
+  };
 
   useEffect(() => {
     if (seekRequest !== undefined) {
@@ -72,6 +112,7 @@ export function PlaybackBar({
         return;
       }
       lastSeekNonceRef.current = seekRequest.nonce;
+      endedRolesRef.current.clear();
       const clampedMs = Math.min(safeDuration, Math.max(0, seekRequest.ms));
       const targetSec = clampedMs / 1_000;
       lastReportedTimeMsRef.current = clampedMs;
@@ -81,6 +122,13 @@ export function PlaybackBar({
         } catch {
           void 0;
         }
+        if (
+          isPlayingRef.current &&
+          el.paused &&
+          (!Number.isFinite(el.duration) || targetSec < el.duration)
+        ) {
+          playAudioElement(el);
+        }
       }
       return;
     }
@@ -88,6 +136,7 @@ export function PlaybackBar({
     if (lastReportedTimeMsRef.current === safeCurrent) {
       return;
     }
+    endedRolesRef.current.clear();
     const targetSec = safeCurrent / 1_000;
     lastReportedTimeMsRef.current = safeCurrent;
     for (const el of audioRefs.current.values()) {
@@ -103,22 +152,48 @@ export function PlaybackBar({
     for (const [role, el] of audioRefs.current.entries()) {
       el.muted = mutedRoles.has(role);
       el.playbackRate = playbackRate;
+    }
+  }, [mutedRoles, playbackRate, tracksKey]);
+
+  useEffect(() => {
+    endedRolesRef.current.clear();
+    for (const el of audioRefs.current.values()) {
       if (isPlaying) {
-        if (typeof el.play === "function") {
-          const promise = el.play();
-          if (promise !== undefined && typeof promise.catch === "function") {
-            void promise.catch(() => undefined);
-          }
-        }
-      } else if (typeof el.pause === "function") {
-        try {
-          el.pause();
-        } catch {
-          void 0;
-        }
+        playAudioElement(el);
+      } else {
+        pauseAudioElement(el);
       }
     }
-  }, [isPlaying, mutedRoles, playbackRate]);
+  }, [isPlaying, tracksKey]);
+
+  const handleAudioEnded = (
+    role: TrackRole,
+    target: HTMLAudioElement,
+  ): void => {
+    endedRolesRef.current.add(role);
+    if (!isPlayingRef.current || audioRefs.current.size === 0) {
+      return;
+    }
+    for (const mountedRole of audioRefs.current.keys()) {
+      if (!isTrackFinished(mountedRole)) {
+        return;
+      }
+    }
+    let maxSec = Number.isFinite(target.currentTime) ? target.currentTime : 0;
+    for (const el of audioRefs.current.values()) {
+      if (Number.isFinite(el.currentTime) && el.currentTime > maxSec) {
+        maxSec = el.currentTime;
+      }
+    }
+    const finalMs = Math.min(
+      safeDuration,
+      Math.max(0, Math.round(maxSec * 1_000)),
+    );
+    if (finalMs > safeCurrent) {
+      reportTimeMs(finalMs);
+    }
+    onEnded?.();
+  };
 
   const toggleTrackMute = (role: TrackRole): void => {
     setMutedRoles((prev) => {
@@ -259,34 +334,41 @@ export function PlaybackBar({
 
       {tracks.map((track, index) => (
         <audio
-          key={track.blobId}
+          key={`${track.trackRole}:${track.blobId}`}
           ref={(node) => {
             if (node === null) {
               audioRefs.current.delete(track.trackRole);
+              endedRolesRef.current.delete(track.trackRole);
             } else {
               audioRefs.current.set(track.trackRole, node);
             }
           }}
           src={track.mediaUrl}
           preload="metadata"
-          onTimeUpdate={
-            index === 0
-              ? (event) => {
-                  const sec = event.currentTarget.currentTime;
-                  if (!Number.isFinite(sec)) return;
-                  const nextMs = Math.min(
-                    safeDuration,
-                    Math.max(0, Math.round(sec * 1_000)),
-                  );
-                  lastReportedTimeMsRef.current = nextMs;
-                  if (onTimeUpdate !== undefined) {
-                    onTimeUpdate(nextMs);
-                  } else {
-                    onSeek(nextMs);
-                  }
-                }
-              : undefined
-          }
+          onPlay={() => {
+            endedRolesRef.current.delete(track.trackRole);
+          }}
+          onEnded={(event) => {
+            handleAudioEnded(track.trackRole, event.currentTarget);
+          }}
+          onTimeUpdate={(event) => {
+            if (
+              index > 0 &&
+              (!isPlayingRef.current ||
+                !tracks
+                  .slice(0, index)
+                  .every((prior) => isTrackFinished(prior.trackRole)))
+            ) {
+              return;
+            }
+            const sec = event.currentTarget.currentTime;
+            if (!Number.isFinite(sec)) return;
+            const nextMs = Math.min(
+              safeDuration,
+              Math.max(0, Math.round(sec * 1_000)),
+            );
+            reportTimeMs(nextMs);
+          }}
           className="hidden"
         />
       ))}

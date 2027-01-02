@@ -228,6 +228,37 @@ async function withRendererDom<A>(
   }
 }
 
+function spyAudioPlay(audio: unknown): { readonly count: () => number } {
+  if (typeof audio !== "object" || audio === null) {
+    throw new Error("Expected audio element");
+  }
+  const origPlay: unknown = Reflect.get(audio, "play");
+  if (typeof origPlay !== "function") {
+    throw new Error("Expected audio.play function");
+  }
+  let calls = 0;
+  Object.defineProperty(audio, "play", {
+    configurable: true,
+    writable: true,
+    value: () => {
+      calls += 1;
+      return Reflect.apply(origPlay, audio, []);
+    },
+  });
+  return { count: () => calls };
+}
+
+function callAudioPause(audio: unknown): void {
+  if (typeof audio !== "object" || audio === null) {
+    throw new Error("Expected audio element");
+  }
+  const pauseFn: unknown = Reflect.get(audio, "pause");
+  if (typeof pauseFn !== "function") {
+    throw new Error("Expected audio.pause function");
+  }
+  Reflect.apply(pauseFn, audio, []);
+}
+
 function setControlValue(win: Window, element: unknown, value: string): void {
   if (
     element === null ||
@@ -394,6 +425,366 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             ?.getAttribute("data-current-ms"),
         ).toBe("100");
         expect(Reflect.get(audio, "currentTime")).toBe(0.1);
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("PlaybackBar resets isPlaying when single-track or unequal-length dual-track audio ends and resumes cleanly after seeking backward", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-playback-end-"));
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+    });
+
+    try {
+      const singleOgg = buildSyntheticOggOpus({
+        trackRole: "local_mic",
+        channelCount: 1,
+        frameCount: 20,
+        serial: 0x5120,
+      });
+      const singleBlob = await services.blobStore.putBlob({
+        chunks: [singleOgg],
+      });
+      expect(singleBlob.ok).toBe(true);
+      if (!singleBlob.ok) return;
+
+      const dualMicOgg = buildSyntheticOggOpus({
+        trackRole: "local_mic",
+        channelCount: 1,
+        frameCount: 15,
+        serial: 0x5121,
+      });
+      const dualMicBlob = await services.blobStore.putBlob({
+        chunks: [dualMicOgg],
+      });
+      expect(dualMicBlob.ok).toBe(true);
+      if (!dualMicBlob.ok) return;
+
+      const dualSysOgg = buildSyntheticOggOpus({
+        trackRole: "system_audio",
+        channelCount: 1,
+        frameCount: 30,
+        serial: 0x5122,
+      });
+      const dualSysBlob = await services.blobStore.putBlob({
+        chunks: [dualSysOgg],
+      });
+      expect(dualSysBlob.ok).toBe(true);
+      if (!dualSysBlob.ok) return;
+
+      await services.vault.recordBlob(singleBlob.value, 1_760_000_002_000);
+      await services.vault.recordBlob(dualMicBlob.value, 1_760_000_001_000);
+      await services.vault.recordBlob(dualSysBlob.value, 1_760_000_001_000);
+
+      await services.vault.createRecording({
+        recordingId: "rec-playback-end-single",
+        title: "Playback End Single",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_000_002_000,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-end-single",
+        trackRole: "local_mic",
+        blobId: singleBlob.value.blobId,
+      });
+      await services.vault.upsertTranscriptSegments("rec-playback-end-single", [
+        {
+          segmentId: "seg-end-single",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 500,
+          endMs: 2_000,
+          text: "Intro segment",
+          revision: 1,
+        },
+      ]);
+
+      await services.vault.createRecording({
+        recordingId: "rec-playback-end-dual",
+        title: "Playback End Dual",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_000_001_000,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-end-dual",
+        trackRole: "local_mic",
+        blobId: dualMicBlob.value.blobId,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-end-dual",
+        trackRole: "system_audio",
+        blobId: dualSysBlob.value.blobId,
+      });
+      await services.vault.upsertTranscriptSegments("rec-playback-end-dual", [
+        {
+          segmentId: "seg-end-dual",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 1_000,
+          endMs: 4_000,
+          text: "Dual track segment",
+          revision: 1,
+        },
+      ]);
+
+      const inProcess = createInProcessPreloadApi(services);
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("playback-end-root");
+        await slot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            Reflect.get(
+              slot.container.querySelector('[aria-label="Meeting title"]') ??
+                {},
+              "value",
+            ) === "Playback End Single" &&
+            slot.container.querySelector("audio") !== null,
+          "single-track recording and audio element mounted",
+        );
+
+        const singleAudio = slot.container.querySelector("audio");
+        expect(singleAudio).not.toBeNull();
+        if (singleAudio === null) return;
+        const singlePlaySpy = spyAudioPlay(singleAudio);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector('[aria-label="Pause playback"]') !==
+            null,
+          "single-track playback started",
+        );
+        expect(singlePlaySpy.count()).toBe(1);
+        expect(Reflect.get(singleAudio, "paused")).toBe(false);
+
+        await dom.flush(() => {
+          Reflect.set(singleAudio, "currentTime", 10);
+          singleAudio.dispatchEvent(new dom.window.Event("ended"));
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Play recording"]'),
+        ).not.toBeNull();
+        expect(
+          slot.container.querySelector('[aria-label="Pause playback"]'),
+        ).toBeNull();
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("false");
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("10000");
+
+        const singleWord = slot.container.querySelector(
+          '[data-word-start-ms="500"]',
+        );
+        expect(singleWord).not.toBeNull();
+        await dom.flush(() => {
+          singleWord?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("500");
+        expect(Reflect.get(singleAudio, "currentTime")).toBe(0.5);
+        expect(singlePlaySpy.count()).toBe(1);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Pause playback"]'),
+        ).not.toBeNull();
+        expect(singlePlaySpy.count()).toBe(2);
+        expect(Reflect.get(singleAudio, "paused")).toBe(false);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Open meeting Playback End Dual"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            Reflect.get(
+              slot.container.querySelector('[aria-label="Meeting title"]') ??
+                {},
+              "value",
+            ) === "Playback End Dual" &&
+            slot.container.querySelectorAll("audio").length === 2,
+          "dual-track recording and both audio elements mounted",
+        );
+
+        const dualAudios = Array.from(slot.container.querySelectorAll("audio"));
+        const micAudio = dualAudios[0];
+        const sysAudio = dualAudios[1];
+        expect(micAudio).toBeDefined();
+        expect(sysAudio).toBeDefined();
+        if (micAudio === undefined || sysAudio === undefined) return;
+
+        const micPlaySpy = spyAudioPlay(micAudio);
+        const sysPlaySpy = spyAudioPlay(sysAudio);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector('[aria-label="Pause playback"]') !==
+            null,
+          "dual-track playback started",
+        );
+        expect(micPlaySpy.count()).toBe(1);
+        expect(sysPlaySpy.count()).toBe(1);
+        expect(Reflect.get(micAudio, "paused")).toBe(false);
+        expect(Reflect.get(sysAudio, "paused")).toBe(false);
+
+        await dom.flush(() => {
+          Reflect.set(micAudio, "currentTime", 5);
+          Object.defineProperty(micAudio, "ended", {
+            configurable: true,
+            value: true,
+          });
+          callAudioPause(micAudio);
+          micAudio.dispatchEvent(new dom.window.Event("ended"));
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Pause playback"]'),
+        ).not.toBeNull();
+        expect(
+          slot.container.querySelector('[aria-label="Play recording"]'),
+        ).toBeNull();
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("true");
+        expect(Reflect.get(sysAudio, "paused")).toBe(false);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Playback speed 1x"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(micPlaySpy.count()).toBe(1);
+        expect(Reflect.get(sysAudio, "playbackRate")).toBe(1.25);
+
+        await dom.flush(() => {
+          Reflect.set(sysAudio, "currentTime", 7);
+          sysAudio.dispatchEvent(new dom.window.Event("timeupdate"));
+        });
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("7000");
+
+        await dom.flush(() => {
+          Reflect.set(sysAudio, "currentTime", 10);
+          Object.defineProperty(sysAudio, "ended", {
+            configurable: true,
+            value: true,
+          });
+          callAudioPause(sysAudio);
+          sysAudio.dispatchEvent(new dom.window.Event("ended"));
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Play recording"]'),
+        ).not.toBeNull();
+        expect(
+          slot.container.querySelector('[aria-label="Pause playback"]'),
+        ).toBeNull();
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("false");
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("10000");
+
+        const dualWord = slot.container.querySelector(
+          '[data-word-start-ms="1000"]',
+        );
+        expect(dualWord).not.toBeNull();
+        await dom.flush(() => {
+          Reflect.deleteProperty(micAudio, "ended");
+          Reflect.deleteProperty(sysAudio, "ended");
+          dualWord?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        expect(Reflect.get(micAudio, "currentTime")).toBe(1);
+        expect(Reflect.get(sysAudio, "currentTime")).toBe(1);
+        expect(micPlaySpy.count()).toBe(1);
+        expect(sysPlaySpy.count()).toBe(1);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Pause playback"]'),
+        ).not.toBeNull();
+        expect(micPlaySpy.count()).toBe(2);
+        expect(sysPlaySpy.count()).toBe(2);
+        expect(Reflect.get(micAudio, "paused")).toBe(false);
+        expect(Reflect.get(sysAudio, "paused")).toBe(false);
+
+        await dom.flush(() => {
+          micAudio.dispatchEvent(new dom.window.Event("ended"));
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Pause playback"]'),
+        ).not.toBeNull();
+
+        await dom.flush(() => {
+          sysAudio.dispatchEvent(new dom.window.Event("ended"));
+        });
+        expect(
+          slot.container.querySelector('[aria-label="Play recording"]'),
+        ).not.toBeNull();
       });
     } finally {
       services.close();

@@ -2338,6 +2338,7 @@ export function DesktopApp({
                     onTogglePlay={() => setIsPlaying((prev) => !prev)}
                     onSeek={handleSeek}
                     onTimeUpdate={handleAudioTimeUpdate}
+                    onEnded={() => setIsPlaying(false)}
                     onCycleRate={() =>
                       setPlaybackRateIdx(
                         (prev) => (prev + 1) % PLAYBACK_RATES.length,
