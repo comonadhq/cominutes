@@ -3,6 +3,7 @@ import {
   readdir,
   readFile,
   rm,
+  rmdir,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -392,27 +393,6 @@ export function createDesktopCaptureSupervisor(
       const startedAtMs = nowMs();
       const sessionDir = join(deps.stagingRootDir, sessionId);
 
-      try {
-        await mkdir(sessionDir, { recursive: true, mode: 0o700 });
-        const meta: DesktopSessionMeta = {
-          sessionId,
-          title,
-          platform: deps.platform,
-          startedAtMs,
-        };
-        await writeFile(
-          join(sessionDir, "desktop-session.json"),
-          JSON.stringify(meta),
-          { mode: 0o600 },
-        );
-      } catch (cause) {
-        state = previousState;
-        return err({
-          kind: "storage-error",
-          message: `Failed to initialize capture staging directory: ${cause instanceof Error ? cause.message : String(cause)}`,
-        });
-      }
-
       const recordingStateRes = transitionCaptureState(state, {
         kind: "start",
         sessionId,
@@ -426,6 +406,48 @@ export function createDesktopCaptureSupervisor(
       if (!recordingStateRes.ok) {
         state = previousState;
         return recordingStateRes;
+      }
+
+      try {
+        await mkdir(deps.stagingRootDir, { recursive: true, mode: 0o700 });
+      } catch (cause) {
+        state = previousState;
+        return err({
+          kind: "storage-error",
+          message: `Failed to initialize capture staging root: ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
+      }
+
+      let createdSessionDir = false;
+      try {
+        await mkdir(sessionDir, { mode: 0o700 });
+        createdSessionDir = true;
+        const meta: DesktopSessionMeta = {
+          sessionId,
+          title,
+          platform: deps.platform,
+          startedAtMs,
+        };
+        await writeFile(
+          join(sessionDir, "desktop-session.json"),
+          JSON.stringify(meta),
+          { flag: "wx", mode: 0o600 },
+        );
+      } catch (cause) {
+        if (createdSessionDir) {
+          await rmdir(sessionDir).catch(() => undefined);
+        }
+        state = previousState;
+        if (!createdSessionDir && readNodeErrorCode(cause) === "EEXIST") {
+          return err({
+            kind: "storage-error",
+            message: `Capture staging directory already exists for session ${sessionId}; recover existing staged capture before reusing this sessionId`,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to initialize capture staging directory: ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
       }
 
       let bufferedFlushes = 0;

@@ -1811,6 +1811,157 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("rejects startRecording that reuses an occupied staging directory or file and preserves staged audio for recovery", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-occupied-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    try {
+      const innerRunner = createSyntheticTestCaptureRunner(() => 5_000);
+      let startCalls = 0;
+      let emitToSupervisor:
+        ((event: CaptureTelemetryEvent) => void) | undefined;
+      let resolveFlushed: (() => void) | undefined;
+      const bothTracksFlushed = new Promise<void>((resolve) => {
+        resolveFlushed = resolve;
+      });
+      const flushedTracks = new Set<string>();
+
+      const countingRunner: CaptureProcessRunner = {
+        async start(req) {
+          startCalls += 1;
+          emitToSupervisor = req.onEvent;
+          return innerRunner.start(req);
+        },
+        async recover(sessionDir) {
+          return innerRunner.recover(sessionDir);
+        },
+      };
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: countingRunner,
+        nowMs: () => 5_000,
+        onTelemetry(event) {
+          if (event.type === "chunk_flushed") {
+            flushedTracks.add(event.track);
+            if (
+              flushedTracks.has("local_mic") &&
+              flushedTracks.has("system_audio")
+            ) {
+              resolveFlushed?.();
+            }
+          }
+        },
+      });
+
+      const firstStart = await supervisor.startRecording({
+        sessionId: "sess-occupied-01",
+        title: "Original Interrupted Meeting",
+        flushIntervalMs: 100,
+      });
+      expect(firstStart.ok).toBe(true);
+
+      await Promise.race([
+        bothTracksFlushed,
+        new Promise<void>((_, reject) => {
+          setTimeout(
+            () => reject(new Error("Timed out waiting for staged segments")),
+            5_000,
+          );
+        }),
+      ]);
+
+      emitToSupervisor?.({
+        type: "error",
+        code: "io_error",
+        message: "Disk I/O interrupted capture",
+        recoverable: false,
+        timestampMs: 6_000,
+      });
+      const failedState = supervisor.getState();
+      expect(failedState.status).toBe("Failed");
+      expect(startCalls).toBe(1);
+
+      const sessionDir = join(stagingDir, "sess-occupied-01");
+      const metaPath = join(sessionDir, "desktop-session.json");
+      const localMicSegPath = join(
+        sessionDir,
+        "segments",
+        "local_mic",
+        "seg-000001.json",
+      );
+      const originalMeta = await readFile(metaPath, "utf8");
+      const originalSegBytes = new Uint8Array(await readFile(localMicSegPath));
+
+      const retryStart = await supervisor.startRecording({
+        sessionId: "sess-occupied-01",
+        title: "Overwrite Attempt",
+        flushIntervalMs: 100,
+      });
+      expect(retryStart.ok).toBe(false);
+      if (!retryStart.ok) {
+        expect(retryStart.error.kind).toBe("storage-error");
+      }
+      expect(startCalls).toBe(1);
+      expect(supervisor.getState()).toEqual(failedState);
+      expect(await readFile(metaPath, "utf8")).toBe(originalMeta);
+      expect(new Uint8Array(await readFile(localMicSegPath))).toEqual(
+        originalSegBytes,
+      );
+
+      const preExistingFile = join(stagingDir, "sess-file-occupied");
+      await writeFile(preExistingFile, "do-not-clobber");
+      const fileCollision = await supervisor.startRecording({
+        sessionId: "sess-file-occupied",
+        title: "File Collision Attempt",
+        flushIntervalMs: 100,
+      });
+      expect(fileCollision.ok).toBe(false);
+      if (!fileCollision.ok) {
+        expect(fileCollision.error.kind).toBe("storage-error");
+      }
+      expect(startCalls).toBe(1);
+      expect(supervisor.getState()).toEqual(failedState);
+      expect(await readFile(preExistingFile, "utf8")).toBe("do-not-clobber");
+
+      const recovered = await supervisor.recoverInterruptedSessions();
+      expect(recovered.ok).toBe(true);
+      if (!recovered.ok) return;
+      expect(recovered.value.failed).toEqual([]);
+      expect(recovered.value.recovered).toHaveLength(1);
+      const outcome = recovered.value.recovered[0];
+      expect(outcome?.sessionId).toBe("sess-occupied-01");
+      expect(outcome?.recordingId).toBe("capture:sess-occupied-01");
+      expect(outcome?.tracks.map((t) => t.trackRole)).toEqual([
+        "local_mic",
+        "system_audio",
+      ]);
+
+      const stored = await fixture.vault.getRecording(
+        "capture:sess-occupied-01",
+      );
+      expect(stored.ok).toBe(true);
+      if (stored.ok) {
+        expect(stored.value.title).toBe("Original Interrupted Meeting");
+        expect(stored.value.tracks).toHaveLength(2);
+        for (const track of stored.value.tracks) {
+          const blob = await fixture.blobStore.getVerifiedBlob(track.blobId);
+          expect(blob.ok).toBe(true);
+          if (blob.ok) {
+            expect(verifyOggOpusBytes(blob.value).ok).toBe(true);
+          }
+        }
+      }
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 
