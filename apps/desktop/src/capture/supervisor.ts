@@ -69,6 +69,10 @@ export type DesktopCaptureSupervisorDeps = {
   readonly runner?: CaptureProcessRunner;
   readonly nowMs?: () => number;
   readonly isProcessAlive?: (pid: number) => boolean;
+  readonly onSessionReset?: () => void;
+  readonly clearSessionMoments?: (
+    recordingId: string,
+  ) => Promise<Result<unknown, { readonly message: string }>>;
   readonly onTelemetry?: (event: CaptureTelemetryEvent) => void;
   readonly onReadyForTranscription?: (
     recordingId: string,
@@ -76,6 +80,7 @@ export type DesktopCaptureSupervisorDeps = {
 };
 
 export type DesktopCaptureSupervisor = {
+  readonly activeTokenFor: (sessionId: string) => number | undefined;
   readonly getState: () => CaptureLifecycleState;
   readonly getStartupRecovery: () => StartupRecoveryState;
   readonly hasActiveOrPendingCapture: () => boolean;
@@ -98,6 +103,10 @@ const DEFAULT_QUIT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const sharedLiveSessionsByRoot = new Map<string, Set<string>>();
 const sharedRecoveringSessionsByRoot = new Map<string, Set<string>>();
+
+export function hasLiveCapture(stagingRoot: string) {
+  return sharedLiveSessionsByRoot.has(canonicalScopePath(stagingRoot));
+}
 
 function hasSharedSession(
   registry: ReadonlyMap<string, ReadonlySet<string>>,
@@ -274,6 +283,7 @@ export function createDesktopCaptureSupervisor(
   let activeHandle: ActiveCaptureHandle | undefined;
   let stoppingHandle: ActiveCaptureHandle | undefined;
   let nextSessionToken = 0;
+  let sealedToken: number | undefined;
   let activeSessionToken: number | undefined;
   let stateSessionToken: number | undefined;
   let lastRecoveryState: StartupRecoveryState = { status: "pending" };
@@ -576,6 +586,7 @@ export function createDesktopCaptureSupervisor(
     const sessionToken = ++nextSessionToken;
     activeSessionToken = sessionToken;
     stateSessionToken = sessionToken;
+    deps.onSessionReset?.();
 
     const rollbackStartState = (): void => {
       if (activeSessionToken === sessionToken) {
@@ -744,6 +755,10 @@ export function createDesktopCaptureSupervisor(
         try {
           await mkdir(sessionDir, { mode: 0o700 });
           createdSessionDir = true;
+          const cleared = await deps.clearSessionMoments?.(
+            recordingIdForSession(sessionId),
+          );
+          if (cleared && !cleared.ok) throw new Error(cleared.error.message);
           const meta: DesktopSessionMeta = {
             sessionId,
             title,
@@ -886,6 +901,7 @@ export function createDesktopCaptureSupervisor(
                 }
                 break;
               case "sealed":
+                sealedToken = sessionToken;
                 sessionTerminated = true;
                 bufferedStartTelemetry.length = 0;
                 break;
@@ -1028,6 +1044,7 @@ export function createDesktopCaptureSupervisor(
         if (!handedOffToRecording) {
           sessionTerminated = true;
           bufferedStartTelemetry.length = 0;
+          if (stateSessionToken === sessionToken) deps.onSessionReset?.();
           rollbackStartState();
           releaseLiveSession(sessionId, sessionToken);
         }
@@ -1219,7 +1236,11 @@ export function createDesktopCaptureSupervisor(
         }
         return ok(ingested.value);
       } finally {
-        clearStopOwnership();
+        try {
+          if (isStateOwnedByThisStop()) deps.onSessionReset?.();
+        } finally {
+          clearStopOwnership();
+        }
       }
     })();
 
@@ -1298,6 +1319,14 @@ export function createDesktopCaptureSupervisor(
   }
 
   return {
+    activeTokenFor(sessionId) {
+      return state.status === "Recording" &&
+        state.sessionId === sessionId &&
+        activeHandle !== undefined &&
+        activeSessionToken !== sealedToken
+        ? activeSessionToken
+        : undefined;
+    },
     getState(): CaptureLifecycleState {
       return state;
     },

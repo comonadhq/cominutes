@@ -1,3 +1,5 @@
+import type { LiveApi, LiveChannels } from "./moment-contract";
+import type { RecordingMoment } from "@cominutes/core";
 import {
   parseSearchQuery,
   parseWireRecordingPolicy,
@@ -74,6 +76,21 @@ function err<E>(error: E): Result<never, E> {
 }
 
 export const IPC_CHANNELS = {
+  momentAdded: "cominutes:live:moment_added",
+  captureScreenshot: "cominutes:live:captureScreenshot",
+  captureScreenForDraw: "cominutes:live:captureScreenForDraw",
+  saveAnnotatedScreenshot: "cominutes:live:saveAnnotatedScreenshot",
+  addQuickNote: "cominutes:live:addQuickNote",
+  addBookmark: "cominutes:live:addBookmark",
+  addActionMarker: "cominutes:live:addActionMarker",
+  listMoments: "cominutes:live:listMoments",
+  deleteMoment: "cominutes:live:deleteMoment",
+  copyMomentImage: "cominutes:live:copyMomentImage",
+  setHudContentProtection: "cominutes:live:setHudContentProtection",
+  resizeHud: "cominutes:live:resizeHud",
+  openDrawOverlay: "cominutes:live:openDrawOverlay",
+  closeDrawOverlay: "cominutes:live:closeDrawOverlay",
+
   beforeQuitFlushReady: "cominutes:lifecycle:before-quit-flush-ready",
   beforeQuitFlushUnready: "cominutes:lifecycle:before-quit-flush-unready",
   beforeQuitFlushRequest: "cominutes:lifecycle:before-quit-flush-request",
@@ -154,6 +171,7 @@ export type DesktopRecordingDetail = {
   readonly updatedAtMs: number;
   readonly tracks: readonly DesktopRecordingTrackDetail[];
   readonly segments: readonly DesktopTranscriptSegment[];
+  readonly moments?: readonly RecordingMoment[];
   readonly scratchpad: DesktopScratchpad | undefined;
   readonly minutesRevisions: readonly MinutesArtefact[];
   readonly plaudSummaries: readonly PersistedPlaudSummary[];
@@ -281,7 +299,7 @@ export type CredentialClearIpcPayload = {
   readonly providerId: CloudProviderId;
 };
 
-export type DesktopIpcChannelMap = {
+export type DesktopIpcChannelMap = LiveChannels & {
   readonly [IPC_CHANNELS.captureGetState]: {
     readonly request: undefined;
     readonly response: CaptureLifecycleState;
@@ -1367,7 +1385,7 @@ export function createBeforeQuitFlushLifecycle(ipcRenderer: {
   };
 }
 
-export type DesktopPreloadApi = {
+export type DesktopPreloadApi = LiveApi & {
   readonly lifecycle?: DesktopLifecycle;
   readonly version: string;
   readonly capture: {

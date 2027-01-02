@@ -1,6 +1,9 @@
+import type { MomentBlobStore } from "../capture/screen-snapshot";
+import { momentStorage, APPEND_QUICK_NOTE } from "./moments";
 import { createHash } from "node:crypto";
 import {
   err,
+  RECORDING_MOMENTS_SCHEMA_STATEMENTS,
   normalizeSearchText,
   ok,
   parseTrackRole,
@@ -185,7 +188,7 @@ export type RenameSpeakerInput = {
   readonly newSpeakerLabel: string;
 };
 
-export type DesktopMetadataStore = {
+export type DesktopMetadataStore = ReturnType<typeof momentStorage> & {
   readonly initialize: () => Promise<Result<void, SqlError>>;
   readonly upsertSummary: (
     summary: ImportedPlaudSummary,
@@ -307,6 +310,11 @@ const DESKTOP_METADATA_STATEMENTS: readonly string[] = [
     markdown_text TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= 0)
   );`,
+  ...RECORDING_MOMENTS_SCHEMA_STATEMENTS,
+  APPEND_QUICK_NOTE,
+  `CREATE TRIGGER IF NOT EXISTS clear_deleted_session AFTER DELETE ON recordings BEGIN
+   DELETE FROM session_moments WHERE recording_id=OLD.recording_id;
+   END`,
   `CREATE TABLE IF NOT EXISTS desktop_provider_routing (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     audio_provider_id TEXT NOT NULL CHECK(length(audio_provider_id) > 0),
@@ -365,8 +373,10 @@ function summaryKey(recordingId: string, fileName: string): string {
 
 export function createDesktopMetadataStore(
   sql: SqlAdapter,
+  images?: MomentBlobStore,
 ): DesktopMetadataStore {
   return {
+    ...momentStorage(sql, images),
     async initialize(): Promise<Result<void, SqlError>> {
       for (const stmt of DESKTOP_METADATA_STATEMENTS) {
         const res = await sql.exec(stmt);

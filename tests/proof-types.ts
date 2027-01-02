@@ -697,3 +697,44 @@ type LocalCapture<
   },
 > = T;
 export type I4_3Recovery = LocalCapture<MobileRecoveredRecording>;
+
+import {
+  formatMomentsForMinutesContext,
+  interleaveTranscriptAndMoments,
+  type RecordingMoment,
+} from "../packages/core/src/index";
+import {
+  momentImageId,
+  validPng,
+} from "../apps/desktop/src/capture/screen-snapshot";
+import { momentImageUrl } from "../apps/desktop/src/shared-constants";
+import type { MomentInputs } from "../apps/desktop/src/live-moments";
+export type { MissingStrokes, MissingOffset } from "./b04-s3.test-d";
+
+export type MomentPng = Uint8Array;
+export type MomentImageId = string;
+export type MomentImageUrl = string;
+export type MomentAnnotation = MomentInputs["saveAnnotatedScreenshot"];
+export type AnnotatedMoment = Extract<
+  RecordingMoment,
+  { kind: "annotated_screenshot" }
+>;
+
+export const b04S3ArrowWitnesses = {
+  momentImageId: momentImageId satisfies (png: MomentPng) => MomentImageId,
+  momentImageUrl: momentImageUrl satisfies (
+    id: MomentImageId,
+  ) => MomentImageUrl,
+  imageAddress: (png: MomentPng): MomentImageUrl =>
+    momentImageUrl(momentImageId(png)),
+  validPng: validPng satisfies (
+    png: MomentPng,
+    width: number,
+    height: number,
+  ) => boolean,
+  formatMomentsForMinutesContext: formatMomentsForMinutesContext satisfies (
+    moments: readonly RecordingMoment[],
+  ) => string,
+  timeline: (moments: readonly RecordingMoment[]) =>
+    interleaveTranscriptAndMoments([], moments),
+};

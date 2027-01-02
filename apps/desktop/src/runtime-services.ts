@@ -1,3 +1,11 @@
+import { hasLiveCapture } from "./capture/supervisor";
+import { createLiveMoments, type HudControls } from "./live-moments";
+import {
+  createMomentBlobStore,
+  type MomentBlobStore,
+  type ScreenSnapshotProvider,
+} from "./capture/screen-snapshot";
+import { isTerminalCaptureError } from "./shared-constants";
 import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -224,6 +232,9 @@ export function resolveFfmpegBinary(explicitPath?: string): string | undefined {
 }
 
 export type DesktopRuntimeServices = DesktopIpcServices & {
+  readonly moments: ReturnType<typeof createLiveMoments>;
+  readonly live: ReturnType<typeof createLiveMoments>;
+  readonly images: MomentBlobStore & Pick<DesktopMetadataStore, "hasImage">;
   readonly workspace: DesktopWorkspaceService;
   readonly worker: DesktopWorkerEngine;
   readonly queue: SqliteQueueCoordinator;
@@ -231,11 +242,14 @@ export type DesktopRuntimeServices = DesktopIpcServices & {
   readonly vault: VaultRepository;
   readonly metadata: DesktopMetadataStore;
   readonly sql: SqlAdapter;
-  readonly close: () => void;
+  readonly close: () => void | Promise<void>;
 };
 
 export async function createDesktopServices(options: {
   readonly userDataDir: string;
+  readonly screenSnapshotProvider?: ScreenSnapshotProvider;
+  readonly hud?: HudControls;
+  readonly copyImage?: (png: Uint8Array) => Promise<void>;
   readonly safeStorage: SafeStorageAdapter;
   readonly resourcesPath?: string;
   readonly platform?: DesktopPlatform;
@@ -271,8 +285,8 @@ export async function createDesktopServices(options: {
 
   const sql =
     options.sql ?? createNodeSqliteAdapter(join(vaultRoot, "vault.sqlite"));
-  const vault = createVaultRepository(sql, { hash });
-  const vaultInit = await vault.initialize();
+  const repository = createVaultRepository(sql, { hash });
+  const vaultInit = await repository.initialize();
   if (!vaultInit.ok) {
     sql.close();
     throw new Error(
@@ -280,13 +294,37 @@ export async function createDesktopServices(options: {
     );
   }
 
-  const metadata = createDesktopMetadataStore(sql);
+  const files = createMomentBlobStore(vaultRoot);
+  const metadata = createDesktopMetadataStore(sql, files);
+  const vault: VaultRepository = {
+    ...repository,
+    deleteRecording: (id, options) =>
+      metadata.deleteWithImages("recording_id", id, () =>
+        repository.deleteRecording(id, options),
+      ),
+  };
   const metaInit = await metadata.initialize();
   if (!metaInit.ok) {
     sql.close();
     throw new Error(
       `Failed to initialize desktop metadata tables: ${metaInit.error.message}`,
     );
+  }
+
+  const stagingRootDir = join(options.userDataDir, "capture-staging");
+  try {
+    const reclaimed = await metadata.reclaimAbandonedPins();
+    if (!reclaimed.ok) throw new Error(reclaimed.error.message);
+    if (!hasLiveCapture(stagingRootDir)) {
+      for await (const id of files.ids()) {
+        if (hasLiveCapture(stagingRootDir)) break;
+        const collected = await metadata.collectImage(id);
+        if (!collected.ok) throw new Error(collected.error.message);
+      }
+    }
+  } catch (cause) {
+    sql.close();
+    throw cause;
   }
 
   const queue = createSqliteQueueCoordinator(sql);
@@ -324,7 +362,7 @@ export async function createDesktopServices(options: {
   const capture = createDesktopCaptureSupervisor({
     blobStore,
     vault,
-    stagingRootDir: join(options.userDataDir, "capture-staging"),
+    stagingRootDir,
     platform,
     nowMs,
     ...(macosRunner !== undefined ? { macosRunner } : {}),
@@ -332,11 +370,35 @@ export async function createDesktopServices(options: {
       ? { runner: options.captureRunner }
       : {}),
     onReadyForTranscription,
-    ...(options.onTelemetry !== undefined
-      ? { onTelemetry: options.onTelemetry }
-      : {}),
+    clearSessionMoments: (id) => live.clearSessionMoments(id),
+    onSessionReset: () => live.dismiss(),
+    onTelemetry(event) {
+      if (
+        event.type === "sealed" ||
+        (event.type === "error" &&
+          isTerminalCaptureError(event.code, event.recoverable))
+      ) {
+        const state = capture.getState();
+        if (
+          event.sessionId === undefined ||
+          ("sessionId" in state && state.sessionId === event.sessionId)
+        )
+          live.dismiss();
+      }
+      options.onTelemetry?.(event);
+    },
   });
 
+  const images = { ...files, hasImage: metadata.hasImage };
+  const live = createLiveMoments({
+    capture,
+    metadata,
+    images,
+    nowMs,
+    snapshot: options.screenSnapshotProvider,
+    hud: options.hud,
+    copyImage: options.copyImage,
+  });
   const ffmpegPath =
     options.disableFfmpeg === true
       ? undefined
@@ -500,6 +562,9 @@ export async function createDesktopServices(options: {
         });
       }
 
+      const moments = await metadata.listMoments(recordingId);
+      if (!moments.ok)
+        return err({ kind: "storage-error", message: moments.error.message });
       const rec = recRes.value;
       return ok({
         recordingId: rec.recordingId,
@@ -517,6 +582,7 @@ export async function createDesktopServices(options: {
           waveformPeaks: track.waveformPeaks,
         })),
         segments: hydratedSegments,
+        moments: moments.value,
         scratchpad: scratchpadRes.value,
         minutesRevisions: minutesRes.value,
         plaudSummaries: summariesRes.value,
@@ -793,6 +859,9 @@ export async function createDesktopServices(options: {
   };
 
   return {
+    live,
+    moments: live,
+    images,
     capture,
     plaud,
     credentials,
@@ -803,6 +872,11 @@ export async function createDesktopServices(options: {
     vault,
     metadata,
     sql,
-    close: () => sql.close(),
+    close: () => {
+      metadata.cancelMomentWork();
+      const release = metadata.releaseImagePins();
+      if (release) return release.finally(() => sql.close());
+      return sql.close();
+    },
   };
 }

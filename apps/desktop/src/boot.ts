@@ -1,3 +1,10 @@
+import {
+  recordingWindows,
+  type RecordingView,
+  type RecordingWindow,
+} from "./recording-windows";
+import type { MomentEvent } from "./moment-contract";
+import type { ScreenSnapshotProvider } from "./capture/screen-snapshot";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { CaptureTelemetryEvent } from "./capture/types";
@@ -47,7 +54,7 @@ export interface DesktopWebContentsLike {
   isDestroyed(): boolean;
   send(
     channel: string,
-    payload: CaptureTelemetryEvent | BeforeQuitFlushIpcPayload,
+    payload: CaptureTelemetryEvent | BeforeQuitFlushIpcPayload | MomentEvent,
   ): void;
   on(event: "did-finish-load" | "destroyed", listener: () => void): unknown;
   removeListener?(event: "destroyed", listener: () => void): unknown;
@@ -94,6 +101,9 @@ export type DesktopBootDeps = {
   readonly safeStorage: SafeStorageAdapter;
   readonly resourcesPath: string;
   readonly rendererHtmlPath: string;
+  readonly createRecordingWindow?: (view: RecordingView) => RecordingWindow;
+  readonly screenSnapshotProvider?: ScreenSnapshotProvider;
+  readonly copyImage?: (png: Uint8Array) => Promise<void>;
   readonly createMainWindow: () => DesktopWindowLike;
   readonly createMiniRecorderWindow?: () => MiniRecorderWindowLike;
   readonly protocol?: DesktopProtocolLike;
@@ -171,6 +181,13 @@ export async function bootDesktopApp(
     deps.onError ?? ((message: string) => console.error(message));
   const pickPlaudExportSource = deps.pickPlaudExportSource;
 
+  const floating = deps.createRecordingWindow
+    ? recordingWindows(
+        deps.createRecordingWindow,
+        deps.rendererHtmlPath,
+        logError,
+      )
+    : undefined;
   let shutdownState: QuitShutdownState = "idle";
   const isQuitting = (): boolean => shutdownState !== "idle";
 
@@ -218,6 +235,7 @@ export async function bootDesktopApp(
     if (chromeDisposed) return;
     chromeDisposed = true;
     removeFlushListeners?.();
+    floating?.dispose();
     trayController?.dispose();
     if (deps.globalShortcut !== undefined) {
       try {
@@ -258,10 +276,12 @@ export async function bootDesktopApp(
             readyFlushWebContents.has(win.webContents);
           if (
             !needsRendererFlush &&
+            !servicesRef.moments.hasPendingMomentWork() &&
             !servicesRef.capture.hasActiveOrPendingCapture()
           ) {
             shutdownState = "done";
             disposeShellChrome();
+            void servicesRef.moments.shutdownForQuit();
             void servicesRef.capture.shutdownForQuit();
             closeServicesOnce(servicesRef);
             return;
@@ -279,6 +299,9 @@ export async function bootDesktopApp(
                 })
               : undefined;
             try {
+              await servicesRef.moments.shutdownForQuit(
+                deps.quitShutdownTimeoutMs,
+              );
               await servicesRef.capture.shutdownForQuit(
                 deps.quitShutdownTimeoutMs,
               );
@@ -310,6 +333,9 @@ export async function bootDesktopApp(
             }
             try {
               if (resolvedServices !== undefined) {
+                await resolvedServices.moments.shutdownForQuit(
+                  deps.quitShutdownTimeoutMs,
+                );
                 await resolvedServices.capture.shutdownForQuit(
                   deps.quitShutdownTimeoutMs,
                 );
@@ -542,7 +568,29 @@ export async function bootDesktopApp(
     return { status: "quitting" };
   }
 
+  function broadcast(
+    channel: string,
+    event: CaptureTelemetryEvent | MomentEvent,
+  ) {
+    for (const win of [
+      mainWindow,
+      miniWindow,
+      ...(floating?.windows() ?? []),
+    ]) {
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
+        win.webContents.send(channel, event);
+    }
+  }
   const pendingServices = createServicesFn({
+    ...(floating ? { hud: floating.controls } : {}),
+    ...(deps.copyImage ? { copyImage: deps.copyImage } : {}),
+    ...(deps.screenSnapshotProvider
+      ? {
+          screenSnapshotProvider:
+            floating?.capture(deps.screenSnapshotProvider) ??
+            deps.screenSnapshotProvider,
+        }
+      : {}),
     userDataDir: deps.app.getPath("userData"),
     safeStorage: deps.safeStorage,
     resourcesPath: deps.resourcesPath,
@@ -555,25 +603,17 @@ export async function bootDesktopApp(
     openWorkspaceWindow: showWorkspace,
     onTelemetry(event) {
       trayController?.handleTelemetry(event);
-      if (
-        mainWindow !== undefined &&
-        !mainWindow.isDestroyed() &&
-        !mainWindow.webContents.isDestroyed()
-      ) {
-        mainWindow.webContents.send(IPC_CHANNELS.captureTelemetry, event);
-      }
-      if (
-        miniWindow !== undefined &&
-        !miniWindow.isDestroyed() &&
-        !miniWindow.webContents.isDestroyed()
-      ) {
-        miniWindow.webContents.send(IPC_CHANNELS.captureTelemetry, event);
-      }
+      if (!isQuitting()) floating?.telemetry(event);
+      broadcast(IPC_CHANNELS.captureTelemetry, event);
     },
   });
   servicesPromise = pendingServices;
   const services = await pendingServices;
   activeServices = services;
+  floating?.bind(services.live.closeDraw);
+  services.live.onMomentAdded((event) =>
+    broadcast(IPC_CHANNELS.momentAdded, event),
+  );
 
   if (isQuitting()) {
     if (shutdownPromise !== undefined) {
@@ -590,6 +630,7 @@ export async function bootDesktopApp(
       const res = await handleMediaProtocolRequest(
         { url: req.url, rangeHeader: req.headers.get("range") },
         services.blobStore,
+        services.images,
       );
       const copy = new Uint8Array(res.body.byteLength);
       copy.set(res.body);
@@ -611,6 +652,7 @@ export async function bootDesktopApp(
   if (deps.globalShortcut !== undefined) {
     try {
       deps.globalShortcut.register(MINI_RECORDER_SHORTCUT, toggleMiniRecorder);
+      floating?.shortcuts(deps.globalShortcut, services.live);
     } catch {
       void 0;
     }

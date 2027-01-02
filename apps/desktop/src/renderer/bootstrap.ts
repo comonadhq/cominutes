@@ -32,8 +32,11 @@ export function parseRendererQueryOptions(
   search: string,
 ): RendererQueryOptions {
   const params = new URLSearchParams(search);
+  const rawView = params.get("view");
   const view: DesktopAppView =
-    params.get("view") === "menubar" ? "menubar" : "workspace";
+    rawView === "hud" || rawView === "draw-overlay" || rawView === "menubar"
+      ? rawView
+      : "workspace";
   const demo = params.get("demo") === "1";
   const demoRecording =
     params.get("recording") === "1" ||

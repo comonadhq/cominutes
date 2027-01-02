@@ -1334,7 +1334,8 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => destroyed,
           send(_channel, payload) {
-            if ("type" in payload) sentTelemetry.push(payload);
+            if ("type" in payload && payload.type !== "moment_added")
+              sentTelemetry.push(payload);
           },
           on(event, listener) {
             if (event === "did-finish-load") didFinishListeners.push(listener);
@@ -2181,7 +2182,8 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => false,
           send(_channel, payload) {
-            if ("type" in payload) telemetry.push(payload);
+            if ("type" in payload && payload.type !== "moment_added")
+              telemetry.push(payload);
           },
           on() {},
         },
@@ -2368,7 +2370,8 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => destroyed,
           send(_channel, payload) {
-            if ("type" in payload) telemetry.push(payload);
+            if ("type" in payload && payload.type !== "moment_added")
+              telemetry.push(payload);
           },
           on() {},
         },
@@ -2590,7 +2593,8 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => destroyed,
           send(_channel, payload) {
-            if ("type" in payload) telemetry.push(payload);
+            if ("type" in payload && payload.type !== "moment_added")
+              telemetry.push(payload);
           },
           on(event, listener) {
             if (event === "did-finish-load") {

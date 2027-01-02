@@ -1,3 +1,5 @@
+import type { DesktopMetadataStore } from "./db";
+import type { MomentBlobStore } from "./capture/screen-snapshot";
 import {
   err,
   ok,
@@ -132,7 +134,25 @@ export async function handleMediaProtocolRequest(
     readonly rangeHeader?: string | null;
   },
   blobStore: BlobStore,
+  images?: MomentBlobStore & Partial<Pick<DesktopMetadataStore, "hasImage">>,
 ): Promise<MediaProtocolResponse> {
+  const imageId = /^cominutes-media:\/\/moment\/([a-f0-9]{64})\.png$/.exec(
+    request.url,
+  )?.[1];
+  if (imageId !== undefined && images !== undefined) {
+    const used = await images.hasImage?.(imageId);
+    const result =
+      used?.ok && used.value ? await images.read(imageId) : err("not-found");
+    return {
+      status: result.ok ? 200 : result.error === "io" ? 500 : 404,
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+      },
+      body: result.ok ? result.value : new Uint8Array(),
+    };
+  }
   const blobIdRes = parseMediaBlobUrl(request.url);
   if (!blobIdRes.ok) {
     return {

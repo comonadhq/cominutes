@@ -21,6 +21,38 @@ export function createInProcessPreloadApi(
 
   return {
     api: {
+      moments: {
+        captureScreenshot: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.captureScreenshot](payload)),
+        captureScreenForDraw: () =>
+          Promise.resolve(table[IPC_CHANNELS.captureScreenForDraw](undefined)),
+        saveAnnotatedScreenshot: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.saveAnnotatedScreenshot](payload)),
+        addQuickNote: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.addQuickNote](payload)),
+        addBookmark: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.addBookmark](payload)),
+        addActionMarker: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.addActionMarker](payload)),
+        listMoments: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.listMoments](payload)),
+        deleteMoment: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.deleteMoment](payload)),
+        copyMomentImage: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.copyMomentImage](payload)),
+        onMomentAdded: (listener) =>
+          services.live?.onMomentAdded(listener) ?? (() => {}),
+      },
+      hud: {
+        setHudContentProtection: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.setHudContentProtection](payload)),
+        resizeHud: (payload) =>
+          Promise.resolve(table[IPC_CHANNELS.resizeHud](payload)),
+        openDrawOverlay: () =>
+          Promise.resolve(table[IPC_CHANNELS.openDrawOverlay](undefined)),
+        closeDrawOverlay: () =>
+          Promise.resolve(table[IPC_CHANNELS.closeDrawOverlay](undefined)),
+      },
       version: "0.1.0",
       lifecycle: {
         onBeforeQuitFlush(handler) {

@@ -1,3 +1,4 @@
+import type { MomentEvent } from "./moment-contract";
 import { contextBridge, ipcRenderer } from "electron";
 import type { CaptureTelemetryEvent } from "./capture/types";
 import {
@@ -19,6 +20,35 @@ function invokeTyped<K extends DesktopIpcInvokeChannel>(
 
 const desktopApi: DesktopPreloadApi = {
   lifecycle: createBeforeQuitFlushLifecycle(ipcRenderer),
+  moments: {
+    captureScreenshot: (payload) =>
+      invokeTyped(IPC_CHANNELS.captureScreenshot, payload),
+    captureScreenForDraw: () => invokeTyped(IPC_CHANNELS.captureScreenForDraw),
+    saveAnnotatedScreenshot: (payload) =>
+      invokeTyped(IPC_CHANNELS.saveAnnotatedScreenshot, payload),
+    addQuickNote: (payload) => invokeTyped(IPC_CHANNELS.addQuickNote, payload),
+    addBookmark: (payload) => invokeTyped(IPC_CHANNELS.addBookmark, payload),
+    addActionMarker: (payload) =>
+      invokeTyped(IPC_CHANNELS.addActionMarker, payload),
+    listMoments: (payload) => invokeTyped(IPC_CHANNELS.listMoments, payload),
+    deleteMoment: (payload) => invokeTyped(IPC_CHANNELS.deleteMoment, payload),
+    copyMomentImage: (payload) =>
+      invokeTyped(IPC_CHANNELS.copyMomentImage, payload),
+    onMomentAdded(listener) {
+      const wrapped = (_event: unknown, event: MomentEvent) => listener(event);
+      ipcRenderer.on(IPC_CHANNELS.momentAdded, wrapped);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.momentAdded, wrapped);
+      };
+    },
+  },
+  hud: {
+    setHudContentProtection: (payload) =>
+      invokeTyped(IPC_CHANNELS.setHudContentProtection, payload),
+    resizeHud: (payload) => invokeTyped(IPC_CHANNELS.resizeHud, payload),
+    openDrawOverlay: () => invokeTyped(IPC_CHANNELS.openDrawOverlay),
+    closeDrawOverlay: () => invokeTyped(IPC_CHANNELS.closeDrawOverlay),
+  },
   version: "0.1.0",
   capture: {
     getState: () => invokeTyped(IPC_CHANNELS.captureGetState),

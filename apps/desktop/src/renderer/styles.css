@@ -84,3 +84,67 @@ body,
   background: var(--cm-border-strong);
   border-radius: 9999px;
 }
+
+html:has(.cm-float),
+body:has(.cm-float),
+#root:has(.cm-float) {
+  background: transparent;
+  overflow: hidden;
+}
+.cm-drag {
+  -webkit-app-region: drag;
+  cursor: grab;
+}
+.cm-float {
+  background: #111114fa;
+  border: 1px solid #ffffff25;
+  border-radius: 16px;
+  color: #fafafa;
+  font-size: 12px;
+  font-weight: 500;
+  user-select: none;
+}
+.cm-hud {
+  height: 100%;
+  padding: 7px 11px;
+}
+.cm-float button,
+.cm-float input:not([type="range"]),
+.cm-lightbox button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 8px;
+  padding: 7px 9px;
+  background: #ffffff0c;
+  color: #e4e4e7;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.cm-float input:not([type="range"]) {
+  background: #08080a;
+  cursor: text;
+  border: 1px solid #ffffff24;
+}
+.cm-float button:hover,
+.cm-lightbox button:hover {
+  background: #ffffff22;
+}
+.cm-float button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cm-float button[aria-pressed="true"] {
+  color: #6ee7b7;
+  background: #064e3b80;
+}
+.cm-float button.cm-stop {
+  background: #7f1d1d80;
+  color: #fecaca;
+}
+.cm-float button.cm-primary {
+  background: #4f46e5;
+  color: white;
+}
