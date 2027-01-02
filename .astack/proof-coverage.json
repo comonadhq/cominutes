@@ -11,7 +11,8 @@
     "docs/b03-s1-spec.md",
     "docs/web-spec.md",
     "docs/b10-s1-spec.md",
-    "docs/b07-s1-spec.md"
+    "docs/b07-s1-spec.md",
+    "docs/b06-s1-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -52,7 +53,8 @@
     "apps/web/tests/waitlist.test.tsx",
     "apps/web/tests/deploy.test.ts",
     "tests/b10-s1.test.ts",
-    "tests/b07-s1.test.ts"
+    "tests/b07-s1.test.ts",
+    "tests/b06-s1.test.ts"
   ],
   "links": [
     {
@@ -250,6 +252,22 @@
     {
       "criterion": "I4.2",
       "controls": ["b07-barrier"]
+    },
+    {
+      "criterion": "MOBILE1",
+      "controls": ["b06-s1-mobile-capture", "b06-waveform"]
+    },
+    {
+      "criterion": "OPUS1",
+      "controls": ["b06-opus"]
+    },
+    {
+      "criterion": "PAIR1",
+      "controls": ["b06-pairing"]
+    },
+    {
+      "criterion": "I4.3",
+      "controls": ["b06-recovery"]
     }
   ],
   "exemptions": [

@@ -5,6 +5,23 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "scheme": "cominutes",
-    "userInterfaceStyle": "automatic"
+    "userInterfaceStyle": "automatic",
+    "experiments": { "tsconfigPaths": false },
+    "ios": {
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"],
+        "NSMicrophoneUsageDescription": "CoMinutes uses the microphone to record meetings on this device.",
+        "NSCameraUsageDescription": "Scan a QR code to pair this device with your Vault Hub."
+      }
+    },
+    "android": {
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.CAMERA"
+      ]
+    }
   }
 }

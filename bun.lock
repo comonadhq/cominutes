@@ -44,7 +44,9 @@
       "name": "@cominutes/mobile",
       "version": "0.1.0",
       "dependencies": {
+        "@cominutes/contracts": "workspace:*",
         "@cominutes/core": "workspace:*",
+        "@cominutes/ui": "workspace:*",
         "expo": "catalog:",
         "react": "catalog:",
         "react-native": "catalog:",
