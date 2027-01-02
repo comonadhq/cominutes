@@ -718,12 +718,13 @@ export function PlaudDrawer({
                               type="checkbox"
                               disabled={!hasReceipt}
                               checked={confirmed}
-                              onChange={(event) =>
+                              onChange={(event) => {
+                                const checked = event.currentTarget.checked;
                                 setDeleteConfirmedBySession((prev) => ({
                                   ...prev,
-                                  [rec.sessionId]: event.currentTarget.checked,
-                                }))
-                              }
+                                  [rec.sessionId]: checked,
+                                }));
+                              }}
                             />
                             Confirm
                           </label>

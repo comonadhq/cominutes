@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
-import { act, createElement, type ReactElement } from "react";
+import { StrictMode, act, createElement, type ReactElement } from "react";
 import type { Root } from "react-dom/client";
 import { parseBlobId } from "@cominutes/core";
 import { TranscriptStream } from "@cominutes/ui";
@@ -17,6 +17,8 @@ import type { SafeStorageAdapter } from "../src/credentials/index";
 import { createInProcessPreloadApi } from "../src/in-process-api";
 import { DesktopApp } from "../src/renderer/App";
 import { resolveRendererPreloadApi } from "../src/renderer/bootstrap";
+import { PlaudDrawer } from "../src/renderer/components/PlaudDrawer";
+import { createDemoPreloadApi } from "../src/renderer/demo-bridge";
 import { buildTranscriptLines } from "../src/renderer/view-models";
 import { createDesktopServices } from "../src/runtime-services";
 import { trayVariantForTelemetry } from "../src/tray";
@@ -5567,5 +5569,169 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       services.close();
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  test("PlaudDrawer Confirm checkbox captures checked synchronously before queued functional state updater runs", async () => {
+    const baseApi = createDemoPreloadApi();
+    const deleteCalls: Array<
+      Parameters<typeof baseApi.plaud.deleteFromDevice>[0]
+    > = [];
+    const wrappedApi = {
+      ...baseApi,
+      plaud: {
+        ...baseApi.plaud,
+        deleteFromDevice: async (
+          payload: Parameters<typeof baseApi.plaud.deleteFromDevice>[0],
+        ) => {
+          deleteCalls.push(payload);
+          return baseApi.plaud.deleteFromDevice(payload);
+        },
+      },
+    };
+
+    await withRendererDom("http://localhost:3000/", async (dom) => {
+      const slot = dom.createSlot("plaud-drawer-confirm-root");
+      const getDeleteButton = (sessionId: number) =>
+        dom.window.document.querySelector(
+          `[aria-label="Delete Plaud session ${sessionId}"]`,
+        );
+      const getConfirmCheckbox = (sessionId: number) =>
+        getDeleteButton(sessionId)
+          ?.closest("li")
+          ?.querySelector('input[type="checkbox"]') ?? null;
+
+      await slot.render(
+        createElement(
+          StrictMode,
+          null,
+          createElement(PlaudDrawer, {
+            open: true,
+            onOpenChange: () => {},
+            api: wrappedApi,
+            onVaultUpdated: async () => {},
+            mode: "dark",
+          }),
+        ),
+      );
+
+      await dom.waitFor(
+        () =>
+          dom.window.document.querySelector(
+            '[aria-label="Plaud BLE Hardware Tab"]',
+          ) !== null,
+        "Plaud BLE Hardware tab mounted",
+      );
+
+      await dom.flush(() => {
+        dom.window.document
+          .querySelector('[aria-label="Plaud BLE Hardware Tab"]')
+          ?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+      });
+
+      await dom.flush(() => {
+        dom.window.document
+          .querySelector('[aria-label="Scan Plaud BLE Devices"]')
+          ?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+      });
+      await dom.waitFor(
+        () =>
+          Reflect.get(
+            dom.window.document.querySelector(
+              '[aria-label="Plaud BLE device ID"]',
+            ) ?? {},
+            "value",
+          ) === "PLAUD-NOTE-DEMO",
+        "Plaud BLE device discovered and selected",
+      );
+
+      await dom.flush(() => {
+        dom.window.document
+          .querySelector('[aria-label="List Plaud Device Recordings"]')
+          ?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+      });
+      await dom.waitFor(
+        () =>
+          dom.window.document.querySelector(
+            '[aria-label="Pull Plaud session 4091"]',
+          ) !== null &&
+          dom.window.document.querySelector(
+            '[aria-label="Pull Plaud session 4092"]',
+          ) !== null,
+        "Plaud device sessions listed",
+      );
+
+      await dom.flush(() => {
+        dom.window.document
+          .querySelector('[aria-label="Pull Plaud session 4091"]')
+          ?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+      });
+      await dom.waitFor(
+        () => Reflect.get(getConfirmCheckbox(4091) ?? {}, "disabled") === false,
+        "Confirm checkbox enabled after session 4091 backup receipt",
+      );
+
+      await dom.flush(() => {
+        dom.window.document
+          .querySelector('[aria-label="Pull Plaud session 4092"]')
+          ?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+      });
+      await dom.waitFor(
+        () => Reflect.get(getConfirmCheckbox(4092) ?? {}, "disabled") === false,
+        "Confirm checkbox enabled after session 4092 backup receipt",
+      );
+
+      expect(Reflect.get(getDeleteButton(4091) ?? {}, "disabled")).toBe(true);
+      expect(Reflect.get(getDeleteButton(4092) ?? {}, "disabled")).toBe(true);
+
+      await dom.flush(() => {
+        getConfirmCheckbox(4091)?.dispatchEvent(
+          new dom.window.MouseEvent("click", { bubbles: true }),
+        );
+      });
+      expect(Reflect.get(getConfirmCheckbox(4091) ?? {}, "checked")).toBe(true);
+      expect(Reflect.get(getDeleteButton(4091) ?? {}, "disabled")).toBe(false);
+      expect(Reflect.get(getDeleteButton(4092) ?? {}, "disabled")).toBe(true);
+
+      await dom.flush(() => {
+        getConfirmCheckbox(4091)?.dispatchEvent(
+          new dom.window.MouseEvent("click", { bubbles: true }),
+        );
+        getConfirmCheckbox(4092)?.dispatchEvent(
+          new dom.window.MouseEvent("click", { bubbles: true }),
+        );
+      });
+      expect(Reflect.get(getConfirmCheckbox(4091) ?? {}, "checked")).toBe(
+        false,
+      );
+      expect(Reflect.get(getDeleteButton(4091) ?? {}, "disabled")).toBe(true);
+      expect(Reflect.get(getConfirmCheckbox(4092) ?? {}, "checked")).toBe(true);
+      expect(Reflect.get(getDeleteButton(4092) ?? {}, "disabled")).toBe(false);
+
+      await dom.flush(() => {
+        getDeleteButton(4092)?.dispatchEvent(
+          new dom.window.MouseEvent("click", { bubbles: true }),
+        );
+      });
+      await dom.waitFor(
+        () => deleteCalls.length === 1 && getDeleteButton(4092) === null,
+        "session 4092 deleted after confirmation",
+      );
+      expect(deleteCalls[0]).toEqual({
+        deviceId: "PLAUD-NOTE-DEMO",
+        sessionId: 4092,
+        confirmed: true,
+        verifiedBackupPath: "/demo/plaud-pulls/4092.ogg",
+      });
+    });
   });
 });
