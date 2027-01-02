@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
+  readlink,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -2105,6 +2108,101 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
         expect(emptyAttempt.error.kind).toBe("storage-error");
       }
       expect(existsSync(emptyDir)).toBe(true);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves competing desktop-session.json file and symlink when open(wx) fails with EEXIST", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-meta-race-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    try {
+      await mkdir(stagingDir, { recursive: true });
+      const externalTarget = join(workDir, "external-target.txt");
+      await writeFile(externalTarget, "do-not-delete");
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: createSyntheticTestCaptureRunner(() => 6_500),
+        nowMs: () => 6_500,
+      });
+
+      const racerScript = [
+        'import { existsSync, symlinkSync, writeFileSync } from "node:fs";',
+        "const [sessionDir, metaPath, mode, linkTarget] = process.argv.slice(1);",
+        "if (!sessionDir || !metaPath || !mode || !linkTarget) process.exit(2);",
+        'process.stdout.write("ready\\n");',
+        "const deadline = Date.now() + 5_000;",
+        "while (!existsSync(sessionDir) && Date.now() < deadline) {}",
+        "if (!existsSync(sessionDir)) process.exit(3);",
+        'if (mode === "symlink") {',
+        "  symlinkSync(linkTarget, metaPath);",
+        "} else {",
+        '  writeFileSync(metaPath, "competing-writer-payload", { flag: "wx" });',
+        "}",
+      ].join("\n");
+
+      const variants: ReadonlyArray<{
+        readonly sessionId: string;
+        readonly mode: "file" | "symlink";
+      }> = [
+        { sessionId: "sess-race-file", mode: "file" },
+        { sessionId: "sess-race-link", mode: "symlink" },
+      ];
+
+      for (const variant of variants) {
+        const sessionDir = join(stagingDir, variant.sessionId);
+        const metaPath = join(sessionDir, "desktop-session.json");
+        const writer = spawn(
+          process.execPath,
+          [
+            "-e",
+            racerScript,
+            sessionDir,
+            metaPath,
+            variant.mode,
+            externalTarget,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        const closed = once(writer, "close");
+        await once(writer.stdout, "data");
+
+        const res = await supervisor.startRecording({
+          sessionId: variant.sessionId,
+          title: '"'.repeat(2 * 1024 * 1024),
+          flushIntervalMs: 100,
+        });
+        const [exitCode] = await closed;
+        if (res.ok) {
+          await supervisor.simulateCrashForTest();
+        }
+
+        expect(exitCode).toBe(0);
+        expect(res.ok).toBe(false);
+        if (!res.ok) {
+          expect(res.error.kind).toBe("storage-error");
+          expect(res.error.message).toContain("EEXIST");
+        }
+        expect(supervisor.getState()).toEqual({ status: "Idle" });
+
+        const metaStat = await lstat(metaPath);
+        if (variant.mode === "symlink") {
+          expect(metaStat.isSymbolicLink()).toBe(true);
+          expect(await readlink(metaPath)).toBe(externalTarget);
+        } else {
+          expect(metaStat.isFile()).toBe(true);
+          expect(await readFile(metaPath, "utf8")).toBe(
+            "competing-writer-payload",
+          );
+        }
+      }
     } finally {
       fixture.close();
       await rm(workDir, { recursive: true, force: true });

@@ -1,12 +1,12 @@
 import {
   mkdir,
+  open,
   readdir,
   readFile,
   rm,
   rmdir,
   stat,
   unlink,
-  writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -484,7 +484,7 @@ export function createDesktopCaptureSupervisor(
 
         const metaPath = join(sessionDir, "desktop-session.json");
         let createdSessionDir = false;
-        let attemptedMetaWrite = false;
+        let createdMetaFile = false;
         try {
           await mkdir(sessionDir, { mode: 0o700 });
           createdSessionDir = true;
@@ -495,16 +495,26 @@ export function createDesktopCaptureSupervisor(
             startedAtMs,
           };
           const serializedMeta = JSON.stringify(meta);
-          attemptedMetaWrite = true;
-          await writeFile(metaPath, serializedMeta, {
-            flag: "wx",
-            mode: 0o600,
-          });
-        } catch (cause) {
-          if (createdSessionDir) {
-            if (attemptedMetaWrite) {
-              await unlink(metaPath).catch(() => undefined);
+          const metaHandle = await open(metaPath, "wx", 0o600);
+          createdMetaFile = true;
+          let writeFailed = false;
+          try {
+            await metaHandle.writeFile(serializedMeta, "utf8");
+          } catch (writeCause) {
+            writeFailed = true;
+            throw writeCause;
+          } finally {
+            if (writeFailed) {
+              await metaHandle.close().catch(() => undefined);
+            } else {
+              await metaHandle.close();
             }
+          }
+        } catch (cause) {
+          if (createdMetaFile) {
+            await unlink(metaPath).catch(() => undefined);
+          }
+          if (createdSessionDir) {
             await rmdir(sessionDir).catch(() => undefined);
           }
           state = previousState;
