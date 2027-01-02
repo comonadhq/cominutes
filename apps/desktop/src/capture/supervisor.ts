@@ -12,7 +12,7 @@ import {
   unlink,
   type FileHandle,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_RECORDING_POLICY,
   MAX_WAVEFORM_BUCKETS,
@@ -272,6 +272,7 @@ async function readDesktopSessionMetaSafe(
 export function createDesktopCaptureSupervisor(
   deps: DesktopCaptureSupervisorDeps,
 ): DesktopCaptureSupervisor {
+  const normalizedStagingRoot = resolve(deps.stagingRootDir);
   const nowMs = deps.nowMs ?? (() => Date.now());
   const isProcessAlive = deps.isProcessAlive ?? defaultIsProcessAlive;
   let state: CaptureLifecycleState = { status: "Idle" };
@@ -563,7 +564,7 @@ export function createDesktopCaptureSupervisor(
     if (!reserved.ok) return reserved;
     state = reserved.value;
 
-    const initialRootKey = canonicalScopePath(deps.stagingRootDir);
+    const initialRootKey = canonicalScopePath(normalizedStagingRoot);
     if (
       recoveringSessionIds.has(sessionId) ||
       liveSessionIds.has(sessionId) ||
@@ -583,7 +584,7 @@ export function createDesktopCaptureSupervisor(
 
     const mode = input.mode ?? "auto";
     const startedAtMs = nowMs();
-    const sessionDir = join(deps.stagingRootDir, sessionId);
+    const sessionDir = join(normalizedStagingRoot, sessionId);
 
     const recordingStateRes = transitionCaptureState(state, {
       kind: "start",
@@ -648,7 +649,7 @@ export function createDesktopCaptureSupervisor(
         }
 
         try {
-          await mkdir(deps.stagingRootDir, { recursive: true, mode: 0o700 });
+          await mkdir(normalizedStagingRoot, { recursive: true, mode: 0o700 });
         } catch (cause) {
           state = previousState;
           return err({
@@ -657,7 +658,7 @@ export function createDesktopCaptureSupervisor(
           });
         }
 
-        const postMkdirRootKey = canonicalScopePath(deps.stagingRootDir);
+        const postMkdirRootKey = canonicalScopePath(normalizedStagingRoot);
         if (postMkdirRootKey !== initialRootKey) {
           if (
             hasSharedSession(
@@ -1174,7 +1175,7 @@ export function createDesktopCaptureSupervisor(
     > {
       let entries: string[];
       try {
-        entries = (await readdir(deps.stagingRootDir)).sort();
+        entries = (await readdir(normalizedStagingRoot)).sort();
       } catch (cause) {
         const errCode = readNodeErrorCode(cause);
         if (errCode === "ENOENT") {
@@ -1193,7 +1194,7 @@ export function createDesktopCaptureSupervisor(
         return err(storageError);
       }
 
-      const scanRootKey = canonicalScopePath(deps.stagingRootDir);
+      const scanRootKey = canonicalScopePath(normalizedStagingRoot);
       const pendingEntries: Array<{
         readonly entryName: string;
         readonly sessionDir: string;
@@ -1202,7 +1203,7 @@ export function createDesktopCaptureSupervisor(
         if (isSessionProtectedFromRecovery(entryName, scanRootKey)) {
           continue;
         }
-        const sessionDir = join(deps.stagingRootDir, entryName);
+        const sessionDir = join(normalizedStagingRoot, entryName);
         let entryStat: Awaited<ReturnType<typeof lstat>>;
         try {
           entryStat = await lstat(sessionDir);
@@ -1246,7 +1247,7 @@ export function createDesktopCaptureSupervisor(
       const failedSessions: FailedRecoverySession[] = [];
 
       for (const { entryName, sessionDir } of pendingEntries) {
-        const currentRootKey = canonicalScopePath(deps.stagingRootDir);
+        const currentRootKey = canonicalScopePath(normalizedStagingRoot);
         if (isSessionProtectedFromRecovery(entryName, currentRootKey)) {
           continue;
         }

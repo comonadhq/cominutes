@@ -15,7 +15,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import {
   DEFAULT_RECORDING_POLICY,
   err,
@@ -3706,6 +3706,157 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       expect(existsSync(join(stagingDir, "sess-crashed-shared"))).toBe(false);
     } finally {
       releaseRecovery?.();
+      if (supervisorA.getState().status === "Recording") {
+        await supervisorA.simulateCrashForTest();
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("normalizes dot-dot stagingRootDir segments before canonical lock-key derivation so recovery skips Starting and Recording captures", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-norm-root-"));
+    const directStagingDir = join(workDir, "staging");
+    const nestedChildDir = join(workDir, "nested", "child");
+    const aliasPath = join(workDir, "alias");
+    const aliasedDotDotStagingDir = `${workDir}${sep}alias${sep}..${sep}staging`;
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    await mkdir(nestedChildDir, { recursive: true });
+    await mkdir(directStagingDir, { recursive: true });
+    await symlink(nestedChildDir, aliasPath);
+
+    let markStartPaused: (() => void) | undefined;
+    const startPaused = new Promise<void>((resolveGate) => {
+      markStartPaused = resolveGate;
+    });
+    let releaseStart: (() => void) | undefined;
+    const allowStart = new Promise<void>((resolveGate) => {
+      releaseStart = resolveGate;
+    });
+
+    let maxFlushedSequence = 0;
+    let resolveEnoughFlushes: (() => void) | undefined;
+    const enoughFlushes = new Promise<void>((resolveGate) => {
+      resolveEnoughFlushes = resolveGate;
+    });
+
+    const baseRunner = createSyntheticTestCaptureRunner(() => 21_000);
+    const recoverCalls: string[] = [];
+    const coordinatedRunner: CaptureProcessRunner = {
+      async start(req) {
+        markStartPaused?.();
+        await allowStart;
+        return baseRunner.start(req);
+      },
+      async recover(sessionDir) {
+        recoverCalls.push(basename(sessionDir));
+        return baseRunner.recover(sessionDir);
+      },
+    };
+
+    const supervisorA = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: aliasedDotDotStagingDir,
+      platform: "linux",
+      runner: coordinatedRunner,
+      nowMs: () => 21_000,
+      onTelemetry(event) {
+        if (event.type === "chunk_flushed") {
+          if (event.sequence > maxFlushedSequence) {
+            maxFlushedSequence = event.sequence;
+          }
+          if (maxFlushedSequence >= 3) {
+            resolveEnoughFlushes?.();
+          }
+        }
+      },
+    });
+    const supervisorB = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: directStagingDir,
+      platform: "linux",
+      runner: coordinatedRunner,
+      nowMs: () => 21_000,
+    });
+
+    let startPromise: ReturnType<typeof supervisorA.startRecording> | undefined;
+    try {
+      startPromise = supervisorA.startRecording({
+        sessionId: "sess-norm-live",
+        title: "Dot-Dot Staging Root Live Capture",
+        flushIntervalMs: 100,
+      });
+
+      await startPaused;
+      expect(supervisorA.getState()).toEqual({
+        status: "Starting",
+        sessionId: "sess-norm-live",
+      });
+      expect(
+        existsSync(
+          join(directStagingDir, "sess-norm-live", "desktop-session.json"),
+        ),
+      ).toBe(true);
+
+      const recoveryDuringStarting =
+        await supervisorB.recoverInterruptedSessions();
+      expect(recoveryDuringStarting).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(recoverCalls).toEqual([]);
+      expect(existsSync(join(directStagingDir, "sess-norm-live"))).toBe(true);
+
+      releaseStart?.();
+      const started = await startPromise;
+      expect(started.ok).toBe(true);
+      expect(supervisorA.getState().status).toBe("Recording");
+
+      await Promise.race([
+        enoughFlushes,
+        new Promise<void>((_, reject) => {
+          setTimeout(
+            () => reject(new Error("Timed out waiting for flush ticks")),
+            5_000,
+          );
+        }),
+      ]);
+
+      const recoveryDuringRecording =
+        await supervisorB.recoverInterruptedSessions();
+      expect(recoveryDuringRecording).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(recoverCalls).toEqual([]);
+      expect(existsSync(join(directStagingDir, "sess-norm-live"))).toBe(true);
+
+      const sealed = await supervisorA.stopRecording();
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+      expect(sealed.value.recordingId).toBe("capture:sess-norm-live");
+      expect(sealed.value.tracks).toHaveLength(2);
+      expect(sealed.value.durationMs).toBeGreaterThanOrEqual(
+        maxFlushedSequence * 100,
+      );
+      expect(supervisorA.getState().status).toBe("Sealed");
+      expect(recoverCalls).toEqual([]);
+      expect(existsSync(join(workDir, "nested", "staging"))).toBe(false);
+
+      const stored = await fixture.vault.getRecording("capture:sess-norm-live");
+      expect(stored.ok).toBe(true);
+      if (stored.ok) {
+        expect(stored.value.tracks).toHaveLength(2);
+        expect(stored.value.durationMs).toBe(sealed.value.durationMs);
+      }
+    } finally {
+      releaseStart?.();
+      if (startPromise !== undefined) {
+        await startPromise.catch(() => undefined);
+      }
       if (supervisorA.getState().status === "Recording") {
         await supervisorA.simulateCrashForTest();
       }
