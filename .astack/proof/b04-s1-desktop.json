@@ -64,6 +64,10 @@
       "obligation": "DESKTOP-IPC-1"
     },
     {
+      "path": "apps/desktop/src/boot.ts",
+      "obligation": "DESKTOP-IPC-1"
+    },
+    {
       "path": "apps/desktop/src/main.ts",
       "obligation": "DESKTOP-IPC-1"
     },

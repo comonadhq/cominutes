@@ -3526,6 +3526,393 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("protects active and recovering sessions across multiple supervisors sharing a staging root or symlink alias", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-multi-sup-"));
+    const stagingDir = join(workDir, "staging");
+    const aliasedStagingDir = join(workDir, "staging-alias");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    await symlink(stagingDir, aliasedStagingDir);
+
+    let flushedCount = 0;
+    let resolveEnoughFlushes: (() => void) | undefined;
+    const enoughFlushes = new Promise<void>((resolve) => {
+      resolveEnoughFlushes = resolve;
+    });
+
+    let signalRecoveryPaused: (() => void) | undefined;
+    const recoveryPaused = new Promise<void>((resolve) => {
+      signalRecoveryPaused = resolve;
+    });
+    let releaseRecovery: (() => void) | undefined;
+    const allowRecoveryFinish = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+
+    const baseRunner = createSyntheticTestCaptureRunner(() => 18_000);
+    const recoverCalls: string[] = [];
+    const coordinatedRunner: CaptureProcessRunner = {
+      async start(req) {
+        return baseRunner.start(req);
+      },
+      async recover(sessionDir) {
+        const id = basename(sessionDir);
+        recoverCalls.push(id);
+        if (id === "sess-crashed-shared") {
+          signalRecoveryPaused?.();
+          await allowRecoveryFinish;
+        }
+        return baseRunner.recover(sessionDir);
+      },
+    };
+
+    const supervisorA = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: coordinatedRunner,
+      nowMs: () => 18_000,
+      onTelemetry(event) {
+        if (event.type === "chunk_flushed") {
+          flushedCount += 1;
+          if (flushedCount >= 4) {
+            resolveEnoughFlushes?.();
+          }
+        }
+      },
+    });
+    const supervisorB = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: coordinatedRunner,
+      nowMs: () => 18_000,
+    });
+    const supervisorAlias = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: aliasedStagingDir,
+      platform: "linux",
+      runner: coordinatedRunner,
+      nowMs: () => 18_000,
+    });
+
+    try {
+      const started = await supervisorA.startRecording({
+        sessionId: "sess-live",
+        title: "Active Capture Owned By Supervisor A",
+        flushIntervalMs: 100,
+      });
+      expect(started.ok).toBe(true);
+      expect(supervisorA.getState().status).toBe("Recording");
+
+      await Promise.race([
+        enoughFlushes,
+        new Promise<void>((_, reject) => {
+          setTimeout(
+            () => reject(new Error("Timed out waiting for active flush ticks")),
+            5_000,
+          );
+        }),
+      ]);
+
+      const metaRaw = await readFile(
+        join(stagingDir, "sess-live", "desktop-session.json"),
+        "utf8",
+      );
+      expect(JSON.parse(metaRaw)).toMatchObject({
+        sessionId: "sess-live",
+        ownerPid: process.pid,
+      });
+
+      const recoveryFromSameRoot =
+        await supervisorB.recoverInterruptedSessions();
+      expect(recoveryFromSameRoot).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+
+      const recoveryFromAlias =
+        await supervisorAlias.recoverInterruptedSessions();
+      expect(recoveryFromAlias).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(existsSync(join(stagingDir, "sess-live"))).toBe(true);
+
+      const collidingStart = await supervisorAlias.startRecording({
+        sessionId: "sess-live",
+        title: "Duplicate Session On Alias",
+        flushIntervalMs: 100,
+      });
+      expect(collidingStart.ok).toBe(false);
+      if (!collidingStart.ok) {
+        expect(collidingStart.error.kind).toBe("storage-error");
+      }
+      expect(supervisorAlias.getState()).toEqual({ status: "Idle" });
+
+      const sealed = await supervisorA.stopRecording();
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+      expect(sealed.value.recordingId).toBe("capture:sess-live");
+      expect(sealed.value.tracks).toHaveLength(2);
+      expect(supervisorA.getState().status).toBe("Sealed");
+
+      const storedLive = await fixture.vault.getRecording("capture:sess-live");
+      expect(storedLive.ok).toBe(true);
+      if (storedLive.ok) {
+        expect(storedLive.value.tracks).toHaveLength(2);
+      }
+
+      const crashedStart = await supervisorA.startRecording({
+        sessionId: "sess-crashed-shared",
+        title: "Crashed Capture Recovered Across Supervisors",
+        flushIntervalMs: 100,
+      });
+      expect(crashedStart.ok).toBe(true);
+      await supervisorA.simulateCrashForTest();
+
+      const recoveryByB = supervisorB.recoverInterruptedSessions();
+      await recoveryPaused;
+
+      const concurrentAliasRecover =
+        await supervisorAlias.recoverInterruptedSessions();
+      expect(concurrentAliasRecover).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+
+      const concurrentAliasStart = await supervisorAlias.startRecording({
+        sessionId: "sess-crashed-shared",
+        title: "Start During Other Supervisor Recovery",
+        flushIntervalMs: 100,
+      });
+      expect(concurrentAliasStart.ok).toBe(false);
+      if (!concurrentAliasStart.ok) {
+        expect(concurrentAliasStart.error.kind).toBe("storage-error");
+      }
+
+      releaseRecovery?.();
+      const bSummary = await recoveryByB;
+      expect(bSummary.ok).toBe(true);
+      if (!bSummary.ok) return;
+      expect(bSummary.value.failed).toEqual([]);
+      expect(bSummary.value.recovered.map((r) => r.sessionId)).toEqual([
+        "sess-crashed-shared",
+      ]);
+      expect(recoverCalls).toEqual(["sess-crashed-shared"]);
+      expect(existsSync(join(stagingDir, "sess-crashed-shared"))).toBe(false);
+    } finally {
+      releaseRecovery?.();
+      if (supervisorA.getState().status === "Recording") {
+        await supervisorA.simulateCrashForTest();
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("skips staged sessions owned by a live external process PID and recovers them once the owner exits", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-owner-pid-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    const child = Bun.spawn(["sleep", "30"], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+
+    const baseRunner = createSyntheticTestCaptureRunner(() => 19_000);
+    const recoverCalls: string[] = [];
+    const trackingRunner: CaptureProcessRunner = {
+      async start(req) {
+        return baseRunner.start(req);
+      },
+      async recover(sessionDir) {
+        recoverCalls.push(basename(sessionDir));
+        return baseRunner.recover(sessionDir);
+      },
+    };
+
+    const producer = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: baseRunner,
+      nowMs: () => 19_000,
+    });
+    const observer = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: trackingRunner,
+      nowMs: () => 19_000,
+    });
+
+    const fakeExternalPid = process.pid + 100_000;
+    const aliveFakePids = new Set<number>([fakeExternalPid]);
+    const injectedObserver = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: trackingRunner,
+      nowMs: () => 19_000,
+      isProcessAlive: (pid) => aliveFakePids.has(pid),
+    });
+    const noRunnerObserver = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      nowMs: () => 19_000,
+      isProcessAlive: (pid) => aliveFakePids.has(pid),
+    });
+
+    try {
+      const started = await producer.startRecording({
+        sessionId: "sess-ext-owner",
+        title: "Owned By External Process",
+        flushIntervalMs: 100,
+      });
+      expect(started.ok).toBe(true);
+      await producer.simulateCrashForTest();
+
+      const sessionDir = join(stagingDir, "sess-ext-owner");
+      const metaPath = join(sessionDir, "desktop-session.json");
+      await writeFile(
+        metaPath,
+        JSON.stringify({
+          sessionId: "sess-ext-owner",
+          title: "Owned By External Process",
+          platform: "linux",
+          startedAtMs: 19_000,
+          ownerPid: child.pid,
+        }),
+      );
+
+      const whileAlive = await observer.recoverInterruptedSessions();
+      expect(whileAlive).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(recoverCalls).toEqual([]);
+      expect(existsSync(sessionDir)).toBe(true);
+
+      child.kill("SIGKILL");
+      await child.exited;
+
+      const afterExit = await observer.recoverInterruptedSessions();
+      expect(afterExit.ok).toBe(true);
+      if (!afterExit.ok) return;
+      expect(afterExit.value.failed).toEqual([]);
+      expect(afterExit.value.recovered).toHaveLength(1);
+      expect(afterExit.value.recovered[0]?.recordingId).toBe(
+        "capture:sess-ext-owner",
+      );
+      expect(recoverCalls).toEqual(["sess-ext-owner"]);
+      expect(existsSync(sessionDir)).toBe(false);
+
+      const startedFake = await producer.startRecording({
+        sessionId: "sess-fake-pid",
+        title: "Owned By Injected PID",
+        flushIntervalMs: 100,
+      });
+      expect(startedFake.ok).toBe(true);
+      await producer.simulateCrashForTest();
+
+      const fakeSessionDir = join(stagingDir, "sess-fake-pid");
+      await writeFile(
+        join(fakeSessionDir, "desktop-session.json"),
+        JSON.stringify({
+          sessionId: "sess-fake-pid",
+          title: "Owned By Injected PID",
+          platform: "linux",
+          startedAtMs: 19_100,
+          ownerPid: fakeExternalPid,
+        }),
+      );
+
+      expect(await injectedObserver.recoverInterruptedSessions()).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(await noRunnerObserver.recoverInterruptedSessions()).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(existsSync(fakeSessionDir)).toBe(true);
+
+      aliveFakePids.delete(fakeExternalPid);
+
+      const afterFakeExit = await injectedObserver.recoverInterruptedSessions();
+      expect(afterFakeExit.ok).toBe(true);
+      if (!afterFakeExit.ok) return;
+      expect(afterFakeExit.value.failed).toEqual([]);
+      expect(afterFakeExit.value.recovered.map((r) => r.recordingId)).toEqual([
+        "capture:sess-fake-pid",
+      ]);
+      expect(existsSync(fakeSessionDir)).toBe(false);
+
+      const startedSymlinkMeta = await producer.startRecording({
+        sessionId: "sess-symlink-meta",
+        title: "Original Title",
+        flushIntervalMs: 100,
+      });
+      expect(startedSymlinkMeta.ok).toBe(true);
+      await producer.simulateCrashForTest();
+
+      aliveFakePids.add(fakeExternalPid);
+      const externalSpoofMeta = join(workDir, "spoof-meta.json");
+      await writeFile(
+        externalSpoofMeta,
+        JSON.stringify({
+          sessionId: "sess-symlink-meta",
+          title: "Spoofed Live Owner",
+          platform: "linux",
+          startedAtMs: 19_200,
+          ownerPid: fakeExternalPid,
+        }),
+      );
+      const symlinkSessionDir = join(stagingDir, "sess-symlink-meta");
+      const symlinkMetaPath = join(symlinkSessionDir, "desktop-session.json");
+      await rm(symlinkMetaPath);
+      await symlink(externalSpoofMeta, symlinkMetaPath);
+
+      const afterSymlinkMeta =
+        await injectedObserver.recoverInterruptedSessions();
+      expect(afterSymlinkMeta.ok).toBe(true);
+      if (!afterSymlinkMeta.ok) return;
+      expect(afterSymlinkMeta.value.failed).toEqual([]);
+      expect(
+        afterSymlinkMeta.value.recovered.map((r) => r.recordingId),
+      ).toEqual(["capture:sess-symlink-meta"]);
+      expect(existsSync(symlinkSessionDir)).toBe(false);
+      expect(existsSync(externalSpoofMeta)).toBe(true);
+
+      const symlinkRec = await fixture.vault.getRecording(
+        "capture:sess-symlink-meta",
+      );
+      expect(symlinkRec.ok).toBe(true);
+      if (symlinkRec.ok) {
+        expect(symlinkRec.value.title).toBe(
+          "Recovered meeting (sess-symlink-meta)",
+        );
+      }
+    } finally {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        void 0;
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 

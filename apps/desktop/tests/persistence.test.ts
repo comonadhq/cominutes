@@ -23,12 +23,23 @@ import {
   type SqlError,
   type SqlExecutor,
 } from "@cominutes/core";
+import {
+  bootDesktopApp,
+  type DesktopAppLike,
+  type DesktopWindowLike,
+} from "../src/boot";
 import { buildSyntheticOggOpus } from "../src/capture/ogg";
+import type { CaptureTelemetryEvent } from "../src/capture/index";
 import type { SafeStorageAdapter } from "../src/credentials/index";
 import {
   createDesktopMetadataStore,
   createNodeSqliteAdapter,
 } from "../src/db/index";
+import {
+  IPC_CHANNELS,
+  registerDesktopIpcHandlers,
+  type IpcMainLike,
+} from "../src/ipc";
 import type { PlaudProcessRunner } from "../src/plaud/index";
 import {
   createDesktopServices,
@@ -1266,6 +1277,264 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
     } finally {
       adapterA.close();
       adapterB.close();
+    }
+  });
+
+  test("bootDesktopApp acquires Electron single-instance lock before services and recovery, quits duplicates untouched, and focuses the active window on second-instance", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-boot-lock-"));
+    const userDataDir = join(workDir, "user-data");
+    const stagedSessionDir = join(userDataDir, "capture-staging", "sess-live");
+    await mkdir(stagedSessionDir, { recursive: true });
+    await writeFile(
+      join(stagedSessionDir, "desktop-session.json"),
+      JSON.stringify({
+        sessionId: "sess-live",
+        title: "Active Primary Capture",
+        platform: "linux",
+        startedAtMs: 20_000,
+      }),
+    );
+
+    const makeFakeWindow = () => {
+      let minimized = false;
+      let destroyed = false;
+      let restoreCalls = 0;
+      let focusCalls = 0;
+      const loadedFiles: string[] = [];
+      const loadedUrls: string[] = [];
+      const sentTelemetry: CaptureTelemetryEvent[] = [];
+      const didFinishListeners: Array<() => void> = [];
+
+      const win: DesktopWindowLike = {
+        isDestroyed: () => destroyed,
+        isMinimized: () => minimized,
+        restore() {
+          restoreCalls += 1;
+          minimized = false;
+        },
+        focus() {
+          focusCalls += 1;
+        },
+        async loadFile(filePath) {
+          loadedFiles.push(filePath);
+        },
+        async loadURL(url) {
+          loadedUrls.push(url);
+        },
+        webContents: {
+          isDestroyed: () => destroyed,
+          send(_channel, payload) {
+            sentTelemetry.push(payload);
+          },
+          on(_event, listener) {
+            didFinishListeners.push(listener);
+          },
+        },
+      };
+
+      return {
+        win,
+        setMinimized(value: boolean) {
+          minimized = value;
+        },
+        setDestroyed(value: boolean) {
+          destroyed = value;
+        },
+        getRestoreCalls: () => restoreCalls,
+        getFocusCalls: () => focusCalls,
+        loadedFiles,
+        loadedUrls,
+        sentTelemetry,
+        didFinishListeners,
+      };
+    };
+
+    try {
+      const dupCalls: string[] = [];
+      const dupListeners: Record<string, Array<() => void>> = {};
+      const dupApp: DesktopAppLike = {
+        requestSingleInstanceLock() {
+          dupCalls.push("requestSingleInstanceLock");
+          return false;
+        },
+        quit() {
+          dupCalls.push("quit");
+        },
+        async whenReady() {
+          dupCalls.push("whenReady");
+        },
+        getPath() {
+          dupCalls.push("getPath");
+          return userDataDir;
+        },
+        on(event, listener) {
+          dupCalls.push(`on:${event}`);
+          const list = dupListeners[event] ?? [];
+          list.push(listener);
+          dupListeners[event] = list;
+        },
+      };
+      const dupIpc: IpcMainLike = {
+        handle(channel) {
+          dupCalls.push(`ipc:${channel}`);
+        },
+      };
+
+      let dupCreateWindowCalls = 0;
+      let dupCreateServicesCalls = 0;
+      const dupResult = await bootDesktopApp({
+        app: dupApp,
+        ipcMain: dupIpc,
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath: join(workDir, "missing-index.html"),
+        createMainWindow() {
+          dupCreateWindowCalls += 1;
+          return makeFakeWindow().win;
+        },
+        async createServices(options) {
+          dupCreateServicesCalls += 1;
+          return createDesktopServices({ ...options, disableFfmpeg: true });
+        },
+      });
+      if (dupResult.status === "started") {
+        dupResult.services.close();
+      }
+
+      expect(dupResult).toEqual({ status: "duplicate-instance" });
+      expect(dupCalls).toEqual(["requestSingleInstanceLock", "quit"]);
+      expect(dupCreateWindowCalls).toBe(0);
+      expect(dupCreateServicesCalls).toBe(0);
+      expect(
+        await readFile(join(stagedSessionDir, "desktop-session.json"), "utf8"),
+      ).toContain("Active Primary Capture");
+
+      await rm(stagedSessionDir, { recursive: true, force: true });
+
+      const primaryOrder: string[] = [];
+      const primaryListeners: Record<string, Array<() => void>> = {};
+      let releaseWhenReady: (() => void) | undefined;
+      const whenReadyGate = new Promise<void>((resolveReady) => {
+        releaseWhenReady = resolveReady;
+      });
+
+      const primaryApp: DesktopAppLike = {
+        requestSingleInstanceLock() {
+          primaryOrder.push("requestSingleInstanceLock");
+          return true;
+        },
+        quit() {
+          primaryOrder.push("quit");
+        },
+        async whenReady() {
+          primaryOrder.push("whenReady:enter");
+          await whenReadyGate;
+          primaryOrder.push("whenReady:resolved");
+        },
+        getPath() {
+          return userDataDir;
+        },
+        on(event, listener) {
+          primaryOrder.push(`on:${event}`);
+          const list = primaryListeners[event] ?? [];
+          list.push(listener);
+          primaryListeners[event] = list;
+        },
+      };
+
+      const registeredChannels: string[] = [];
+      const primaryIpc: IpcMainLike = {
+        handle(channel) {
+          registeredChannels.push(channel);
+        },
+      };
+
+      const primaryWin = makeFakeWindow();
+      const bootPromise = bootDesktopApp({
+        app: primaryApp,
+        ipcMain: primaryIpc,
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath: join(workDir, "missing-index.html"),
+        createMainWindow() {
+          primaryOrder.push("createMainWindow");
+          return primaryWin.win;
+        },
+        async createServices(options) {
+          primaryOrder.push("createServices");
+          return createDesktopServices({ ...options, disableFfmpeg: true });
+        },
+        registerIpcHandlers(ipc, services) {
+          primaryOrder.push("registerIpcHandlers");
+          expect(services.capture.getStartupRecovery()).toEqual({
+            status: "pending",
+          });
+          return registerDesktopIpcHandlers(ipc, services);
+        },
+      });
+
+      expect(primaryOrder).toEqual([
+        "requestSingleInstanceLock",
+        "on:second-instance",
+        "whenReady:enter",
+      ]);
+
+      for (const listener of primaryListeners["second-instance"] ?? []) {
+        listener();
+      }
+      expect(primaryWin.getFocusCalls()).toBe(0);
+
+      releaseWhenReady?.();
+      const started = await bootPromise;
+      expect(started.status).toBe("started");
+      if (started.status !== "started") return;
+
+      try {
+        expect(primaryOrder).toEqual([
+          "requestSingleInstanceLock",
+          "on:second-instance",
+          "whenReady:enter",
+          "whenReady:resolved",
+          "createMainWindow",
+          "createServices",
+          "registerIpcHandlers",
+          "on:before-quit",
+        ]);
+        expect(registeredChannels).toContain(IPC_CHANNELS.captureGetState);
+        expect(registeredChannels).toContain(IPC_CHANNELS.captureRecover);
+        expect(started.services.capture.getStartupRecovery()).toEqual({
+          status: "completed",
+          summary: { recovered: [], failed: [] },
+        });
+        expect(primaryWin.getFocusCalls()).toBe(1);
+        expect(primaryWin.getRestoreCalls()).toBe(0);
+
+        primaryWin.setMinimized(true);
+        for (const listener of primaryListeners["second-instance"] ?? []) {
+          listener();
+        }
+        expect(primaryWin.getRestoreCalls()).toBe(1);
+        expect(primaryWin.getFocusCalls()).toBe(2);
+
+        for (const listener of primaryListeners["second-instance"] ?? []) {
+          listener();
+        }
+        expect(primaryWin.getRestoreCalls()).toBe(1);
+        expect(primaryWin.getFocusCalls()).toBe(3);
+
+        primaryWin.setDestroyed(true);
+        for (const listener of primaryListeners["second-instance"] ?? []) {
+          listener();
+        }
+        expect(primaryWin.getRestoreCalls()).toBe(1);
+        expect(primaryWin.getFocusCalls()).toBe(3);
+      } finally {
+        for (const listener of primaryListeners["before-quit"] ?? []) {
+          listener();
+        }
+      }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
     }
   });
 });

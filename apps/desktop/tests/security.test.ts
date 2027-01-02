@@ -32,6 +32,7 @@ describe("Desktop Electron security defaults and typed IPC shell", () => {
     expect(mainSource).toContain("sandbox: true");
     expect(mainSource).toContain("nodeIntegration: false");
     expect(mainSource).toContain("webSecurity: true");
+    expect(mainSource).toContain("bootDesktopApp(");
 
     const prefs = createSecureWebPreferences("/app/dist/preload.js");
     expect(prefs).toEqual({

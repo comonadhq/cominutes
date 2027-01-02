@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   link,
   lstat,
@@ -22,6 +23,7 @@ import {
   type Result,
   type VaultRepository,
 } from "@cominutes/core";
+import { canonicalScopePath } from "../scope-path";
 import { verifyOggOpusBytes } from "./ogg";
 import {
   MAX_CAPTURE_FLUSH_INTERVAL_MS,
@@ -65,6 +67,7 @@ export type DesktopCaptureSupervisorDeps = {
   readonly macosRunner?: CaptureProcessRunner;
   readonly runner?: CaptureProcessRunner;
   readonly nowMs?: () => number;
+  readonly isProcessAlive?: (pid: number) => boolean;
   readonly onTelemetry?: (event: CaptureTelemetryEvent) => void;
   readonly onReadyForTranscription?: (
     recordingId: string,
@@ -87,6 +90,56 @@ export type DesktopCaptureSupervisor = {
 };
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const MAX_POSIX_PID = 0x7fff_ffff;
+
+const sharedLiveSessionsByRoot = new Map<string, Set<string>>();
+const sharedRecoveringSessionsByRoot = new Map<string, Set<string>>();
+
+function hasSharedSession(
+  registry: ReadonlyMap<string, ReadonlySet<string>>,
+  rootKey: string,
+  sessionId: string,
+): boolean {
+  return registry.get(rootKey)?.has(sessionId) === true;
+}
+
+function addSharedSession(
+  registry: Map<string, Set<string>>,
+  rootKey: string,
+  sessionId: string,
+): void {
+  let sessions = registry.get(rootKey);
+  if (sessions === undefined) {
+    sessions = new Set<string>();
+    registry.set(rootKey, sessions);
+  }
+  sessions.add(sessionId);
+}
+
+function removeSharedSession(
+  registry: Map<string, Set<string>>,
+  rootKey: string,
+  sessionId: string,
+): void {
+  const sessions = registry.get(rootKey);
+  if (sessions === undefined) return;
+  sessions.delete(sessionId);
+  if (sessions.size === 0) {
+    registry.delete(rootKey);
+  }
+}
+
+function defaultIsProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > MAX_POSIX_PID) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    return readNodeErrorCode(cause) === "EPERM";
+  }
+}
 
 function recordingIdForSession(sessionId: string): string {
   return `capture:${sessionId}`;
@@ -142,6 +195,7 @@ type DesktopSessionMeta = {
   readonly title: string;
   readonly platform: DesktopPlatform;
   readonly startedAtMs: number;
+  readonly ownerPid?: number;
 };
 
 function parseDesktopSessionMeta(raw: string): DesktopSessionMeta | undefined {
@@ -156,6 +210,7 @@ function parseDesktopSessionMeta(raw: string): DesktopSessionMeta | undefined {
   const title = decoded["title"];
   const platform = decoded["platform"];
   const startedAtMs = decoded["startedAtMs"];
+  const rawOwnerPid = decoded["ownerPid"];
   if (
     typeof sessionId !== "string" ||
     typeof title !== "string" ||
@@ -165,17 +220,61 @@ function parseDesktopSessionMeta(raw: string): DesktopSessionMeta | undefined {
   ) {
     return undefined;
   }
+  if (rawOwnerPid !== undefined) {
+    if (
+      typeof rawOwnerPid !== "number" ||
+      !Number.isSafeInteger(rawOwnerPid) ||
+      rawOwnerPid <= 0
+    ) {
+      return undefined;
+    }
+    return { sessionId, title, platform, startedAtMs, ownerPid: rawOwnerPid };
+  }
   return { sessionId, title, platform, startedAtMs };
+}
+
+async function readDesktopSessionMetaSafe(
+  sessionDir: string,
+): Promise<DesktopSessionMeta | undefined> {
+  const metaPath = join(sessionDir, "desktop-session.json");
+  let metaStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    metaStat = await lstat(metaPath);
+  } catch {
+    return undefined;
+  }
+  if (metaStat.isSymbolicLink() || !metaStat.isFile()) {
+    return undefined;
+  }
+  let handle: FileHandle | undefined;
+  try {
+    const noFollowFlag =
+      typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+    handle = await open(metaPath, fsConstants.O_RDONLY | noFollowFlag);
+    const openedStat = await handle.stat();
+    if (!openedStat.isFile()) {
+      return undefined;
+    }
+    const raw = await handle.readFile({ encoding: "utf8" });
+    return parseDesktopSessionMeta(raw);
+  } catch {
+    return undefined;
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+  }
 }
 
 export function createDesktopCaptureSupervisor(
   deps: DesktopCaptureSupervisorDeps,
 ): DesktopCaptureSupervisor {
   const nowMs = deps.nowMs ?? (() => Date.now());
+  const isProcessAlive = deps.isProcessAlive ?? defaultIsProcessAlive;
   let state: CaptureLifecycleState = { status: "Idle" };
   let activeHandle: ActiveCaptureHandle | undefined;
   let lastRecoveryState: StartupRecoveryState = { status: "pending" };
-  const liveSessionIds = new Set<string>();
+  const liveSessionIds = new Map<string, string>();
   const recoveringSessionIds = new Set<string>();
   let stoppingSessionId: string | undefined;
 
@@ -183,14 +282,40 @@ export function createDesktopCaptureSupervisor(
     return state;
   }
 
-  function isSessionProtectedFromRecovery(entryName: string): boolean {
+  function registerLiveSession(sessionId: string, rootKey: string): void {
+    liveSessionIds.set(sessionId, rootKey);
+    addSharedSession(sharedLiveSessionsByRoot, rootKey, sessionId);
+  }
+
+  function releaseLiveSession(sessionId: string): void {
+    const rootKey = liveSessionIds.get(sessionId);
+    if (rootKey === undefined) return;
+    liveSessionIds.delete(sessionId);
+    removeSharedSession(sharedLiveSessionsByRoot, rootKey, sessionId);
+  }
+
+  function isSessionProtectedFromRecovery(
+    entryName: string,
+    rootKey: string,
+  ): boolean {
     return (
       liveSessionIds.has(entryName) ||
       recoveringSessionIds.has(entryName) ||
       stoppingSessionId === entryName ||
       ((state.status === "Starting" || state.status === "Recording") &&
-        state.sessionId === entryName)
+        state.sessionId === entryName) ||
+      hasSharedSession(sharedLiveSessionsByRoot, rootKey, entryName) ||
+      hasSharedSession(sharedRecoveringSessionsByRoot, rootKey, entryName)
     );
+  }
+
+  function isOwnedByLiveExternalProcess(
+    meta: DesktopSessionMeta | undefined,
+  ): boolean {
+    if (meta?.ownerPid === undefined || meta.ownerPid === process.pid) {
+      return false;
+    }
+    return isProcessAlive(meta.ownerPid);
   }
 
   function resolveCaptureRunner(): Result<
@@ -420,9 +545,16 @@ export function createDesktopCaptureSupervisor(
       if (!reserved.ok) return reserved;
       state = reserved.value;
 
+      const initialRootKey = canonicalScopePath(deps.stagingRootDir);
       if (
         recoveringSessionIds.has(sessionId) ||
-        liveSessionIds.has(sessionId)
+        liveSessionIds.has(sessionId) ||
+        hasSharedSession(
+          sharedRecoveringSessionsByRoot,
+          initialRootKey,
+          sessionId,
+        ) ||
+        hasSharedSession(sharedLiveSessionsByRoot, initialRootKey, sessionId)
       ) {
         state = previousState;
         return err({
@@ -450,7 +582,7 @@ export function createDesktopCaptureSupervisor(
         return recordingStateRes;
       }
 
-      liveSessionIds.add(sessionId);
+      registerLiveSession(sessionId, initialRootKey);
       let handedOffToRecording = false;
       try {
         let existingRecording: Awaited<
@@ -492,6 +624,39 @@ export function createDesktopCaptureSupervisor(
           });
         }
 
+        const postMkdirRootKey = canonicalScopePath(deps.stagingRootDir);
+        if (postMkdirRootKey !== initialRootKey) {
+          if (
+            hasSharedSession(
+              sharedRecoveringSessionsByRoot,
+              postMkdirRootKey,
+              sessionId,
+            ) ||
+            hasSharedSession(
+              sharedLiveSessionsByRoot,
+              postMkdirRootKey,
+              sessionId,
+            )
+          ) {
+            state = previousState;
+            return err({
+              kind: "storage-error",
+              message: `Capture session ${sessionId} is currently active or being recovered`,
+            });
+          }
+          removeSharedSession(
+            sharedLiveSessionsByRoot,
+            initialRootKey,
+            sessionId,
+          );
+          liveSessionIds.set(sessionId, postMkdirRootKey);
+          addSharedSession(
+            sharedLiveSessionsByRoot,
+            postMkdirRootKey,
+            sessionId,
+          );
+        }
+
         const metaPath = join(sessionDir, "desktop-session.json");
         const tmpMetaPath = join(
           sessionDir,
@@ -507,6 +672,7 @@ export function createDesktopCaptureSupervisor(
             title,
             platform: deps.platform,
             startedAtMs,
+            ownerPid: process.pid,
           };
           const serializedMeta = JSON.stringify(meta);
           try {
@@ -612,7 +778,7 @@ export function createDesktopCaptureSupervisor(
                 });
                 if (failed.ok) state = failed.value;
                 if (stoppingSessionId !== sessionId) {
-                  liveSessionIds.delete(sessionId);
+                  releaseLiveSession(sessionId);
                 }
                 if (handleToAbort !== undefined) {
                   void handleToAbort.killAbruptly().catch(() => undefined);
@@ -680,7 +846,7 @@ export function createDesktopCaptureSupervisor(
           if (state.status === "Starting" && state.sessionId === sessionId) {
             state = previousState;
           }
-          liveSessionIds.delete(sessionId);
+          releaseLiveSession(sessionId);
         }
       }
     },
@@ -805,7 +971,7 @@ export function createDesktopCaptureSupervisor(
         if (stoppingSessionId === recordingSnapshot.sessionId) {
           stoppingSessionId = undefined;
         }
-        liveSessionIds.delete(recordingSnapshot.sessionId);
+        releaseLiveSession(recordingSnapshot.sessionId);
       }
     },
 
@@ -823,7 +989,7 @@ export function createDesktopCaptureSupervisor(
         }
       } finally {
         if (crashedSessionId !== undefined) {
-          liveSessionIds.delete(crashedSessionId);
+          releaseLiveSession(crashedSessionId);
         }
       }
     },
@@ -852,12 +1018,13 @@ export function createDesktopCaptureSupervisor(
         return err(storageError);
       }
 
+      const scanRootKey = canonicalScopePath(deps.stagingRootDir);
       const pendingEntries: Array<{
         readonly entryName: string;
         readonly sessionDir: string;
       }> = [];
       for (const entryName of entries) {
-        if (isSessionProtectedFromRecovery(entryName)) {
+        if (isSessionProtectedFromRecovery(entryName, scanRootKey)) {
           continue;
         }
         const sessionDir = join(deps.stagingRootDir, entryName);
@@ -868,7 +1035,14 @@ export function createDesktopCaptureSupervisor(
           continue;
         }
         if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
-        if (isSessionProtectedFromRecovery(entryName)) {
+        if (isSessionProtectedFromRecovery(entryName, scanRootKey)) {
+          continue;
+        }
+        const preScanMeta = await readDesktopSessionMetaSafe(sessionDir);
+        if (isOwnedByLiveExternalProcess(preScanMeta)) {
+          continue;
+        }
+        if (isSessionProtectedFromRecovery(entryName, scanRootKey)) {
           continue;
         }
         pendingEntries.push({ entryName, sessionDir });
@@ -897,10 +1071,16 @@ export function createDesktopCaptureSupervisor(
       const failedSessions: FailedRecoverySession[] = [];
 
       for (const { entryName, sessionDir } of pendingEntries) {
-        if (isSessionProtectedFromRecovery(entryName)) {
+        const currentRootKey = canonicalScopePath(deps.stagingRootDir);
+        if (isSessionProtectedFromRecovery(entryName, currentRootKey)) {
           continue;
         }
         recoveringSessionIds.add(entryName);
+        addSharedSession(
+          sharedRecoveringSessionsByRoot,
+          currentRootKey,
+          entryName,
+        );
         try {
           let currentStat: Awaited<ReturnType<typeof lstat>>;
           try {
@@ -922,15 +1102,9 @@ export function createDesktopCaptureSupervisor(
             continue;
           }
 
-          let meta: DesktopSessionMeta | undefined;
-          try {
-            const metaRaw = await readFile(
-              join(sessionDir, "desktop-session.json"),
-              "utf8",
-            );
-            meta = parseDesktopSessionMeta(metaRaw);
-          } catch {
-            meta = undefined;
+          const meta = await readDesktopSessionMetaSafe(sessionDir);
+          if (isOwnedByLiveExternalProcess(meta)) {
+            continue;
           }
 
           const recoveredRes = await runnerRes.value.recover(sessionDir);
@@ -962,6 +1136,11 @@ export function createDesktopCaptureSupervisor(
           await rm(sessionDir, { recursive: true, force: true });
         } finally {
           recoveringSessionIds.delete(entryName);
+          removeSharedSession(
+            sharedRecoveringSessionsByRoot,
+            currentRootKey,
+            entryName,
+          );
         }
       }
 
