@@ -74,6 +74,27 @@
         }
       },
       {
+        "name": "SyncOp",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "SyncOp"
+        }
+      },
+      {
+        "name": "SyncOpJson",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "serializeSyncOp"
+        }
+      },
+      {
+        "name": "SyncOpResult",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "parseSyncOpJson"
+        }
+      },
+      {
         "name": "VaultArchive",
         "link": {
           "path": "packages/core/src/export/archive.ts",
@@ -86,19 +107,16 @@
           "path": "packages/core/src/export/archive.ts",
           "symbol": "serializeVaultArchive"
         }
+      },
+      {
+        "name": "VaultArchiveResult",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "parseVaultArchive"
+        }
       }
     ],
     "arrows": [
-      {
-        "name": "mergeSyncLogStates",
-        "from": "SyncLogState",
-        "to": "SyncLogState",
-        "link": {
-          "path": "packages/core/src/sync/log.ts",
-          "symbol": "mergeSyncLogStates"
-        },
-        "effects": []
-      },
       {
         "name": "materializeVaultState",
         "from": "SyncLogState",
@@ -106,6 +124,26 @@
         "link": {
           "path": "packages/core/src/sync/log.ts",
           "symbol": "materializeVaultState"
+        },
+        "effects": []
+      },
+      {
+        "name": "serializeSyncOp",
+        "from": "SyncOp",
+        "to": "SyncOpJson",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "serializeSyncOp"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseSyncOpJson",
+        "from": "SyncOpJson",
+        "to": "SyncOpResult",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "parseSyncOpJson"
         },
         "effects": []
       },
@@ -118,15 +156,29 @@
           "symbol": "serializeVaultArchive"
         },
         "effects": []
+      },
+      {
+        "name": "parseVaultArchive",
+        "from": "VaultArchiveJson",
+        "to": "VaultArchiveResult",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "parseVaultArchive"
+        },
+        "effects": []
       }
     ],
     "composites": [
       {
-        "arrows": ["materializeVaultState", "mergeSyncLogStates"],
+        "arrows": ["parseSyncOpJson", "serializeSyncOp"],
+        "op": "o"
+      },
+      {
+        "arrows": ["parseVaultArchive", "serializeVaultArchive"],
         "op": "o"
       }
     ],
-    "equality": "structural equality of materialized recordings, tombstones, tags, tracks and canonical archive JSON across 60 shuffled, duplicated and chunked permutations",
+    "equality": "structural equality of MaterializedVaultState across 60 shuffled, duplicated and chunked permutations in packages/core/tests/sync.test.ts, plus canonical archive JSON round-trip and re-export equality in packages/core/tests/export.test.ts and packages/runtime/tests/export-restore.test.ts",
     "laws": [
       {
         "law": "id-left",
@@ -141,7 +193,7 @@
       {
         "law": "assoc",
         "status": "witnessed",
-        "witness": "control:sync-convergence"
+        "witness": "control:vault-export-restore"
       }
     ],
     "typedWitness": "tests/proof-types.ts"
