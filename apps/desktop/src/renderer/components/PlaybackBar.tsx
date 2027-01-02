@@ -46,6 +46,17 @@ function pauseAudioElement(el: HTMLAudioElement): void {
   }
 }
 
+function isTrackAtOrPastEnd(
+  el: HTMLAudioElement,
+  positionSec: number,
+): boolean {
+  return (
+    Number.isFinite(el.duration) &&
+    el.duration > 0 &&
+    positionSec >= el.duration - 0.001
+  );
+}
+
 function labelForTrack(role: TrackRole): string {
   switch (role) {
     case "local_mic":
@@ -87,6 +98,8 @@ export function PlaybackBar({
   const lastReportedTimeMsRef = useRef<number | undefined>(undefined);
   const safeDuration = Math.max(0, durationMs);
   const safeCurrent = Math.min(safeDuration, Math.max(0, currentTimeMs));
+  const safeCurrentRef = useRef(safeCurrent);
+  safeCurrentRef.current = safeCurrent;
   const tracksKey = tracks
     .map((track) => `${track.trackRole}:${track.blobId}`)
     .join("|");
@@ -105,6 +118,8 @@ export function PlaybackBar({
       onSeek(nextMs);
     }
   };
+  const reportTimeMsRef = useRef(reportTimeMs);
+  reportTimeMsRef.current = reportTimeMs;
 
   useEffect(() => {
     if (seekRequest !== undefined) {
@@ -156,12 +171,61 @@ export function PlaybackBar({
   }, [mutedRoles, playbackRate, tracksKey]);
 
   useEffect(() => {
-    endedRolesRef.current.clear();
-    for (const el of audioRefs.current.values()) {
-      if (isPlaying) {
-        playAudioElement(el);
-      } else {
+    const entries = Array.from(audioRefs.current.entries());
+    if (!isPlaying) {
+      for (const [, el] of entries) {
         pauseAudioElement(el);
+      }
+      return;
+    }
+    if (entries.length === 0) {
+      return;
+    }
+    const targetSec = safeCurrentRef.current / 1_000;
+    const isTrackDoneAtPosition = (
+      role: TrackRole,
+      el: HTMLAudioElement,
+    ): boolean => {
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        return isTrackAtOrPastEnd(el, targetSec);
+      }
+      return endedRolesRef.current.has(role) || el.ended;
+    };
+    const allFinished = entries.every(([role, el]) =>
+      isTrackDoneAtPosition(role, el),
+    );
+    if (allFinished) {
+      endedRolesRef.current.clear();
+      for (const [, el] of entries) {
+        try {
+          el.currentTime = 0;
+        } catch {
+          void 0;
+        }
+      }
+      reportTimeMsRef.current(0);
+      for (const [, el] of entries) {
+        playAudioElement(el);
+      }
+      return;
+    }
+    for (const [role, el] of entries) {
+      if (isTrackDoneAtPosition(role, el)) {
+        endedRolesRef.current.add(role);
+        pauseAudioElement(el);
+      } else {
+        endedRolesRef.current.delete(role);
+        if (
+          !Number.isFinite(el.currentTime) ||
+          Math.abs(el.currentTime - targetSec) > 0.002
+        ) {
+          try {
+            el.currentTime = targetSec;
+          } catch {
+            void 0;
+          }
+        }
+        playAudioElement(el);
       }
     }
   }, [isPlaying, tracksKey]);
