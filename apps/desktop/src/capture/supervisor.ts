@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -7,6 +8,7 @@ import {
   rm,
   rmdir,
   unlink,
+  type FileHandle,
 } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -97,6 +99,36 @@ function readNodeErrorCode(cause: unknown): string | undefined {
   if (!isRecord(cause)) return undefined;
   const code = cause["code"];
   return typeof code === "string" ? code : undefined;
+}
+
+type MetaRollbackUnlinkOutcome = "unlinked" | "mismatch" | "ebusy" | "failed";
+
+async function unlinkMetaIfSameFile(
+  metaPath: string,
+  openedStat: BigIntStats,
+): Promise<MetaRollbackUnlinkOutcome> {
+  const currentStat = await lstat(metaPath, { bigint: true }).catch(
+    () => undefined,
+  );
+  if (
+    currentStat === undefined ||
+    currentStat.isSymbolicLink() ||
+    !currentStat.isFile() ||
+    currentStat.dev !== openedStat.dev ||
+    currentStat.ino !== openedStat.ino
+  ) {
+    return "mismatch";
+  }
+  try {
+    await unlink(metaPath);
+    return "unlinked";
+  } catch (unlinkCause) {
+    const code = readNodeErrorCode(unlinkCause);
+    if (code === "EBUSY" || code === "EPERM") {
+      return "ebusy";
+    }
+    return "failed";
+  }
 }
 
 function supervisorErrorMessage(error: CaptureSupervisorError): string {
@@ -491,7 +523,6 @@ export function createDesktopCaptureSupervisor(
 
         const metaPath = join(sessionDir, "desktop-session.json");
         let createdSessionDir = false;
-        let createdMetaFile = false;
         try {
           await mkdir(sessionDir, { mode: 0o700 });
           createdSessionDir = true;
@@ -502,25 +533,40 @@ export function createDesktopCaptureSupervisor(
             startedAtMs,
           };
           const serializedMeta = JSON.stringify(meta);
-          const metaHandle = await open(metaPath, "wx", 0o600);
-          createdMetaFile = true;
-          let writeFailed = false;
+          let metaHandle: FileHandle | undefined;
+          let metaHandleClosed = false;
+          let openedMetaStat: BigIntStats | undefined;
           try {
+            metaHandle = await open(metaPath, "wx", 0o600);
+            openedMetaStat = await metaHandle.stat({ bigint: true });
             await metaHandle.writeFile(serializedMeta, "utf8");
-          } catch (writeCause) {
-            writeFailed = true;
-            throw writeCause;
+            metaHandleClosed = true;
+            await metaHandle.close();
+          } catch (metaCause) {
+            if (openedMetaStat !== undefined) {
+              const outcome = await unlinkMetaIfSameFile(
+                metaPath,
+                openedMetaStat,
+              );
+              if (
+                outcome === "ebusy" &&
+                deps.platform === "win32" &&
+                metaHandle !== undefined &&
+                !metaHandleClosed
+              ) {
+                metaHandleClosed = true;
+                await metaHandle.close().catch(() => undefined);
+                await unlinkMetaIfSameFile(metaPath, openedMetaStat);
+              }
+            }
+            throw metaCause;
           } finally {
-            if (writeFailed) {
+            if (metaHandle !== undefined && !metaHandleClosed) {
+              metaHandleClosed = true;
               await metaHandle.close().catch(() => undefined);
-            } else {
-              await metaHandle.close();
             }
           }
         } catch (cause) {
-          if (createdMetaFile) {
-            await unlink(metaPath).catch(() => undefined);
-          }
           if (createdSessionDir) {
             await rmdir(sessionDir).catch(() => undefined);
           }
