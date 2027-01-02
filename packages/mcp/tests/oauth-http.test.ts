@@ -1665,3 +1665,138 @@ test("close aborts an SSE reply after the stream returns its result", async () =
     await server.stop(true);
   }
 });
+
+async function holdRefresh() {
+  const credentialStore = createInMemoryCredentialStore();
+  const client = createOAuth21Client({ credentialStore, timeoutMs: 10000 });
+  const resource = "https://calendar.example.test/mcp";
+  const serverId = "calendar";
+  await credentialStore.setToken(serverId, {
+    accessToken: "expired",
+    tokenType: "Bearer",
+    refreshToken: "fixture",
+    expiresAtMs: 0,
+    resource,
+  });
+  const refresh = holdRequest();
+  let requests = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      requests++;
+      await request.text();
+      await refresh.wait(request);
+      return Response.json({ access_token: "fresh", expires_in: 3600 });
+    },
+  });
+  return {
+    server,
+    client,
+    refresh,
+    input: {
+      serverId,
+      clientId: "desktop",
+      tokenEndpoint: server.url.href,
+      resource,
+    },
+    get requests() {
+      return requests;
+    },
+  };
+}
+
+test("the shared refresh continues when the first caller aborts", async () => {
+  const fixture = await holdRefresh();
+  const { client, input, refresh, server } = fixture;
+  const first = new AbortController();
+  try {
+    const cancelled = client.getValidAccessToken({
+      ...input,
+      signal: first.signal,
+    });
+    const remaining = client.getValidAccessToken(input);
+    await refresh.started;
+    first.abort();
+    const result = await Promise.race([cancelled, refresh.done]);
+    refresh.release();
+    expect(await remaining).toMatchObject({
+      ok: true,
+      value: { accessToken: "fresh" },
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      error: { kind: "request-aborted" },
+    });
+    expect(refresh.aborted).toBe(false);
+    expect(fixture.requests).toBe(1);
+    expect(getEventListeners(first.signal, "abort")).toHaveLength(0);
+  } finally {
+    refresh.release();
+    await server.stop(true);
+  }
+});
+
+test("the shared refresh stops when the last caller aborts", async () => {
+  const fixture = await holdRefresh();
+  const { client, input, refresh, server } = fixture;
+  const first = new AbortController();
+  const second = new AbortController();
+  try {
+    const original = client.getValidAccessToken({
+      ...input,
+      signal: first.signal,
+    });
+    const joined = client.getValidAccessToken({
+      ...input,
+      signal: second.signal,
+    });
+    await refresh.started;
+    second.abort();
+    const aborted = { ok: false, error: { kind: "request-aborted" } };
+    expect(await Promise.race([joined, refresh.done])).toMatchObject(aborted);
+    expect(refresh.aborted).toBe(false);
+    first.abort();
+    expect(await original).toMatchObject(aborted);
+    await refresh.done;
+    expect(refresh.aborted).toBe(true);
+    expect(fixture.requests).toBe(1);
+    await server.stop(false);
+    expect(server.pendingRequests).toBe(0);
+    expect(getEventListeners(first.signal, "abort")).toHaveLength(0);
+    expect(getEventListeners(second.signal, "abort")).toHaveLength(0);
+  } finally {
+    refresh.release();
+    await server.stop(true);
+  }
+});
+
+test("a late caller can join a shared refresh and keep it active", async () => {
+  const fixture = await holdRefresh();
+  const { client, input, refresh, server } = fixture;
+  const first = new AbortController();
+  const late = new AbortController();
+  try {
+    const original = client.refreshAccessToken({
+      ...input,
+      signal: first.signal,
+    });
+    await refresh.started;
+    const joined = client.refreshAccessToken({ ...input, signal: late.signal });
+    first.abort();
+    expect(await original).toMatchObject({
+      ok: false,
+      error: { kind: "request-aborted" },
+    });
+    refresh.release();
+    expect(await joined).toMatchObject({
+      ok: true,
+      value: { accessToken: "fresh" },
+    });
+    expect(fixture.requests).toBe(1);
+    expect(getEventListeners(late.signal, "abort")).toHaveLength(0);
+  } finally {
+    refresh.release();
+    await server.stop(true);
+  }
+});

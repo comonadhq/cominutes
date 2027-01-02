@@ -94,6 +94,7 @@ export type OAuthClientError =
   | { readonly kind: "oauth-token-expired"; readonly serverId: string }
   | { readonly kind: "oauth-token-missing"; readonly serverId: string }
   | { readonly kind: "response-too-large"; readonly message: string }
+  | { readonly kind: "request-aborted"; readonly message: string }
   | { readonly kind: "request-timeout"; readonly message: string };
 
 function base64UrlEncode(bytes: Uint8Array): string {
@@ -602,10 +603,18 @@ export function createOAuth21Client(
     options.expirySkewMs ?? DEFAULT_EXPIRY_SKEW_MS,
   );
 
-  const inFlightRefreshes = new Map<
-    string,
-    Promise<Result<ExternalMcpOAuthTokenSet, OAuthClientError>>
-  >();
+  type RefreshResult = Result<ExternalMcpOAuthTokenSet, OAuthClientError>;
+  type RefreshFlight = {
+    readonly controller: AbortController;
+    readonly result: Promise<RefreshResult>;
+    waiters: number;
+  };
+  const inFlightRefreshes = new Map<string, RefreshFlight>();
+  const aborted = () =>
+    err<OAuthClientError>({
+      kind: "request-aborted",
+      message: "OAuth token request aborted",
+    });
   const consumedStates = new Map<string, number>();
 
   function validAt(token: ExternalMcpOAuthTokenSet, timeMs: number): boolean {
@@ -824,25 +833,50 @@ export function createOAuth21Client(
       if (input.serverId.trim().length === 0) {
         return err({ kind: "invalid-input", field: "serverId" });
       }
-      const existingFlight = inFlightRefreshes.get(key);
-      if (existingFlight !== undefined) {
-        return existingFlight;
+      const { signal } = input;
+      if (signal?.aborted) return aborted();
+
+      let flight = inFlightRefreshes.get(key);
+      if (flight === undefined) {
+        const controller = new AbortController();
+        const result = runRefreshOnce({
+          ...input,
+          signal: controller.signal,
+        }).finally(() => {
+          if (inFlightRefreshes.get(key)?.controller === controller)
+            inFlightRefreshes.delete(key);
+        });
+        flight = { controller, result, waiters: 0 };
+        inFlightRefreshes.set(key, flight);
       }
-      const flight = runRefreshOnce(input).finally(() => {
-        if (inFlightRefreshes.get(key) === flight) {
+
+      flight.waiters++;
+      const cancelled = Promise.withResolvers<RefreshResult>();
+      const onAbort = () => cancelled.resolve(aborted());
+      try {
+        if (signal === undefined) return await flight.result;
+        signal.addEventListener("abort", onAbort, { once: true });
+        const result = await Promise.race([flight.result, cancelled.promise]);
+        return signal.aborted ? aborted() : result;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        flight.waiters--;
+        if (flight.waiters === 0 && inFlightRefreshes.get(key) === flight) {
           inFlightRefreshes.delete(key);
+          flight.controller.abort();
         }
-      });
-      inFlightRefreshes.set(key, flight);
-      return flight;
+      }
     },
 
     async getValidAccessToken(input) {
+      if (input.signal?.aborted) return aborted();
       const stored = await boundToken(input.serverId, input.resource);
+      if (input.signal?.aborted) return aborted();
       if (!stored.ok || validAt(stored.value, nowMs() + expirySkewMs))
         return stored;
       if (stored.value.refreshToken?.trim()) {
         const refreshed = await this.refreshAccessToken(input);
+        if (input.signal?.aborted) return aborted();
         if (refreshed.ok && validAt(refreshed.value, nowMs())) return refreshed;
       }
       return err({ kind: "oauth-token-expired", serverId: input.serverId });
