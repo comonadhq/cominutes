@@ -24,6 +24,10 @@
       "obligation": "WEB-SITE-1"
     },
     {
+      "path": "tooling/check-binaries.test.ts",
+      "obligation": "WEB-SITE-1"
+    },
+    {
       "path": "tooling/check-binaries.ts",
       "obligation": "WEB-SITE-1"
     },
