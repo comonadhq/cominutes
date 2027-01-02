@@ -196,16 +196,20 @@ export function createMobileCaptureSupervisor(deps: Dependencies) {
       return { ok: false, error: "invalid-transition" };
     session.encoderPhase = "stopping";
     const { release } = session;
+    const complete = (finalChunk?: MobileAudioChunk) => {
+      if (session.encoderPhase !== "stopping") return;
+      session.encoderPhase = "stopped";
+      if (finalChunk) enqueue(session, snapshot(finalChunk));
+    };
+    let encoderFailed = false;
     try {
-      const final = await session.handle.stop();
-      session.encoderPhase = "stopped";
-      if (final) enqueue(session, snapshot(final));
+      await session.handle.stop(complete);
     } catch {
-      session.encoderPhase = "stopped";
-      await session.pending;
-      return fail(release, "encoder");
+      encoderFailed = true;
     }
+    session.encoderPhase = "stopped";
     const pending = await session.pending;
+    if (encoderFailed) return fail(release, "encoder");
     if (!pending.ok) return fail(release, pending.error);
     try {
       const files = await storage.listFiles(current.meta.sessionId);

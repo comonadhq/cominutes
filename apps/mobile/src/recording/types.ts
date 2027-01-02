@@ -84,6 +84,6 @@ export interface BackgroundEncoder {
     meta: MobileSessionMeta,
     onChunk: (chunk: MobileAudioChunk) => Promise<CaptureResult<void>>,
   ): Promise<{
-    stop(): Promise<MobileAudioChunk | undefined>;
+    stop(complete: (finalChunk?: MobileAudioChunk) => void): Promise<void>;
   }>;
 }

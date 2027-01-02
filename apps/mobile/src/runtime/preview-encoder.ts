@@ -55,16 +55,20 @@ export function createPreviewEncoder(): BackgroundEncoder {
       if (frames === 0) throw Error("interval below one frame");
       let sequence = 0;
       const started = Date.now();
+      let stopped = false;
       const timer = setInterval(() => {
-        void emit(silence(++sequence, frames));
+        if (!stopped) void emit(silence(++sequence, frames));
       }, frames * 20);
       return {
-        async stop() {
+        async stop(complete) {
+          stopped = true;
           clearInterval(timer);
           const remaining =
             Math.ceil((Date.now() - started) / 20) - sequence * frames;
-          if (sequence > 0 && remaining <= 0) return undefined;
-          return silence(++sequence, Math.max(1, Math.min(remaining, frames)));
+          if (sequence > 0 && remaining <= 0) return complete();
+          complete(
+            silence(++sequence, Math.max(1, Math.min(remaining, frames))),
+          );
         },
       };
     },

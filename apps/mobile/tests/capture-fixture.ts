@@ -70,8 +70,9 @@ export function fixtureAt(root: string) {
     async start(_meta, flush) {
       emit = flush;
       return {
-        async stop() {
-          return tail;
+        async stop(complete) {
+          complete(tail);
+          tail = undefined;
         },
       };
     },
