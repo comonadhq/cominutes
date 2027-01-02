@@ -2,21 +2,9 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { err, ok, type Result } from "@cominutes/core";
+import { CLOUD_PROVIDER_IDS, type CloudProviderId } from "../shared-constants";
 
-export const CLOUD_PROVIDER_IDS = [
-  "cloud:openai",
-  "cloud:anthropic",
-  "cloud:xai",
-  "cloud:google",
-  "cloud:openrouter",
-  "cloud:vercel-ai-gateway",
-  "cloud:openai-compatible",
-  "cloud:openai-stt",
-  "cloud:deepgram",
-  "cloud:groq",
-] as const;
-
-export type CloudProviderId = (typeof CLOUD_PROVIDER_IDS)[number];
+export { CLOUD_PROVIDER_IDS, type CloudProviderId };
 
 const CLOUD_PROVIDER_SET: ReadonlySet<string> = new Set(CLOUD_PROVIDER_IDS);
 const sharedPathLockTails = new Map<string, Promise<void>>();

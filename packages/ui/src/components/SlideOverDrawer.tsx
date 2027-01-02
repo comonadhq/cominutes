@@ -112,6 +112,8 @@ export function SlideOverDrawer({
 
         <DrawerContent
           data-side={side}
+          aria-label={title}
+          {...{ [AGENT_RISK_ATTR]: "safe" }}
           style={{
             backgroundColor: palette.surface,
             color: palette.textPrimary,

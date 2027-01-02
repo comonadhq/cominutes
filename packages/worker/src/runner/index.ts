@@ -345,13 +345,15 @@ function executeScopedStage(
             errorKind: historyRes.error.kind,
           });
         }
+        const latestRevision =
+          historyRes.value[historyRes.value.length - 1]?.revision ?? 0;
         const res = yield* generateMinutes({
           recordingId: job.recordingId,
           policy: job.policy,
           segments: input.segments,
           scratchpadNotes: input.scratchpadNotes,
           priorRevisions: historyRes.value,
-          expectedRevision: job.nextArtefactRevision,
+          expectedRevision: latestRevision + 1,
           preferredProviderId: lease.boundProviderId,
           allowedProviderIds,
           isOwnerDevice: worker.isOwnerDevice,

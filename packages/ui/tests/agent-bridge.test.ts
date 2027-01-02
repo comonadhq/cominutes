@@ -6,11 +6,13 @@ import {
 } from "@cominutes/contracts";
 import {
   ActionButton,
+  AgentBridgeProvider,
   CommandPalette,
   PrivacyPolicyPill,
   TranscriptStream,
   classifyGuardedAction,
   createAgentBridge,
+  useAgentBridge,
   type AgentGuardRequest,
   type CommandPaletteEntry,
   type TranscriptLine,
@@ -656,6 +658,45 @@ describe("AgentBridge snapshot, act, query and confirmation gate [control:agent-
       });
       expect(safeAttempt.ok).toBe(true);
       expect(copied).toBe(1);
+    });
+  });
+
+  test("AgentBridgeProvider provides bridge context and guards confirm-privacy risk", async () => {
+    await withDomEnv(async (dom) => {
+      const provided = createAgentBridge();
+      let seenInTree: ReturnType<typeof useAgentBridge>;
+      let confirmedClicks = 0;
+
+      function Consumer() {
+        seenInTree = useAgentBridge();
+        return createElement(
+          ActionButton,
+          {
+            risk: "confirm-privacy",
+            confirmMessage: "Confirm privacy policy relaxation",
+            onClick: () => {
+              confirmedClicks += 1;
+            },
+          },
+          "Allow Cloud Text",
+        );
+      }
+
+      await dom.render(
+        createElement(
+          AgentBridgeProvider,
+          { bridge: provided },
+          createElement(Consumer),
+        ),
+      );
+
+      expect(seenInTree).toBe(provided);
+      const blockedRes = await provided.act({
+        steps: [{ ref: "Allow Cloud Text", action: "press" }],
+      });
+      expect(blockedRes.ok).toBe(false);
+      expect(confirmedClicks).toBe(0);
+      expect(provided.blockedEvents()[0]?.kind).toBe("policy-lowering");
     });
   });
 });

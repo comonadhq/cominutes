@@ -1057,4 +1057,294 @@ describe("CoMinutes UI domain components [control:ui-domain-components]", () => 
         "Explicit plaintext Mode 2 copy so remote AI clients can read derived text while the Vault Hub sleeps.",
     });
   });
+
+  test("TranscriptStream highlights half-open [startMs, endMs) intervals for non-final words and [startMs, endMs] for the final word", async () => {
+    await withDomEnv(async (dom) => {
+      const renderAndReadActive = async (
+        lines: readonly TranscriptLine[],
+        currentTimeMs: number,
+      ): Promise<string[]> => {
+        await dom.render(
+          createElement(TranscriptStream, {
+            lines,
+            currentTimeMs,
+            heightPx: 240,
+            estimatedRowHeightPx: 64,
+            overscan: 2,
+            onSeek: () => undefined,
+          }),
+        );
+        const grid = dom.container.querySelector('[role="grid"]');
+        if (grid !== null) {
+          Object.defineProperty(grid, "clientHeight", {
+            configurable: true,
+            value: 240,
+          });
+          await dom.flush(() => {
+            grid.dispatchEvent(new dom.window.Event("scroll"));
+          });
+        }
+        return Array.from(
+          dom.container.querySelectorAll('[data-active-word="true"]'),
+        ).map((el) => (el.textContent ?? "").trim());
+      };
+
+      const sharedBoundaryLines: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-shared",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 2_000,
+          text: "now here",
+          words: [
+            { text: "now", startMs: 1_000, endMs: 1_500 },
+            { text: "here", startMs: 1_500, endMs: 2_000 },
+          ],
+        },
+      ];
+
+      expect(await renderAndReadActive(sharedBoundaryLines, 1_499)).toEqual([
+        "now",
+      ]);
+      expect(await renderAndReadActive(sharedBoundaryLines, 1_500)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(sharedBoundaryLines, 1_501)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(sharedBoundaryLines, 2_000)).toEqual([
+        "here",
+      ]);
+
+      const zeroDurationLines: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-zero",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 1_500,
+          text: "a b c",
+          words: [
+            { text: "a", startMs: 1_000, endMs: 1_000 },
+            { text: "b", startMs: 1_000, endMs: 1_000 },
+            { text: "c", startMs: 1_200, endMs: 1_500 },
+          ],
+        },
+      ];
+
+      expect(await renderAndReadActive(zeroDurationLines, 1_000)).toEqual([
+        "b",
+      ]);
+    });
+  });
+
+  test("TranscriptStream resolves cross-row shared word boundaries without dual-highlighting consecutive segments", async () => {
+    await withDomEnv(async (dom) => {
+      const renderAndReadActive = async (
+        lines: readonly TranscriptLine[],
+        currentTimeMs: number,
+      ): Promise<string[]> => {
+        await dom.render(
+          createElement(TranscriptStream, {
+            lines,
+            currentTimeMs,
+            heightPx: 320,
+            estimatedRowHeightPx: 64,
+            overscan: 4,
+            onSeek: () => undefined,
+          }),
+        );
+        const grid = dom.container.querySelector('[role="grid"]');
+        if (grid !== null) {
+          Object.defineProperty(grid, "clientHeight", {
+            configurable: true,
+            value: 320,
+          });
+          await dom.flush(() => {
+            grid.dispatchEvent(new dom.window.Event("scroll"));
+          });
+        }
+        return Array.from(
+          dom.container.querySelectorAll('[data-active-word="true"]'),
+        ).map((el) => (el.textContent ?? "").trim());
+      };
+
+      const consecutiveSameTrack: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-row-1",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 1_500,
+          text: "now",
+          words: [{ text: "now", startMs: 1_000, endMs: 1_500 }],
+        },
+        {
+          segmentId: "seg-row-2",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_500,
+          endMs: 2_000,
+          text: "here",
+          words: [{ text: "here", startMs: 1_500, endMs: 2_000 }],
+        },
+      ];
+
+      expect(await renderAndReadActive(consecutiveSameTrack, 1_499)).toEqual([
+        "now",
+      ]);
+      expect(await renderAndReadActive(consecutiveSameTrack, 1_500)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(consecutiveSameTrack, 1_501)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(consecutiveSameTrack, 2_000)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(consecutiveSameTrack, 2_001)).toEqual(
+        [],
+      );
+
+      const consecutiveCrossTrack: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-cross-1",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 1_500,
+          text: "now",
+          words: [{ text: "now", startMs: 1_000, endMs: 1_500 }],
+        },
+        {
+          segmentId: "seg-cross-2",
+          trackRole: "system_audio",
+          speakerLabel: "Alex",
+          startMs: 1_500,
+          endMs: 2_000,
+          text: "here",
+          words: [{ text: "here", startMs: 1_500, endMs: 2_000 }],
+        },
+      ];
+
+      expect(await renderAndReadActive(consecutiveCrossTrack, 1_499)).toEqual([
+        "now",
+      ]);
+      expect(await renderAndReadActive(consecutiveCrossTrack, 1_500)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(consecutiveCrossTrack, 1_501)).toEqual([
+        "here",
+      ]);
+      expect(await renderAndReadActive(consecutiveCrossTrack, 2_000)).toEqual([
+        "here",
+      ]);
+
+      const separatedRows: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-gap-1",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 1_500,
+          text: "now",
+          words: [{ text: "now", startMs: 1_000, endMs: 1_500 }],
+        },
+        {
+          segmentId: "seg-gap-2",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_600,
+          endMs: 2_000,
+          text: "here",
+          words: [{ text: "here", startMs: 1_600, endMs: 2_000 }],
+        },
+      ];
+
+      expect(await renderAndReadActive(separatedRows, 1_500)).toEqual(["now"]);
+      expect(await renderAndReadActive(separatedRows, 1_501)).toEqual([]);
+      expect(await renderAndReadActive(separatedRows, 1_600)).toEqual(["here"]);
+
+      const wordlessNextRow: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-wl-1",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 1_500,
+          text: "now",
+          words: [{ text: "now", startMs: 1_000, endMs: 1_500 }],
+        },
+        {
+          segmentId: "seg-wl-2",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_500,
+          endMs: 1_800,
+          text: "interlude",
+        },
+        {
+          segmentId: "seg-wl-3",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_800,
+          endMs: 2_000,
+          text: "here",
+          words: [{ text: "here", startMs: 1_800, endMs: 2_000 }],
+        },
+      ];
+
+      expect(await renderAndReadActive(wordlessNextRow, 1_499)).toEqual([
+        "now",
+      ]);
+      expect(await renderAndReadActive(wordlessNextRow, 1_500)).toEqual([]);
+      expect(await renderAndReadActive(wordlessNextRow, 1_800)).toEqual([
+        "here",
+      ]);
+
+      const multiTrackSimultaneous: readonly TranscriptLine[] = [
+        {
+          segmentId: "seg-mt-1",
+          trackRole: "system_audio",
+          speakerLabel: "Alex",
+          startMs: 0,
+          endMs: 10_000,
+          text: "Long explanation",
+          words: [
+            { text: "Long", startMs: 0, endMs: 5_000 },
+            { text: "explanation", startMs: 5_000, endMs: 10_000 },
+          ],
+        },
+        {
+          segmentId: "seg-mt-2",
+          trackRole: "local_mic",
+          speakerLabel: "Owner",
+          startMs: 1_000,
+          endMs: 2_000,
+          text: "Right",
+          words: [{ text: "Right", startMs: 1_000, endMs: 2_000 }],
+        },
+        {
+          segmentId: "seg-mt-3",
+          trackRole: "system_audio",
+          speakerLabel: "Alex",
+          startMs: 10_000,
+          endMs: 12_000,
+          text: "Next",
+          words: [{ text: "Next", startMs: 10_000, endMs: 12_000 }],
+        },
+      ];
+
+      expect(await renderAndReadActive(multiTrackSimultaneous, 6_000)).toEqual([
+        "explanation",
+      ]);
+      expect(await renderAndReadActive(multiTrackSimultaneous, 9_999)).toEqual([
+        "explanation",
+      ]);
+      expect(await renderAndReadActive(multiTrackSimultaneous, 10_000)).toEqual(
+        ["Next"],
+      );
+    });
+  });
 });

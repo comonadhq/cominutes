@@ -424,7 +424,41 @@ export interface QueueCoordinator {
   readonly getArtifact: (
     jobId: string,
   ) => Promise<Result<WorkerJobArtifact | undefined, QueueCoordinatorError>>;
+  readonly getJobInputModelId: (
+    jobId: string,
+  ) => Promise<Result<string | undefined, QueueCoordinatorError>>;
   readonly getState: () => Promise<Result<QueueState, QueueCoordinatorError>>;
+}
+
+export function parseStageInputModelId(
+  rawJson: string,
+): Result<string | undefined, QueueCoordinatorError> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return err({
+      kind: "corrupt-queue-row",
+      message: "Corrupt input_payload_json in queue_jobs",
+    });
+  }
+  if (!isPlainRecord(parsed)) {
+    return err({
+      kind: "corrupt-queue-row",
+      message: "Corrupt input_payload_json in queue_jobs",
+    });
+  }
+  const modelId = parsed["modelId"];
+  if (modelId === undefined) {
+    return ok(undefined);
+  }
+  if (typeof modelId !== "string") {
+    return err({
+      kind: "corrupt-queue-row",
+      message: "Corrupt modelId in input_payload_json",
+    });
+  }
+  return ok(modelId);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1250,10 +1284,7 @@ export function validateStageArtifactForCommit(
         authoritativeMinutesHistory[authoritativeMinutesHistory.length - 1]
           ?.revision ?? 0;
       const expectedRevision = latestRevision + 1;
-      if (
-        artifact.artefact.revision !== expectedRevision ||
-        artifact.artefact.revision !== job.nextArtefactRevision
-      ) {
+      if (artifact.artefact.revision !== expectedRevision) {
         return err({
           kind: "revision-mismatch",
           jobId: job.jobId,
@@ -1268,6 +1299,38 @@ export function validateStageArtifactForCommit(
       return exhaustive;
     }
   }
+}
+
+export function nextMinutesRevisionFromHistory(
+  history: readonly MinutesArtefact[],
+): number {
+  const latest = history[history.length - 1]?.revision ?? 0;
+  return latest + 1;
+}
+
+export function withQueueJobRevision(
+  state: QueueState,
+  jobId: string,
+  nextArtefactRevision: number,
+): QueueState {
+  const existing = getQueueJob(state, jobId);
+  if (
+    existing === undefined ||
+    existing.nextArtefactRevision === nextArtefactRevision
+  ) {
+    return state;
+  }
+  const jobs: Record<string, QueueJob> = Object.create(null);
+  for (const key of Object.keys(state.jobs)) {
+    const value = state.jobs[key];
+    if (value !== undefined) {
+      jobs[key] = key === jobId ? { ...value, nextArtefactRevision } : value;
+    }
+  }
+  return {
+    ...state,
+    jobs,
+  };
 }
 
 export function createInMemoryQueueCoordinator(
@@ -1309,7 +1372,24 @@ export function createInMemoryQueueCoordinator(
         return res;
       }
       state = res.value.state;
-      return ok(res.value.lease);
+      const lease = res.value.lease;
+      if (lease !== undefined && lease.job.stage === "Minutes") {
+        const expectedRevision = nextMinutesRevisionFromHistory(
+          minutesByRecording.get(lease.job.recordingId) ?? [],
+        );
+        if (lease.job.nextArtefactRevision !== expectedRevision) {
+          state = withQueueJobRevision(
+            state,
+            lease.job.jobId,
+            expectedRevision,
+          );
+          return ok({
+            ...lease,
+            job: { ...lease.job, nextArtefactRevision: expectedRevision },
+          });
+        }
+      }
+      return ok(lease);
     },
 
     async heartbeat(
@@ -1457,8 +1537,16 @@ export function createInMemoryQueueCoordinator(
         return artifactValid;
       }
 
+      const stateForCommit =
+        artifact.stage === "Minutes"
+          ? withQueueJobRevision(
+              state,
+              jobId,
+              nextMinutesRevisionFromHistory(priorMinutes),
+            )
+          : state;
       const committed = commitJobResult(
-        state,
+        stateForCommit,
         jobId,
         workerId,
         epoch,
@@ -1547,6 +1635,16 @@ export function createInMemoryQueueCoordinator(
       jobId: string,
     ): Promise<Result<WorkerJobArtifact | undefined, QueueCoordinatorError>> {
       return ok(artifactsByJobId.get(jobId));
+    },
+
+    async getJobInputModelId(
+      jobId: string,
+    ): Promise<Result<string | undefined, QueueCoordinatorError>> {
+      const rawJson = inputsByJobId.get(jobId);
+      if (rawJson === undefined) {
+        return err({ kind: "job-not-found", jobId });
+      }
+      return parseStageInputModelId(rawJson);
     },
 
     async getState(): Promise<Result<QueueState, QueueCoordinatorError>> {

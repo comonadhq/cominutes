@@ -8,17 +8,30 @@
   "type": "module",
   "main": "dist/main.js",
   "scripts": {
-    "build": "bun build src/main.ts --outdir dist --target node --external electron --external node:sqlite && bun build src/preload.ts --outdir dist --target node --external electron --format cjs && bun build src/renderer/main.ts --outdir dist/renderer --target browser && cp src/renderer/index.html dist/renderer/index.html",
+    "build": "bun build src/main.ts --outdir dist --target node --external electron --external node:sqlite && bun build src/preload.ts --outdir dist --target node --external electron --format cjs && bunx --no-install vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "oxlint --deny-warnings src tests",
     "pack": "bun ../../tooling/pack-desktop.ts"
   },
   "dependencies": {
+    "@cominutes/contracts": "workspace:*",
     "@cominutes/core": "workspace:*",
-    "@cominutes/hub": "workspace:*"
+    "@cominutes/hub": "workspace:*",
+    "@cominutes/ui": "workspace:*",
+    "@cominutes/worker": "workspace:*",
+    "effect": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
     "electron": "45.8.3",
-    "electron-builder": "26.18.0"
+    "electron-builder": "26.18.0",
+    "happy-dom": "catalog:",
+    "tailwindcss": "catalog:",
+    "vite": "catalog:"
   }
 }

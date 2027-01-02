@@ -1,3 +1,4 @@
+import type { WireSearchQuery } from "../packages/contracts/src/index";
 import {
   normalizePlaudOggBytes,
   parseCaptureTelemetryLine,
@@ -7,11 +8,47 @@ import {
 } from "../apps/desktop/src/capture/index";
 import { parseCloudProviderId } from "../apps/desktop/src/credentials/index";
 import {
+  parseDesktopProviderRoutingInput,
+  type DesktopProviderRoutingInput,
+  type DesktopRoutingValidationError,
+} from "../apps/desktop/src/db/index";
+import {
   parseCredentialSetPayload,
+  parseDeleteRecordingPayload,
+  parseGenerateMinutesPayload,
   parsePlaudBootstrapPayload,
+  parseReadAudioBlobPayload,
+  parseRecordingIdPayload,
+  parseRenameSpeakerPayload,
+  parseSaveScratchpadPayload,
+  parseSearchRecordingsPayload,
+  parseSetProviderRoutingPayload,
+  parseSetRecordingPolicyPayload,
   parseStartCapturePayload,
+  parseUpdateRecordingTitlePayload,
+  type DeleteRecordingIpcPayload,
+  type GenerateMinutesIpcPayload,
+  type IpcValidationError,
+  type ReadAudioBlobIpcPayload,
+  type RecordingIdIpcPayload,
+  type RenameSpeakerIpcPayload,
+  type SaveScratchpadIpcPayload,
+  type SetProviderRoutingIpcPayload,
+  type SetRecordingPolicyIpcPayload,
+  type UpdateRecordingTitleIpcPayload,
 } from "../apps/desktop/src/ipc-contract";
 import { createSecureWebPreferences } from "../apps/desktop/src/ipc";
+import {
+  buildMediaBlobUrl,
+  parseMediaBlobUrl,
+  type MediaProtocolError,
+} from "../apps/desktop/src/media-protocol";
+import {
+  createMiniRecorderWindowOptions,
+  resolveTrayIconFileName,
+  type MiniRecorderWindowOptions,
+  type TrayIconVariant,
+} from "../apps/desktop/src/tray";
 import {
   normalizeSafeArchivePath,
   parseScanOutput,
@@ -53,6 +90,7 @@ import {
   serializeVaultArchive,
   stageInferenceClass,
   transitionBlob,
+  type BlobId,
   type InferenceStage,
   type JobStage,
   type QueueError,
@@ -98,6 +136,121 @@ export type QuoteText = string;
 export type TranscriptSegmentList = readonly TranscriptSegment[];
 export type EndpointUrl = string;
 export type EndpointValidationResult = Result<string, EndpointValidationError>;
+
+export type { BlobId, MiniRecorderWindowOptions, TrayIconVariant };
+
+export type MediaBlobUrlString = string;
+
+export type MediaBlobIdResult = Result<BlobId, MediaProtocolError>;
+
+export type UnknownIpcInput = unknown;
+
+export type RecordingIdPayloadResult = Result<
+  RecordingIdIpcPayload,
+  IpcValidationError
+>;
+
+export type SearchQueryPayloadResult = Result<
+  WireSearchQuery,
+  IpcValidationError
+>;
+
+export type UpdateTitlePayloadResult = Result<
+  UpdateRecordingTitleIpcPayload,
+  IpcValidationError
+>;
+
+export type SaveScratchpadPayloadResult = Result<
+  SaveScratchpadIpcPayload,
+  IpcValidationError
+>;
+
+export type SetPolicyPayloadResult = Result<
+  SetRecordingPolicyIpcPayload,
+  IpcValidationError
+>;
+
+export type DeleteRecordingPayloadResult = Result<
+  DeleteRecordingIpcPayload,
+  IpcValidationError
+>;
+
+export type RenameSpeakerPayloadResult = Result<
+  RenameSpeakerIpcPayload,
+  IpcValidationError
+>;
+
+export type ReadAudioBlobPayloadResult = Result<
+  ReadAudioBlobIpcPayload,
+  IpcValidationError
+>;
+
+export type ProviderRoutingResult = Result<
+  DesktopProviderRoutingInput,
+  DesktopRoutingValidationError
+>;
+
+export type ProviderRoutingIpcResult = Result<
+  SetProviderRoutingIpcPayload,
+  IpcValidationError
+>;
+
+export type GenerateMinutesPayloadResult = Result<
+  GenerateMinutesIpcPayload,
+  IpcValidationError
+>;
+
+export type TrayIconFileName = string;
+
+export type PreloadPath = string;
+
+export const b04S2ArrowWitnesses = {
+  buildMediaBlobUrl: buildMediaBlobUrl satisfies (
+    blobId: BlobId,
+  ) => MediaBlobUrlString,
+  parseMediaBlobUrl: parseMediaBlobUrl satisfies (
+    rawUrl: MediaBlobUrlString,
+  ) => MediaBlobIdResult,
+  parseRecordingIdPayload: parseRecordingIdPayload satisfies (
+    input: UnknownIpcInput,
+  ) => RecordingIdPayloadResult,
+  parseSearchRecordingsPayload: parseSearchRecordingsPayload satisfies (
+    input: UnknownIpcInput,
+  ) => SearchQueryPayloadResult,
+  parseUpdateRecordingTitlePayload: parseUpdateRecordingTitlePayload satisfies (
+    input: UnknownIpcInput,
+  ) => UpdateTitlePayloadResult,
+  parseSaveScratchpadPayload: parseSaveScratchpadPayload satisfies (
+    input: UnknownIpcInput,
+  ) => SaveScratchpadPayloadResult,
+  parseSetRecordingPolicyPayload: parseSetRecordingPolicyPayload satisfies (
+    input: UnknownIpcInput,
+  ) => SetPolicyPayloadResult,
+  parseDeleteRecordingPayload: parseDeleteRecordingPayload satisfies (
+    input: UnknownIpcInput,
+  ) => DeleteRecordingPayloadResult,
+  parseRenameSpeakerPayload: parseRenameSpeakerPayload satisfies (
+    input: UnknownIpcInput,
+  ) => RenameSpeakerPayloadResult,
+  parseReadAudioBlobPayload: parseReadAudioBlobPayload satisfies (
+    input: UnknownIpcInput,
+  ) => ReadAudioBlobPayloadResult,
+  parseDesktopProviderRoutingInput: parseDesktopProviderRoutingInput satisfies (
+    input: UnknownIpcInput,
+  ) => ProviderRoutingResult,
+  parseSetProviderRoutingPayload: parseSetProviderRoutingPayload satisfies (
+    input: UnknownIpcInput,
+  ) => ProviderRoutingIpcResult,
+  parseGenerateMinutesPayload: parseGenerateMinutesPayload satisfies (
+    input: UnknownIpcInput,
+  ) => GenerateMinutesPayloadResult,
+  resolveTrayIconFileName: resolveTrayIconFileName satisfies (
+    variant: TrayIconVariant,
+  ) => TrayIconFileName,
+  createMiniRecorderWindowOptions: createMiniRecorderWindowOptions satisfies (
+    preloadPath: PreloadPath,
+  ) => MiniRecorderWindowOptions,
+};
 
 export const syncOpRoundTrip = (op: SyncOp) =>
   parseSyncOpJson(serializeSyncOp(op));
@@ -162,6 +315,9 @@ export const platformToParsedRecordingSource = (
 export const rasterizeAndDecodeAppIcon = (size: number): DecodedPngInfo =>
   decodeRgbaPng(rasterizeAppIconPng(size));
 
+export const mediaBlobUrlRoundTrip = (blobId: BlobId): MediaBlobIdResult =>
+  parseMediaBlobUrl(buildMediaBlobUrl(blobId));
+
 export const arrows = {
   scanCore,
   scanWorkspaceBoundaries,
@@ -218,4 +374,21 @@ export const arrows = {
   decodeRgbaPng,
   platformToParsedRecordingSource,
   rasterizeAndDecodeAppIcon,
+  buildMediaBlobUrl,
+  parseMediaBlobUrl,
+  mediaBlobUrlRoundTrip,
+  parseRecordingIdPayload,
+  parseSearchRecordingsPayload,
+  parseUpdateRecordingTitlePayload,
+  parseSaveScratchpadPayload,
+  parseSetRecordingPolicyPayload,
+  parseDeleteRecordingPayload,
+  parseRenameSpeakerPayload,
+  parseReadAudioBlobPayload,
+  parseDesktopProviderRoutingInput,
+  parseSetProviderRoutingPayload,
+  parseGenerateMinutesPayload,
+  resolveTrayIconFileName,
+  createMiniRecorderWindowOptions,
+  b04S2ArrowWitnesses,
 };

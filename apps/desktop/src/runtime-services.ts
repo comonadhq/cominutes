@@ -3,14 +3,22 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createBlobStore,
+  createSqliteQueueCoordinator,
   createVaultRepository,
   err,
   ok,
   type BlobStore,
   type Result,
   type SqlAdapter,
+  type SqliteQueueCoordinator,
   type VaultRepository,
 } from "@cominutes/core";
+import type {
+  CommandRunner,
+  HttpFetcher,
+  ProviderRegistry,
+  SecretResolver,
+} from "@cominutes/worker";
 import {
   createDesktopCaptureSupervisor,
   createMacosCaptureProcessRunner,
@@ -27,8 +35,16 @@ import {
   createDesktopMetadataStore,
   createNodeSqliteAdapter,
   type DesktopMetadataStore,
+  type DesktopProviderRouting,
 } from "./db/index";
-import { IPC_CHANNELS, type DesktopIpcServices } from "./ipc";
+import {
+  IPC_CHANNELS,
+  type DesktopIpcServices,
+  type DesktopWorkspaceError,
+  type DesktopWorkspaceService,
+  type PlaudPickExportSourceOutcome,
+} from "./ipc";
+import { buildMediaBlobUrl } from "./media-protocol";
 import {
   createFfmpegAudioTranscoder,
   createFfmpegPcmDecoder,
@@ -38,6 +54,10 @@ import {
   type PlaudProcessRunner,
 } from "./plaud/index";
 import { createDesktopBlobFsAdapter, createNodeSha256Adapter } from "./storage";
+import {
+  createDesktopWorkerEngine,
+  type DesktopWorkerEngine,
+} from "./worker-engine";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -204,6 +224,9 @@ export function resolveFfmpegBinary(explicitPath?: string): string | undefined {
 }
 
 export type DesktopRuntimeServices = DesktopIpcServices & {
+  readonly workspace: DesktopWorkspaceService;
+  readonly worker: DesktopWorkerEngine;
+  readonly queue: SqliteQueueCoordinator;
   readonly blobStore: BlobStore;
   readonly vault: VaultRepository;
   readonly metadata: DesktopMetadataStore;
@@ -223,10 +246,20 @@ export async function createDesktopServices(options: {
   readonly captureRunner?: CaptureProcessRunner;
   readonly ffmpegPath?: string;
   readonly disableFfmpeg?: boolean;
+  readonly sql?: SqlAdapter;
+  readonly commandRunner?: CommandRunner;
+  readonly httpFetcher?: HttpFetcher;
+  readonly createRegistry?: (
+    routing: DesktopProviderRouting,
+    secretResolver: SecretResolver,
+  ) => ProviderRegistry;
+  readonly pickPlaudExportSource?: () => Promise<PlaudPickExportSourceOutcome>;
+  readonly openWorkspaceWindow?: () => Promise<boolean | void> | boolean | void;
   readonly nowMs?: () => number;
   readonly onTelemetry?: (event: CaptureTelemetryEvent) => void;
 }): Promise<DesktopRuntimeServices> {
   const nowMs = options.nowMs ?? (() => Date.now());
+  const platform = options.platform ?? resolveDesktopPlatform();
   let blobSeq = 0;
   const vaultRoot = join(options.userDataDir, "vault");
   const hash = createNodeSha256Adapter();
@@ -236,7 +269,8 @@ export async function createDesktopServices(options: {
     nextTempName: () => `desktop-${process.pid}-${++blobSeq}`,
   });
 
-  const sql = createNodeSqliteAdapter(join(vaultRoot, "vault.sqlite"));
+  const sql =
+    options.sql ?? createNodeSqliteAdapter(join(vaultRoot, "vault.sqlite"));
   const vault = createVaultRepository(sql, { hash });
   const vaultInit = await vault.initialize();
   if (!vaultInit.ok) {
@@ -255,12 +289,21 @@ export async function createDesktopServices(options: {
     );
   }
 
+  const queue = createSqliteQueueCoordinator(sql);
+  const queueInit = await queue.initialize();
+  if (!queueInit.ok) {
+    sql.close();
+    throw new Error(
+      `Failed to initialize desktop queue tables: ${queueInit.error.kind}`,
+    );
+  }
+
   const binaryPath = resolveMacosCaptureBinary(
     options.macosCaptureBinaryPath,
     options.resourcesPath,
   );
   const macosRunner =
-    binaryPath !== undefined
+    options.captureRunner === undefined && binaryPath !== undefined
       ? createMacosCaptureProcessRunner({ binaryPath })
       : undefined;
 
@@ -282,7 +325,7 @@ export async function createDesktopServices(options: {
     blobStore,
     vault,
     stagingRootDir: join(options.userDataDir, "capture-staging"),
-    platform: options.platform ?? resolveDesktopPlatform(),
+    platform,
     nowMs,
     ...(macosRunner !== undefined ? { macosRunner } : {}),
     ...(options.captureRunner !== undefined
@@ -360,10 +403,402 @@ export async function createDesktopServices(options: {
     nowMs,
   });
 
+  const worker = createDesktopWorkerEngine({
+    vault,
+    blobStore,
+    metadata,
+    queue,
+    credentials,
+    vaultRootDir: vaultRoot,
+    tempRootDir: join(options.userDataDir, "worker-tmp"),
+    platform,
+    nowMs,
+    ...(options.commandRunner !== undefined
+      ? { commandRunner: options.commandRunner }
+      : {}),
+    ...(options.httpFetcher !== undefined
+      ? { httpFetcher: options.httpFetcher }
+      : {}),
+    ...(options.createRegistry !== undefined
+      ? { createRegistry: options.createRegistry }
+      : {}),
+  });
+
+  const workspace: DesktopWorkspaceService = {
+    async listRecordings() {
+      const res = await vault.listRecordings();
+      if (!res.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to list recordings: ${res.error.kind}`,
+        });
+      }
+      const ordered = [...res.value].sort((left, right) => {
+        if (right.createdAtMs !== left.createdAtMs) {
+          return right.createdAtMs - left.createdAtMs;
+        }
+        return left.recordingId.localeCompare(right.recordingId);
+      });
+      return ok(ordered);
+    },
+
+    async getRecording(recordingId) {
+      const recRes = await vault.getRecording(recordingId);
+      if (!recRes.ok) {
+        if (recRes.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to load recording: ${recRes.error.kind}`,
+        });
+      }
+      const segsRes = await vault.listTranscriptSegments(recordingId);
+      if (!segsRes.ok) {
+        return err({
+          kind: "storage-error",
+          message: `Failed to load transcript segments: ${segsRes.error.kind}`,
+        });
+      }
+      const wordsRes = await metadata.listSegmentWords(recordingId);
+      if (!wordsRes.ok) {
+        return err({
+          kind: "storage-error",
+          message: wordsRes.error.message,
+        });
+      }
+      const hydratedSegments = segsRes.value.map((seg) => {
+        const words = wordsRes.value.get(seg.segmentId);
+        return words !== undefined ? { ...seg, words } : seg;
+      });
+      const scratchpadRes = await metadata.getScratchpad(recordingId);
+      if (!scratchpadRes.ok) {
+        return err({
+          kind: "storage-error",
+          message: scratchpadRes.error.message,
+        });
+      }
+      const summariesRes = await metadata.listSummaries(recordingId);
+      if (!summariesRes.ok) {
+        return err({
+          kind: "storage-error",
+          message: summariesRes.error.message,
+        });
+      }
+      const minutesRes = await worker.getMinutesHistory(recordingId);
+      if (!minutesRes.ok) {
+        return err({
+          kind: "storage-error",
+          message:
+            minutesRes.error.kind === "storage-error"
+              ? minutesRes.error.message
+              : minutesRes.error.kind,
+        });
+      }
+
+      const rec = recRes.value;
+      return ok({
+        recordingId: rec.recordingId,
+        title: rec.title,
+        source: rec.source,
+        policy: rec.policy,
+        policyVersion: rec.policyVersion,
+        durationMs: rec.durationMs,
+        createdAtMs: rec.createdAtMs,
+        updatedAtMs: rec.updatedAtMs,
+        tracks: rec.tracks.map((track) => ({
+          trackRole: track.trackRole,
+          blobId: track.blobId,
+          mediaUrl: buildMediaBlobUrl(track.blobId),
+          waveformPeaks: track.waveformPeaks,
+        })),
+        segments: hydratedSegments,
+        scratchpad: scratchpadRes.value,
+        minutesRevisions: minutesRes.value,
+        plaudSummaries: summariesRes.value,
+      });
+    },
+
+    async searchRecordings(query) {
+      const startedAt = performance.now();
+      const res = await vault.searchTranscripts(query);
+      const elapsedMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      if (!res.ok) {
+        return err({
+          kind: "storage-error",
+          message: `FTS5 search failed: ${res.error.kind}`,
+        });
+      }
+      return ok({ query, hits: res.value, elapsedMs });
+    },
+
+    async updateRecordingTitle(recordingId, title) {
+      const res = await metadata.updateRecordingTitle(
+        recordingId,
+        title,
+        nowMs(),
+      );
+      if (!res.ok) {
+        if (res.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        return err({ kind: "storage-error", message: res.error.message });
+      }
+      return ok(res.value);
+    },
+
+    async saveScratchpad(recordingId, markdownText) {
+      const exists = await vault.getRecording(recordingId);
+      if (!exists.ok) {
+        if (exists.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to verify recording: ${exists.error.kind}`,
+        });
+      }
+      const saved = await metadata.saveScratchpad(
+        recordingId,
+        markdownText,
+        nowMs(),
+      );
+      if (!saved.ok) {
+        return err({ kind: "storage-error", message: saved.error.message });
+      }
+      return ok(saved.value);
+    },
+
+    async setRecordingPolicy(recordingId, policy) {
+      const currentRes = await vault.getRecording(recordingId);
+      if (!currentRes.ok) {
+        if (currentRes.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to read recording policy: ${currentRes.error.kind}`,
+        });
+      }
+      const updatedAtMs = Math.max(nowMs(), currentRes.value.updatedAtMs);
+      const updated = await vault.updateRecordingPolicy(recordingId, policy, {
+        expectedPolicyVersion: currentRes.value.policyVersion,
+        updatedAtMs,
+      });
+      if (!updated.ok) {
+        if (updated.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to update recording policy: ${updated.error.kind}`,
+        });
+      }
+      return ok({
+        recordingId,
+        policy,
+        policyVersion: updated.value.policyVersion,
+        updatedAtMs,
+      });
+    },
+
+    async deleteRecording(recordingId, confirmed) {
+      if (!confirmed) {
+        return err({
+          kind: "delete-not-confirmed",
+          message:
+            "Deleting a recording requires explicit Vault owner confirmation",
+        });
+      }
+      const deleted = await vault.deleteRecording(recordingId, {
+        deletedAtMs: nowMs(),
+      });
+      if (!deleted.ok) {
+        if (deleted.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: recordingId,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to delete recording: ${deleted.error.kind}`,
+        });
+      }
+      return ok({ recordingId, deleted: true as const });
+    },
+
+    async renameSpeaker(input) {
+      const exists = await vault.getRecording(input.recordingId);
+      if (!exists.ok) {
+        if (exists.error.kind === "not-found") {
+          return err({
+            kind: "not-found",
+            entity: "recording",
+            id: input.recordingId,
+          });
+        }
+        return err({
+          kind: "storage-error",
+          message: `Failed to read recording: ${exists.error.kind}`,
+        });
+      }
+      const renamed = await metadata.renameSpeaker(input.recordingId, {
+        ...(input.segmentId !== undefined
+          ? { segmentId: input.segmentId }
+          : {}),
+        ...(input.previousSpeakerLabel !== undefined
+          ? { previousSpeakerLabel: input.previousSpeakerLabel }
+          : {}),
+        ...(input.unlabeledTrackRole !== undefined
+          ? { unlabeledTrackRole: input.unlabeledTrackRole }
+          : {}),
+        newSpeakerLabel: input.newSpeakerLabel,
+      });
+      if (!renamed.ok) {
+        return err({ kind: "storage-error", message: renamed.error.message });
+      }
+      return ok({
+        recordingId: input.recordingId,
+        updatedSegments: renamed.value.updatedSegments,
+      });
+    },
+
+    async readAudioBlob(input) {
+      const verified = await blobStore.getVerifiedBlob(input.blobId);
+      if (!verified.ok) {
+        switch (verified.error.kind) {
+          case "quarantined":
+            return err({
+              kind: "quarantined-blob",
+              blobId: input.blobId,
+            });
+          case "io":
+            if (verified.error.error.kind === "not-found") {
+              return err({
+                kind: "not-found",
+                entity: "blob",
+                id: input.blobId,
+              });
+            }
+            return err({
+              kind: "storage-error",
+              message: `Blob read failed: ${verified.error.error.kind}`,
+            });
+          default:
+            return err({
+              kind: "storage-error",
+              message: `Blob read failed: ${verified.error.kind}`,
+            });
+        }
+      }
+      const allBytes = verified.value;
+      const totalBytes = allBytes.byteLength;
+      const startByte = input.startByte ?? 0;
+      const requestedEnd =
+        input.endByte !== undefined ? input.endByte : totalBytes - 1;
+      if (startByte >= totalBytes || requestedEnd < startByte) {
+        return err({
+          kind: "invalid-range",
+          message: `Requested range ${startByte}-${requestedEnd} exceeds blob length ${totalBytes}`,
+        });
+      }
+      const endByte = Math.min(totalBytes - 1, requestedEnd);
+      const slice = allBytes.slice(startByte, endByte + 1);
+      return ok({
+        blobId: input.blobId,
+        mimeType: "audio/ogg" as const,
+        totalBytes,
+        startByte,
+        endByte,
+        bytes: slice,
+      });
+    },
+
+    listProviders: () => worker.listProviders(),
+
+    async getProviderRouting() {
+      const res = await metadata.getProviderRouting();
+      if (!res.ok) {
+        return err({ kind: "storage-error", message: res.error.message });
+      }
+      return ok(res.value);
+    },
+
+    async setProviderRouting(routing) {
+      const res = await metadata.saveProviderRouting(routing, nowMs());
+      if (!res.ok) {
+        const msg =
+          res.error.kind === "invalid-routing"
+            ? res.error.message
+            : res.error.message;
+        return err({ kind: "storage-error", message: msg });
+      }
+      return ok(res.value);
+    },
+
+    generateMinutes: (request) => worker.generateMinutes(request),
+
+    getQueueStatus: () => worker.getQueueStatus(),
+
+    async pickPlaudExportSource(): Promise<
+      Result<PlaudPickExportSourceOutcome, DesktopWorkspaceError>
+    > {
+      if (options.pickPlaudExportSource === undefined) {
+        return err({
+          kind: "unavailable",
+          message: "Native file picker dialog is unavailable in this session",
+        });
+      }
+      try {
+        return ok(await options.pickPlaudExportSource());
+      } catch (cause) {
+        return err({
+          kind: "storage-error",
+          message: cause instanceof Error ? cause.message : String(cause),
+        });
+      }
+    },
+
+    async openWorkspaceWindow(): Promise<
+      Result<{ readonly opened: boolean }, DesktopWorkspaceError>
+    > {
+      if (options.openWorkspaceWindow !== undefined) {
+        const opened = await options.openWorkspaceWindow();
+        return ok({ opened: opened !== false });
+      }
+      return ok({ opened: true });
+    },
+  };
+
   return {
     capture,
     plaud,
     credentials,
+    workspace,
+    worker,
+    queue,
     blobStore,
     vault,
     metadata,

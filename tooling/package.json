@@ -3,5 +3,18 @@
   "version": "0.1.0",
   "private": true,
   "license": "AGPL-3.0-only",
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "@cominutes/contracts": "workspace:*",
+    "@cominutes/core": "workspace:*",
+    "@cominutes/ui": "workspace:*",
+    "@cominutes/worker": "workspace:*",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "devDependencies": {
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "happy-dom": "catalog:"
+  }
 }

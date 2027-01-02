@@ -1,4 +1,11 @@
 import {
+  createContext,
+  createElement,
+  useContext,
+  useRef,
+  type ReactNode,
+} from "react";
+import {
   agentTools,
   createAgent,
   registerTools,
@@ -25,7 +32,7 @@ export const AGENT_RISK_ATTR = "data-agent-risk" as const;
 export const AGENT_COMMAND_ID_ATTR = "data-agent-command-id" as const;
 
 export type CommandRisk = "safe" | "policy-lowering" | "destructive";
-export type AgentActionRisk = CommandRisk;
+export type AgentActionRisk = CommandRisk | "confirm-privacy";
 
 export function agentConfirmProps(reason: string): {
   readonly "data-agent-confirm": string;
@@ -49,8 +56,9 @@ export function agentRiskProps(
           }
         : { [AGENT_RISK_ATTR]: "safe" };
     case "policy-lowering":
+    case "confirm-privacy":
       return {
-        [AGENT_RISK_ATTR]: "policy-lowering",
+        [AGENT_RISK_ATTR]: risk,
         [AGENT_CONFIRM_ATTR]:
           confirmMessage !== undefined && confirmMessage.trim().length > 0
             ? confirmMessage
@@ -163,6 +171,20 @@ function elementMatchesComponent(
   const slot = el.getAttribute("data-slot") ?? "";
   const role = el.getAttribute("role") ?? "";
   const tag = (el.tagName ?? "").toUpperCase();
+  if (component === "drawer") {
+    return (
+      slot === "drawer" ||
+      slot === "drawer-content" ||
+      slot === "drawer-trigger"
+    );
+  }
+  if (component === "popover") {
+    return (
+      slot === "popover" ||
+      slot === "popover-content" ||
+      slot === "popover-trigger"
+    );
+  }
   if (slot === component || slot.startsWith(`${component}-`)) {
     return true;
   }
@@ -214,6 +236,7 @@ function evaluateRiskElement(
           `Destructive action "${targetName}" requires explicit Vault owner confirmation`,
       };
     case "policy-lowering":
+    case "confirm-privacy":
       return {
         kind: "policy-lowering",
         reason:
@@ -362,6 +385,7 @@ export function classifyGuardedAction(
         }
         return undefined;
       case "policy-lowering":
+      case "confirm-privacy":
         return {
           kind: "policy-lowering",
           reason:
@@ -534,4 +558,33 @@ export function createAgentBridge(options?: AgentBridgeOptions): AgentBridge {
       blocked.length = 0;
     },
   };
+}
+
+const AgentBridgeContext = createContext<AgentBridge | undefined>(undefined);
+
+export type AgentBridgeProviderProps = {
+  readonly bridge?: AgentBridge;
+  readonly options?: AgentBridgeOptions;
+  readonly children?: ReactNode;
+};
+
+export function AgentBridgeProvider({
+  bridge,
+  options,
+  children,
+}: AgentBridgeProviderProps) {
+  const ownedRef = useRef<AgentBridge | undefined>(undefined);
+  if (bridge === undefined && ownedRef.current === undefined) {
+    ownedRef.current = createAgentBridge(options);
+  }
+  const resolved = bridge ?? ownedRef.current;
+  return createElement(
+    AgentBridgeContext.Provider,
+    { value: resolved },
+    children,
+  );
+}
+
+export function useAgentBridge(): AgentBridge | undefined {
+  return useContext(AgentBridgeContext);
 }

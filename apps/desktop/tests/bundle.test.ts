@@ -31,3 +31,21 @@ test("sandboxed preload is CommonJS [control:desktop-preload-cjs]", async () => 
   expect(preload).not.toMatch(/^\s*import\s/m);
   expect(preload).toContain('require("electron")');
 });
+
+test("Vite renderer build emits index.html with strict CSP and relative assets", async () => {
+  const proc = Bun.spawn(["bun", "run", "build"], {
+    cwd: desktop,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(await proc.exited).toBe(0);
+  const html = readFileSync(
+    join(desktop, "dist", "renderer", "index.html"),
+    "utf8",
+  );
+  expect(html).toContain("Content-Security-Policy");
+  expect(html).toContain("script-src 'self'");
+  expect(html).toContain("media-src 'self' cominutes-media: blob:");
+  expect(html).toContain("object-src 'none'");
+  expect(html).toContain("./assets/");
+});

@@ -512,16 +512,70 @@ export type KeyboardShortcutOptions = {
   readonly when?: () => boolean;
 };
 
+function matchesSimpleShortcut(event: KeyboardEvent, spec: string): boolean {
+  const parts = spec
+    .toLowerCase()
+    .split("+")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) return false;
+  let needMod = false;
+  let needShift = false;
+  let needAlt = false;
+  let keyToken = "";
+  for (const part of parts) {
+    if (
+      part === "mod" ||
+      part === "cmd" ||
+      part === "meta" ||
+      part === "ctrl"
+    ) {
+      needMod = true;
+    } else if (part === "shift") {
+      needShift = true;
+    } else if (part === "alt" || part === "option") {
+      needAlt = true;
+    } else {
+      keyToken = part;
+    }
+  }
+  if (keyToken.length === 0) return false;
+  if (needMod && !(event.metaKey || event.ctrlKey)) return false;
+  if (!needMod && (event.metaKey || event.ctrlKey)) return false;
+  if (event.shiftKey !== needShift) return false;
+  if (event.altKey !== needAlt) return false;
+  return event.key.toLowerCase() === keyToken;
+}
+
 export function useKeyboardShortcut(
   keys: string | null,
   onTrigger: (event: KeyboardEvent) => void,
   options?: KeyboardShortcutOptions,
 ): void {
+  const latestRef = useRef({ onTrigger, options });
+  latestRef.current = { onTrigger, options };
+
   useVendorShortcut(
     keys,
     (event) => {
-      onTrigger(event);
+      latestRef.current.onTrigger(event);
     },
     options?.when !== undefined ? { when: options.when } : undefined,
   );
+
+  useEffect(() => {
+    if (keys === null || typeof document === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented) return;
+      const predicate = latestRef.current.options?.when;
+      if (predicate !== undefined && !predicate()) return;
+      if (!matchesSimpleShortcut(event, keys)) return;
+      event.preventDefault();
+      latestRef.current.onTrigger(event);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [keys]);
 }

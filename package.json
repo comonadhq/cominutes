@@ -15,12 +15,14 @@
     "catalog": {
       "@babel/parser": "7.29.21",
       "@manypkg/cli": "0.25.1",
+      "@tailwindcss/vite": "4.3.5",
       "@types/bun": "1.4.5",
       "@types/node": "22.19.1",
       "@types/react": "19.2.18",
       "@types/react-dom": "19.2.7",
       "@ui-sdk/core": "0.1.0-beta.26",
       "@ui-sdk/react": "0.1.0-beta.26",
+      "@vitejs/plugin-react": "6.4.0",
       "effect": "4.2.0",
       "electron": "45.8.3",
       "electron-builder": "26.18.0",
@@ -33,7 +35,8 @@
       "react-native": "0.81.5",
       "tailwindcss": "4.3.5",
       "turbo": "2.11.13",
-      "typescript": "7.0.2"
+      "typescript": "7.0.2",
+      "vite": "8.4.6"
     }
   },
   "scripts": {

@@ -1,0 +1,633 @@
+{
+  "version": 1,
+  "change": "b04-s2-desktop-ui",
+  "base": "d706c3a8f30b32a8101a391c5bee7ba0d64ed878",
+  "scope": [
+    {
+      "path": "apps/desktop/src/media-protocol.ts",
+      "obligation": "DESKTOP-MEDIA-1"
+    },
+    {
+      "path": "apps/desktop/src/shared-constants.ts",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": "apps/desktop/src/ipc-contract.ts",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": "apps/desktop/src/ipc.ts",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": "apps/desktop/src/in-process-api.ts",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": "apps/desktop/src/preload.ts",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": "apps/desktop/src/db/**",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "apps/desktop/src/credentials/**",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "packages/core/src/queue/contracts.ts",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "packages/core/src/queue/sqlite.ts",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "packages/worker/src/runner/index.ts",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "apps/desktop/src/worker-engine.ts",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "apps/desktop/src/runtime-services.ts",
+      "obligation": "DESKTOP-WORKER-MINUTES-1"
+    },
+    {
+      "path": "apps/desktop/src/capture/runner.ts",
+      "obligation": "DESKTOP-TRAY-1"
+    },
+    {
+      "path": "apps/desktop/src/capture/supervisor.ts",
+      "obligation": "DESKTOP-TRAY-1"
+    },
+    {
+      "path": "apps/desktop/src/capture/types.ts",
+      "obligation": "DESKTOP-TRAY-1"
+    },
+    {
+      "path": "apps/desktop/src/tray.ts",
+      "obligation": "DESKTOP-TRAY-1"
+    },
+    {
+      "path": "apps/desktop/src/boot.ts",
+      "obligation": "DESKTOP-TRAY-1"
+    },
+    {
+      "path": "apps/desktop/src/main.ts",
+      "obligation": "DESKTOP-TRAY-1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/**",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "apps/desktop/vite.config.ts",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "apps/desktop/package.json",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "apps/desktop/tsconfig.json",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "apps/desktop/tests/**",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": "packages/ui/src/**",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "packages/ui/tests/**",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "tooling/e2e-ui.ts",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "tooling/e2e-ui.test.ts",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "tooling/package.json",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "package.json",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "tsconfig.json",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "docs/b04-s2-spec.md",
+      "obligation": "DESKTOP-E2E-1"
+    },
+    {
+      "path": "tests/proof-types.ts",
+      "obligation": "DESKTOP-WORKSPACE-IPC-1"
+    },
+    {
+      "path": ".astack/**",
+      "obligation": "DESKTOP-E2E-1"
+    }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/desktop/src/worker-engine.ts",
+      "symbol": "DesktopWorkerEngine"
+    },
+    "terms": [
+      "Vault owner",
+      "BlobId",
+      "InferencePolicy",
+      "McpVisibility",
+      "LocalOnly",
+      "Minutes",
+      "ProviderRegistry",
+      "AgentBridge"
+    ],
+    "invariants": [
+      {
+        "name": "Desktop workspace UI, provider routing, worker execution, and custom media protocol preserve the LocalOnly barrier and revoke cloud leases on downgrade",
+        "modelRef": "LocalOnlyBarrier"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0003-decentralised-workers-and-inference.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0004-clients-voiceprints-and-people.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": [
+        "DESKTOP-MEDIA-1",
+        "DESKTOP-WORKSPACE-IPC-1",
+        "DESKTOP-WORKER-MINUTES-1",
+        "DESKTOP-TRAY-1",
+        "DESKTOP-E2E-1",
+        "LOCALONLY-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "BlobId",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "BlobId"
+        }
+      },
+      {
+        "name": "MediaBlobUrlString",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MediaBlobUrlString"
+        }
+      },
+      {
+        "name": "MediaBlobIdResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MediaBlobIdResult"
+        }
+      },
+      {
+        "name": "UnknownIpcInput",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "UnknownIpcInput"
+        }
+      },
+      {
+        "name": "RecordingIdPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "RecordingIdPayloadResult"
+        }
+      },
+      {
+        "name": "SearchQueryPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "SearchQueryPayloadResult"
+        }
+      },
+      {
+        "name": "UpdateTitlePayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "UpdateTitlePayloadResult"
+        }
+      },
+      {
+        "name": "SaveScratchpadPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "SaveScratchpadPayloadResult"
+        }
+      },
+      {
+        "name": "SetPolicyPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "SetPolicyPayloadResult"
+        }
+      },
+      {
+        "name": "DeleteRecordingPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "DeleteRecordingPayloadResult"
+        }
+      },
+      {
+        "name": "RenameSpeakerPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "RenameSpeakerPayloadResult"
+        }
+      },
+      {
+        "name": "ReadAudioBlobPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "ReadAudioBlobPayloadResult"
+        }
+      },
+      {
+        "name": "ProviderRoutingResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "ProviderRoutingResult"
+        }
+      },
+      {
+        "name": "ProviderRoutingIpcResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "ProviderRoutingIpcResult"
+        }
+      },
+      {
+        "name": "GenerateMinutesPayloadResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "GenerateMinutesPayloadResult"
+        }
+      },
+      {
+        "name": "TrayIconVariant",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "TrayIconVariant"
+        }
+      },
+      {
+        "name": "TrayIconFileName",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "TrayIconFileName"
+        }
+      },
+      {
+        "name": "PreloadPath",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "PreloadPath"
+        }
+      },
+      {
+        "name": "MiniRecorderWindowOptions",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MiniRecorderWindowOptions"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "buildMediaBlobUrl",
+        "from": "BlobId",
+        "to": "MediaBlobUrlString",
+        "link": {
+          "path": "apps/desktop/src/media-protocol.ts",
+          "symbol": "buildMediaBlobUrl"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseMediaBlobUrl",
+        "from": "MediaBlobUrlString",
+        "to": "MediaBlobIdResult",
+        "link": {
+          "path": "apps/desktop/src/media-protocol.ts",
+          "symbol": "parseMediaBlobUrl"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseRecordingIdPayload",
+        "from": "UnknownIpcInput",
+        "to": "RecordingIdPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseRecordingIdPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseSearchRecordingsPayload",
+        "from": "UnknownIpcInput",
+        "to": "SearchQueryPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseSearchRecordingsPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseUpdateRecordingTitlePayload",
+        "from": "UnknownIpcInput",
+        "to": "UpdateTitlePayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseUpdateRecordingTitlePayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseSaveScratchpadPayload",
+        "from": "UnknownIpcInput",
+        "to": "SaveScratchpadPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseSaveScratchpadPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseSetRecordingPolicyPayload",
+        "from": "UnknownIpcInput",
+        "to": "SetPolicyPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseSetRecordingPolicyPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseDeleteRecordingPayload",
+        "from": "UnknownIpcInput",
+        "to": "DeleteRecordingPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseDeleteRecordingPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseRenameSpeakerPayload",
+        "from": "UnknownIpcInput",
+        "to": "RenameSpeakerPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseRenameSpeakerPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseReadAudioBlobPayload",
+        "from": "UnknownIpcInput",
+        "to": "ReadAudioBlobPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseReadAudioBlobPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseDesktopProviderRoutingInput",
+        "from": "UnknownIpcInput",
+        "to": "ProviderRoutingResult",
+        "link": {
+          "path": "apps/desktop/src/db/desktop-store.ts",
+          "symbol": "parseDesktopProviderRoutingInput"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseSetProviderRoutingPayload",
+        "from": "UnknownIpcInput",
+        "to": "ProviderRoutingIpcResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseSetProviderRoutingPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseGenerateMinutesPayload",
+        "from": "UnknownIpcInput",
+        "to": "GenerateMinutesPayloadResult",
+        "link": {
+          "path": "apps/desktop/src/ipc-contract.ts",
+          "symbol": "parseGenerateMinutesPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "resolveTrayIconFileName",
+        "from": "TrayIconVariant",
+        "to": "TrayIconFileName",
+        "link": {
+          "path": "apps/desktop/src/tray.ts",
+          "symbol": "resolveTrayIconFileName"
+        },
+        "effects": []
+      },
+      {
+        "name": "createMiniRecorderWindowOptions",
+        "from": "PreloadPath",
+        "to": "MiniRecorderWindowOptions",
+        "link": {
+          "path": "apps/desktop/src/tray.ts",
+          "symbol": "createMiniRecorderWindowOptions"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["parseMediaBlobUrl", "buildMediaBlobUrl"],
+        "op": "o"
+      }
+    ],
+    "equality": "exact return-value and deep structural equality: buildMediaBlobUrl, parseMediaBlobUrl, parseMediaBlobUrl o buildMediaBlobUrl, id-left, id-right, and assoc directly in apps/desktop/tests/workspace.test.ts ([control:desktop-media-protocol]); all eleven IPC and routing parsers (parseRecordingIdPayload, parseSearchRecordingsPayload, parseUpdateRecordingTitlePayload, parseSaveScratchpadPayload, parseSetRecordingPolicyPayload, parseDeleteRecordingPayload, parseRenameSpeakerPayload, parseReadAudioBlobPayload, parseDesktopProviderRoutingInput, parseSetProviderRoutingPayload, parseGenerateMinutesPayload) with id-left and id-right directly in apps/desktop/tests/workspace.test.ts ([control:desktop-workspace-ipc]); resolveTrayIconFileName and full MiniRecorderWindowOptions deep equality from createMiniRecorderWindowOptions with id-left and id-right directly in apps/desktop/tests/workspace.test.ts ([control:desktop-tray-menubar])",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:desktop-workspace-ipc"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:desktop-workspace-ipc"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:desktop-media-protocol"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "SQLite queue leasing, ProviderRegistry secret resolution via Electron safeStorage, custom cominutes-media:// Range byte slicing, Electron Tray icon swapping, and Vite React 19 state coordination behind typed desktop IPC and the @cominutes/ui AgentBridge seam",
+    "callersKnow": [
+      "The Vite React 19 renderer consumes exclusively @cominutes/ui components, tokens, AgentBridge, and Ditto brand assets with zero raw @ui-sdk imports",
+      "The cominutes-media://blob/<BlobId> protocol validates raw SHA-256 URLs before normalization, verifies blob digests on read, and serves strict HTTP 200 and 206 Range responses",
+      "Desktop worker execution runs ProviderRegistry and PullWorkerRunner over SqliteQueueCoordinator, polls until the exact requested jobId finishes, enforces LocalOnly defaults, decrypts safeStorage keys strictly in main process, and cancels disallowed cloud leases on downgrade",
+      "Owner Scratchpad notes, word timings, and provider routing persist durably in SQLite tables and cascade cleanly on confirmed recording deletion",
+      "The menu-bar mini-recorder and full workspace synchronize live capture state across windows under contextIsolation, sandbox, webSecurity, strict CSP, live preload precedence, and fail-closed AgentBridge confirmation gates"
+    ],
+    "deletionTest": "the Meetings and Minutes desktop workspace, menu-bar mini-recorder, ProviderRegistry Minutes engine, cominutes-media:// playback protocol, and real AgentBridge E2E suite would revert to the static B04/S1 stub",
+    "alternatives": [
+      {
+        "name": "expose decrypted API keys to the renderer and run inference directly in browser fetch",
+        "rejectedBecause": "exposing safeStorage secrets to the renderer violates context isolation, CSP, and the LocalOnly worker queue barrier"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/desktop/src/runtime-services.ts",
+          "symbol": "createDesktopServices"
+        },
+        "modelAction": "SetAudioPolicy"
+      },
+      {
+        "concrete": {
+          "path": "apps/desktop/src/worker-engine.ts",
+          "symbol": "createDesktopWorkerEngine"
+        },
+        "modelAction": "SetTextPolicy"
+      },
+      {
+        "concrete": {
+          "path": "apps/desktop/src/ipc.ts",
+          "symbol": "createDesktopIpcHandlerTable"
+        },
+        "modelAction": "SetVisibility"
+      },
+      {
+        "concrete": {
+          "path": "apps/desktop/src/worker-engine.ts",
+          "symbol": "createDesktopSecretResolver"
+        },
+        "modelAction": "SendCloudAudio"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        },
+        "modelAction": "SendMirror"
+      }
+    ],
+    "omitted": [
+      "Multi-device Hub activation and live Hub sync telemetry, scheduled in B03",
+      "Mobile Expo client screens and ExternalMcp assistant drawer, scheduled in B06 and B10"
+    ]
+  },
+  "model": {
+    "module": "formal/LocalOnlyBarrier.tla",
+    "config": "formal/LocalOnlyBarrier.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two stage policies for audio and text across generations 1 to 3",
+      "Four visibility values",
+      "In-flight cloud dispatches and weak-fairness downgrade draining"
+    ],
+    "fairness": [
+      "WF_vars(CancelInFlightCloudLease)",
+      "WF_vars(MirrorApplyTombstone)"
+    ],
+    "invariants": [
+      "TypeOK",
+      "NoForbiddenAudioCommit",
+      "NoForbiddenTextCommit",
+      "NoPostDowngradeDispatch",
+      "LocalOnlyAudioNeverInCloud",
+      "LocalOnlyTextNeverInCloud",
+      "LocalOnlyOrHubMcpNeverMirrored",
+      "PendingDowngradeConsistent",
+      "LocalOnlyBarrier"
+    ],
+    "properties": ["TombstoneEventuallyDrains", "CloudCancelEventuallyDrains"]
+  },
+  "negative": [
+    {
+      "file": "formal/LocalOnlyBarrier.tla",
+      "action": "SendCloudAudio",
+      "original": "/\\ audioPolicy = \"CloudAllowed\"",
+      "replacement": "/\\ TRUE",
+      "defect": "LocalOnly audio can dispatch to a cloud worker.",
+      "expect": {
+        "kind": "invariant",
+        "name": "NoPostDowngradeDispatch"
+      }
+    },
+    {
+      "file": "formal/LocalOnlyBarrier.tla",
+      "action": "SendMirror",
+      "original": "/\\ visibility \\in MirrorOk",
+      "replacement": "/\\ TRUE",
+      "defect": "LocalOnly or HubMcpOnly data reaches the Mode 2 mirror.",
+      "expect": {
+        "kind": "invariant",
+        "name": "LocalOnlyOrHubMcpNeverMirrored"
+      }
+    }
+  ],
+  "limits": [
+    "LocalOnlyBarrier models bounded generations 1 to 3 across orthogonal audio, text, and visibility policies; E2E UI verification mounts the real React 19 app in happy-dom over real SQLite, FTS5, BlobStore, and SqliteQueueCoordinator",
+    "Unpacked Electron packaging is verified on macOS arm64 via PACK_UNPACKED=1 pack-desktop.ts staging the built Vite renderer, Ditto icon.icns, and Swift macos-capture binary"
+  ]
+}
