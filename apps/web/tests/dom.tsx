@@ -30,6 +30,7 @@ export async function mount(node: ReactElement) {
     await win.happyDOM.close();
   });
   await act(async () => root.render(node));
+  return () => act(() => root.render(null));
 }
 export function button(name: string) {
   const el = [...document.querySelectorAll("button")].find(

@@ -31,6 +31,7 @@ function usePlayback() {
         .filter((v) => v.localService && v.lang.startsWith("en")) ?? [];
     let current: SpeechSynthesisUtterance | undefined;
     let timer: number | undefined;
+    let watchdog: number | undefined;
     let stopped = false;
     function next(offset: number) {
       if (stopped) return;
@@ -69,7 +70,9 @@ function usePlayback() {
       current = utterance;
       utterance.voice = voice;
       const started = window.performance.now();
-      const minimumMs = Math.min(250, (end - offset) * 1000);
+      const expectedMs = (end - offset) * 1000;
+      const minimumMs = Math.min(250, expectedMs);
+      const maximumMs = Math.max(2000, expectedMs * 2);
       utterance.onboundary = (e) => {
         if (
           stopped ||
@@ -86,10 +89,11 @@ function usePlayback() {
       };
       utterance.onend = () => {
         if (stopped || current !== utterance) return;
+        window.clearTimeout(watchdog);
         const elapsedMs = window.performance.now() - started;
         if (
           elapsedMs < minimumMs ||
-          (progress === offset && elapsedMs < ((end - offset) * 1000) / 4)
+          (progress === offset && elapsedMs < expectedMs / 4)
         ) {
           captions();
           return;
@@ -98,8 +102,15 @@ function usePlayback() {
         next(end);
       };
       utterance.onerror = () => {
-        if (stopped === false && current === utterance) captions();
+        if (stopped || current !== utterance) return;
+        window.clearTimeout(watchdog);
+        captions();
       };
+      watchdog = window.setTimeout(() => {
+        if (stopped || current !== utterance) return;
+        captions();
+        engine.cancel();
+      }, maximumMs);
       engine.speak(utterance);
     }
     const begin = () => {
@@ -114,6 +125,7 @@ function usePlayback() {
     } else begin();
     return () => {
       stopped = true;
+      window.clearTimeout(watchdog);
       window.clearTimeout(wait);
       engine?.removeEventListener("voiceschanged", begin);
       window.clearInterval(timer);
