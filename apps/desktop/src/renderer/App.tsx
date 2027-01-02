@@ -238,6 +238,8 @@ export function DesktopApp({
     string | undefined
   >(undefined);
 
+  const quittingRef = useRef(false);
+  const [isQuitting, setIsQuitting] = useState(false);
   const [scratchpadDraft, setScratchpadDraft] = useState("");
   const [scratchpadStatus, setScratchpadStatus] = useState<
     "saved" | "dirty" | "saving"
@@ -523,8 +525,20 @@ export function DesktopApp({
   );
 
   const flushAllPendingScratchpads = useCallback(async (): Promise<void> => {
-    const recordingIds = Array.from(scratchpadQueueRef.current.keys());
-    await Promise.allSettled(recordingIds.map(flushAndAwaitScratchpad));
+    for (let pass = 0; pass < 32; pass += 1) {
+      const pendingIds: string[] = [];
+      for (const [recordingId, entry] of scratchpadQueueRef.current) {
+        if (
+          entry.debounceTimer !== undefined ||
+          entry.inFlight !== undefined ||
+          entry.pendingMarkdown !== undefined
+        ) {
+          pendingIds.push(recordingId);
+        }
+      }
+      if (pendingIds.length === 0) break;
+      await Promise.allSettled(pendingIds.map(flushAndAwaitScratchpad));
+    }
   }, [flushAndAwaitScratchpad]);
 
   useEffect(() => {
@@ -537,9 +551,11 @@ export function DesktopApp({
 
   useEffect(() => {
     if (initialView !== "workspace") return;
-    const unsubscribe = api.lifecycle?.onBeforeQuitFlush(
-      flushAllPendingScratchpads,
-    );
+    const unsubscribe = api.lifecycle?.onBeforeQuitFlush(() => {
+      quittingRef.current = true;
+      setIsQuitting(true);
+      return flushAllPendingScratchpads();
+    });
     const onBeforeUnload = () => {
       void flushAllPendingScratchpads();
     };
@@ -1261,6 +1277,7 @@ export function DesktopApp({
 
   const handleScratchpadChange = useCallback(
     (nextText: string) => {
+      if (quittingRef.current) return;
       setScratchpadDraft(nextText);
       setScratchpadStatus("dirty");
       const targetId = activeDetail?.recordingId;
@@ -1355,7 +1372,7 @@ export function DesktopApp({
   );
 
   const handleGenerateMinutes = useCallback(async (): Promise<void> => {
-    if (activeDetail === undefined) return;
+    if (quittingRef.current || activeDetail === undefined) return;
     const targetRecordingId = activeDetail.recordingId;
     setGeneratingMinutes(true);
     setBanner(undefined);
@@ -1729,6 +1746,7 @@ export function DesktopApp({
     <AgentBridgeProvider {...(bridge !== undefined ? { bridge } : {})}>
       <div
         data-component="cominutes-desktop-app"
+        inert={isQuitting}
         data-theme={theme}
         style={{
           backgroundColor: palette.canvas,
@@ -2489,6 +2507,7 @@ export function DesktopApp({
                           risk="safe"
                           aria-label="Save Scratchpad"
                           onClick={() => {
+                            if (quittingRef.current) return;
                             const entry = getOrCreateScratchpadEntry(
                               activeDetail.recordingId,
                             );

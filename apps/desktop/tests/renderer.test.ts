@@ -5845,7 +5845,13 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
     ]);
   });
 
-  test.each(["idle", "hidden", "two recordings"])(
+  test.each([
+    "idle",
+    "hidden",
+    "two recordings",
+    "edit Beta during Alpha save",
+    "edit after ack during capture seal",
+  ])(
     "bootDesktopApp flushes debounced scratchpad edits from DesktopApp before closing SQLite on before-quit (%s)",
     async (scenario) => {
       const userDataDir = await mkdtemp(
@@ -5858,7 +5864,13 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       const renderer = new EventEmitter();
       const events: string[] = [];
       const quitDone = Promise.withResolvers<void>();
-      const firstSave = Promise.withResolvers<void>();
+      const editBeta = scenario === "edit Beta during Alpha save";
+      const editAfterAck = scenario === "edit after ack during capture seal";
+      const holdAlpha = scenario === "two recordings" || editBeta;
+      const alphaStarted = Promise.withResolvers<void>();
+      const resumeQuit = Promise.withResolvers<void>();
+      const sealStarted = Promise.withResolvers<void>();
+      const acknowledged = Promise.withResolvers<void>();
       const secondSaved = Promise.withResolvers<void>();
       const dispatch = (target: EventEmitter, event: string) => {
         let prevented = false;
@@ -5879,7 +5891,10 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       const lifecycle = createBeforeQuitFlushLifecycle(
         Object.assign(renderer, {
           send(channel: string, payload?: unknown) {
-            if (channel === IPC_CHANNELS.beforeQuitFlushAck) events.push("ack");
+            if (channel === IPC_CHANNELS.beforeQuitFlushAck) {
+              events.push("ack");
+              acknowledged.resolve();
+            }
             ipcMain.emit(channel, { sender: webContents }, payload);
           },
         }),
@@ -5892,6 +5907,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         async loadFile() {},
         async loadURL() {},
       };
+      const runner = createSyntheticTestCaptureRunner();
       const serviceOptions = {
         userDataDir,
         safeStorage: makeFakeSafeStorage(),
@@ -5932,6 +5948,26 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             const inner = await createDesktopServices({
               ...options,
               ...serviceOptions,
+              captureRunner: {
+                ...runner,
+                async start(request) {
+                  const started = await runner.start(request);
+                  if (!started.ok) return started;
+                  return {
+                    ok: true,
+                    value: {
+                      ...started.value,
+                      async stopAndSeal() {
+                        sealStarted.resolve();
+                        await resumeQuit.promise;
+                        const sealed = await started.value.stopAndSeal();
+                        if (sealed.ok) events.push("sealed");
+                        return sealed;
+                      },
+                    },
+                  };
+                },
+              },
             });
             return {
               ...inner,
@@ -5944,18 +5980,28 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         });
         if (booted.status !== "started")
           throw new Error("Expected desktop boot to start");
+        if (editAfterAck) {
+          const started = await booted.services.capture.startRecording({
+            sessionId: "sess-quit-pad",
+            title: "Active capture",
+            flushIntervalMs: 1_000,
+          });
+          expect(started.ok).toBe(true);
+        }
         const recordings = [
           {
             recordingId: "rec-quit-pad-1",
             title: "Meeting Alpha",
             notes: "Unsaved debounced notes before idle quit",
+            persisted: false,
           },
           {
             recordingId: "rec-quit-pad-2",
             title: "Meeting Beta",
             notes: "Second meeting notes",
+            persisted: editBeta,
           },
-        ].slice(0, scenario === "two recordings" ? 2 : 1);
+        ].slice(0, holdAlpha ? 2 : 1);
         for (const [index, recording] of recordings.entries()) {
           const created = await booted.services.vault.createRecording({
             recordingId: recording.recordingId,
@@ -5965,6 +6011,14 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             createdAtMs: 1_760_200_000_000 - index,
           });
           expect(created.ok).toBe(true);
+          if (recording.persisted) {
+            const persisted = await booted.services.metadata.saveScratchpad(
+              recording.recordingId,
+              recording.notes,
+              1_760_200_000_001,
+            );
+            expect(persisted.ok).toBe(true);
+          }
         }
         const { api } = createInProcessPreloadApi(booted.services);
         await withRendererDom("http://localhost:3000/", async (dom) => {
@@ -5977,11 +6031,9 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
                 recordings: {
                   ...api.recordings,
                   async saveScratchpad(payload) {
-                    if (
-                      scenario === "two recordings" &&
-                      payload.recordingId === "rec-quit-pad-1"
-                    ) {
-                      await firstSave.promise;
+                    if (holdAlpha && payload.recordingId === "rec-quit-pad-1") {
+                      alphaStarted.resolve();
+                      await resumeQuit.promise;
                     }
                     const result = await api.recordings.saveScratchpad(payload);
                     events.push(payload.recordingId);
@@ -5994,6 +6046,8 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
               initialView: "workspace",
             }),
           );
+          const pad = () =>
+            slot.container.querySelector('[aria-label="Owner scratchpad"]');
           for (const [index, recording] of recordings.entries()) {
             if (index > 0) {
               await dom.flush(() => {
@@ -6014,12 +6068,12 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
                 ) === recording.title,
               recording.title,
             );
+            if (recording.persisted) {
+              expect(Reflect.get(pad() ?? {}, "value")).toBe(recording.notes);
+              continue;
+            }
             await dom.flush(() => {
-              setControlValue(
-                dom.window,
-                slot.container.querySelector('[aria-label="Owner scratchpad"]'),
-                recording.notes,
-              );
+              setControlValue(dom.window, pad(), recording.notes);
             });
           }
           if (scenario === "hidden") {
@@ -6027,6 +6081,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             expect(visible).toBe(false);
           }
           for (const recording of recordings) {
+            if (recording.persisted) continue;
             expect(
               await booted.services.metadata.getScratchpad(
                 recording.recordingId,
@@ -6034,21 +6089,37 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             ).toEqual({ ok: true, value: undefined });
           }
           expect(events).toEqual([]);
-          await dom.flush(async () => {
+          await dom.flush(() => {
             const firstQuit = dispatch(appEvents, "before-quit");
             expect(firstQuit.prevented).toBe(true);
-            if (scenario === "two recordings") {
-              await secondSaved.promise;
-              await new Promise<void>((resolve) => setImmediate(resolve));
-              expect(events).toEqual(["rec-quit-pad-2"]);
-              firstSave.resolve();
-            }
+          });
+          if (scenario === "two recordings") {
+            await secondSaved.promise;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(events).toEqual(["rec-quit-pad-2"]);
+          } else if (editBeta) {
+            await alphaStarted.promise;
+            expect(events).toEqual([]);
+          } else if (editAfterAck) {
+            await Promise.all([sealStarted.promise, acknowledged.promise]);
+            expect(events).toEqual(["rec-quit-pad-1", "ack"]);
+          }
+          if (editBeta || editAfterAck) {
+            await dom.flush(() => {
+              setControlValue(dom.window, pad(), "Late edit during quit");
+            });
+          }
+          const displayed = Reflect.get(pad() ?? {}, "value");
+          await dom.flush(async () => {
+            resumeQuit.resolve();
             await quitDone.promise;
           });
+          expect(displayed).toBe(recordings.at(-1)?.notes);
           expect(events).toEqual([
             ...(scenario === "two recordings" ? ["rec-quit-pad-2"] : []),
             "rec-quit-pad-1",
             "ack",
+            ...(editAfterAck ? ["sealed"] : []),
             "vault:close",
             "app:quit",
           ]);
@@ -6069,7 +6140,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
           reopened.close();
         }
       } finally {
-        firstSave.resolve();
+        resumeQuit.resolve();
         await rm(userDataDir, { recursive: true, force: true });
       }
     },
