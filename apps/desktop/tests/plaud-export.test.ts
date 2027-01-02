@@ -1775,6 +1775,155 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
     }
   });
 
+  test("normalizes fractional verifyOggWasm durations to integer milliseconds so direct and deferred imports skip idempotently", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-plaud-frac-wasm-dur-"),
+    );
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    try {
+      const metadata = createDesktopMetadataStore(fixture.sql);
+      expect((await metadata.initialize()).ok).toBe(true);
+
+      const ogg10000ms = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 500,
+        serial: 0x999,
+      });
+
+      const directExportDir = join(workDir, "direct-export");
+      const directMeetingDir = join(
+        directExportDir,
+        "Recordings",
+        "2027-01-23 Direct Fractional Wasm",
+      );
+      await mkdir(directMeetingDir, { recursive: true });
+      await writeFile(join(directMeetingDir, "recording.ogg"), ogg10000ms);
+
+      const deferredSummaryDir = join(workDir, "deferred-summary-export");
+      const deferredAudioDir = join(workDir, "deferred-audio-export");
+      const deferredRel = join(
+        "Recordings",
+        "2027-01-24 Deferred Fractional Wasm",
+      );
+      await mkdir(join(deferredSummaryDir, deferredRel), { recursive: true });
+      await mkdir(join(deferredAudioDir, deferredRel), { recursive: true });
+      await writeFile(
+        join(deferredSummaryDir, deferredRel, "summary.txt"),
+        "Initial summary before fractional WASM audio import.",
+      );
+      await writeFile(
+        join(deferredAudioDir, deferredRel, "recording.ogg"),
+        ogg10000ms,
+      );
+
+      const directRecId = plaudExportRecordingId(
+        "Recordings/2027-01-23 Direct Fractional Wasm",
+      );
+      const deferredRecId = plaudExportRecordingId(
+        "Recordings/2027-01-24 Deferred Fractional Wasm",
+      );
+
+      const durationUpdateCalls: Array<{
+        readonly recordingId: string;
+        readonly durationMs: number;
+      }> = [];
+
+      const importer = createPlaudExportImporter({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        tempRootDir: join(workDir, "tmp"),
+        verifyOggWasm: async () => ok({ durationMs: 10_001.5 }),
+        updateRecordingDurationMs: async (recordingId, durationMs, mode) => {
+          durationUpdateCalls.push({ recordingId, durationMs });
+          const res = await metadata.updateRecordingDurationMs(
+            recordingId,
+            durationMs,
+            mode,
+          );
+          return res.ok ? ok(undefined) : err(res.error.message);
+        },
+      });
+
+      const directPass1 = await importer.importExport({
+        sourcePath: directExportDir,
+      });
+      expect(directPass1.ok).toBe(true);
+      if (!directPass1.ok) return;
+      expect(directPass1.value.errors).toEqual([]);
+      expect(directPass1.value.imported).toBe(1);
+      expect(directPass1.value.skipped).toBe(0);
+
+      const directStored = await fixture.vault.getRecording(directRecId);
+      expect(directStored.ok).toBe(true);
+      if (directStored.ok) {
+        expect(directStored.value.durationMs).toBe(10_002);
+      }
+
+      for (let rerun = 0; rerun < 2; rerun++) {
+        const directRerun = await importer.importExport({
+          sourcePath: directExportDir,
+        });
+        expect(directRerun.ok).toBe(true);
+        if (!directRerun.ok) return;
+        expect(directRerun.value.errors).toEqual([]);
+        expect(directRerun.value.imported).toBe(0);
+        expect(directRerun.value.skipped).toBe(1);
+      }
+      expect(durationUpdateCalls).toEqual([]);
+
+      const summaryPass = await importer.importExport({
+        sourcePath: deferredSummaryDir,
+      });
+      expect(summaryPass.ok).toBe(true);
+      if (!summaryPass.ok) return;
+      expect(summaryPass.value.errors).toEqual([]);
+
+      const deferredPass1 = await importer.importExport({
+        sourcePath: deferredAudioDir,
+      });
+      expect(deferredPass1.ok).toBe(true);
+      if (!deferredPass1.ok) return;
+      expect(deferredPass1.value.errors).toEqual([]);
+      expect(deferredPass1.value.imported).toBe(1);
+      expect(deferredPass1.value.skipped).toBe(0);
+
+      const deferredStored = await fixture.vault.getRecording(deferredRecId);
+      expect(deferredStored.ok).toBe(true);
+      if (deferredStored.ok) {
+        expect(deferredStored.value.durationMs).toBe(10_002);
+      }
+      expect(durationUpdateCalls).toEqual([
+        { recordingId: deferredRecId, durationMs: 10_002 },
+      ]);
+
+      for (let rerun = 0; rerun < 2; rerun++) {
+        const deferredRerun = await importer.importExport({
+          sourcePath: deferredAudioDir,
+        });
+        expect(deferredRerun.ok).toBe(true);
+        if (!deferredRerun.ok) return;
+        expect(deferredRerun.value.errors).toEqual([]);
+        expect(deferredRerun.value.imported).toBe(0);
+        expect(deferredRerun.value.skipped).toBe(1);
+      }
+      expect(durationUpdateCalls).toEqual([
+        { recordingId: deferredRecId, durationMs: 10_002 },
+      ]);
+
+      const parsedFractionalTx = parsePlaudTranscriptText(
+        "plaud:export:frac",
+        "00:00:00 Speaker 1\nFractional duration check.",
+        10_001.5,
+      );
+      expect(parsedFractionalTx[0]?.endMs).toBe(10_002);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("normalizeSafeArchivePath and plaudExportRecordingId satisfy exact structural equality [control:plaud-export-import]", () => {
     expect(
       normalizeSafeArchivePath("Recordings\\2027-01-02 Sync/audio.ogg"),

@@ -16,6 +16,7 @@ import {
 import { normalizePlaudOggBytes } from "../capture/ogg";
 import {
   createPlaudExportImporter,
+  normalizeDurationMs,
   type ImportedPlaudSummary,
   type PlaudAudioTranscoder,
   type PlaudExportError,
@@ -736,7 +737,7 @@ export function createPlaudDesktopBridge(
       return err({ kind: "invalid-ogg", message: oggRes.error.message });
     }
     const normalizedBytes = oggRes.value.bytes;
-    let durationMs = oggRes.value.info.durationMs;
+    let durationMs = normalizeDurationMs(oggRes.value.info.durationMs);
     if (deps.verifyOggWasm !== undefined) {
       const wasmRes = await deps.verifyOggWasm(normalizedBytes);
       if (!wasmRes.ok) {
@@ -747,9 +748,14 @@ export function createPlaudDesktopBridge(
       }
       if (
         wasmRes.value.durationMs !== undefined &&
-        wasmRes.value.durationMs > durationMs
+        Number.isFinite(wasmRes.value.durationMs)
       ) {
-        durationMs = wasmRes.value.durationMs;
+        const normalizedWasmDurationMs = normalizeDurationMs(
+          wasmRes.value.durationMs,
+        );
+        if (normalizedWasmDurationMs > durationMs) {
+          durationMs = normalizedWasmDurationMs;
+        }
       }
     }
     return ok({ normalizedBytes, durationMs });

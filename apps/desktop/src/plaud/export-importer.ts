@@ -262,6 +262,13 @@ export function createFfmpegAudioTranscoder(
   };
 }
 
+export function normalizeDurationMs(durationMs: number): number {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    return 0;
+  }
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.round(durationMs));
+}
+
 function parseTimestampMs(match: RegExpExecArray): number {
   const first = Number.parseInt(match[1] ?? "0", 10);
   const second = Number.parseInt(match[2] ?? "0", 10);
@@ -278,6 +285,7 @@ export function parsePlaudTranscriptText(
   rawText: string,
   durationMs: number,
 ): readonly TranscriptSegmentInput[] {
+  const normalizedDurationMs = normalizeDurationMs(durationMs);
   const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = normalized.split("\n");
 
@@ -319,7 +327,7 @@ export function parsePlaudTranscriptText(
       const endMs =
         next !== undefined
           ? Math.max(sec.startMs, next.startMs)
-          : Math.max(sec.startMs + 1_000, durationMs);
+          : Math.max(sec.startMs + 1_000, normalizedDurationMs);
       segments.push({
         segmentId: `${recordingId}:seg:${i}`,
         trackRole: "plaud_mixed",
@@ -344,7 +352,7 @@ export function parsePlaudTranscriptText(
       segmentId: `${recordingId}:seg:0`,
       trackRole: "plaud_mixed",
       startMs: 0,
-      endMs: Math.max(1_000, durationMs),
+      endMs: Math.max(1_000, normalizedDurationMs),
       text: plainText,
       revision: 1,
     },
@@ -541,7 +549,7 @@ async function measureVerifiedOggDurationMs(
   nativeDurationMs: number,
   verifyOggWasm?: PlaudWasmVerifier,
 ): Promise<Result<number, string>> {
-  let durationMs = nativeDurationMs;
+  let durationMs = normalizeDurationMs(nativeDurationMs);
   if (verifyOggWasm !== undefined) {
     const wasmRes = await verifyOggWasm(oggBytes);
     if (!wasmRes.ok) {
@@ -549,10 +557,14 @@ async function measureVerifiedOggDurationMs(
     }
     if (
       wasmRes.value.durationMs !== undefined &&
-      Number.isFinite(wasmRes.value.durationMs) &&
-      wasmRes.value.durationMs > durationMs
+      Number.isFinite(wasmRes.value.durationMs)
     ) {
-      durationMs = wasmRes.value.durationMs;
+      const normalizedWasmDurationMs = normalizeDurationMs(
+        wasmRes.value.durationMs,
+      );
+      if (normalizedWasmDurationMs > durationMs) {
+        durationMs = normalizedWasmDurationMs;
+      }
     }
   }
   return ok(durationMs);
@@ -865,8 +877,9 @@ export function createPlaudExportImporter(
             }
             existingSegmentCount = segsRes.value.length;
             for (const seg of segsRes.value) {
-              if (seg.endMs > existingTranscriptDurationMs) {
-                existingTranscriptDurationMs = seg.endMs;
+              const normalizedEndMs = normalizeDurationMs(seg.endMs);
+              if (normalizedEndMs > existingTranscriptDurationMs) {
+                existingTranscriptDurationMs = normalizedEndMs;
               }
             }
           } else if (existing.error.kind !== "not-found") {
@@ -1281,11 +1294,12 @@ export function createPlaudExportImporter(
                   audioDurationMs,
                 );
                 for (const seg of parsed) {
+                  const normalizedEndMs = normalizeDurationMs(seg.endMs);
                   if (
                     !hasVerifiedAudioDuration &&
-                    seg.endMs > audioDurationMs
+                    normalizedEndMs > audioDurationMs
                   ) {
-                    audioDurationMs = seg.endMs;
+                    audioDurationMs = normalizedEndMs;
                   }
                   allSegments.push(seg);
                 }
@@ -1298,7 +1312,7 @@ export function createPlaudExportImporter(
                 title: bucket.meetingFolder,
                 source: "plaud_note",
                 policy: DEFAULT_RECORDING_POLICY,
-                durationMs: Math.max(0, audioDurationMs),
+                durationMs: normalizeDurationMs(audioDurationMs),
                 createdAtMs: nowMs(),
               });
               if (!created.ok) {
