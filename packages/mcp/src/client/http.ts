@@ -157,7 +157,7 @@ export function createHttpExternalMcpClient(
 
   function buildBaseHeaders(
     accessToken: string | undefined,
-    requestSessionId = sessionId,
+    requestSessionId: string | undefined,
   ): Record<string, string> {
     const headers: Record<string, string> = Object.create(null);
     if (config.headers !== undefined) {
@@ -222,138 +222,155 @@ export function createHttpExternalMcpClient(
     if (!validatedUrl.ok) return validatedUrl;
 
     const timeoutMs = Math.max(1, input.timeoutMs ?? defaultTimeoutMs);
-    const initialTokenRes = await resolveBearerToken(input.signal);
-    if (!initialTokenRes.ok) return initialTokenRes;
-    let accessToken = initialTokenRes.value;
+    const url = validatedUrl.value.toString();
+    const controller = new AbortController();
+    const signal =
+      input.signal === undefined
+        ? controller.signal
+        : AbortSignal.any([input.signal, controller.signal]);
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let responseSession: ReturnType<typeof parseSessionId> | undefined;
-      const post = async (
-        payload: Record<string, unknown>,
-        callbacks: Pick<
-          McpHttpRequest,
-          "onHeaders" | "onEventStreamChunk"
-        > = {},
-      ) =>
+    async function post(
+      payload: Record<string, unknown>,
+      requestSessionId = sessionId,
+      callbacks: Pick<McpHttpRequest, "onHeaders" | "onEventStreamChunk"> = {},
+    ): Promise<Result<McpHttpResponse, ExternalMcpClientError>> {
+      const token = await resolveBearerToken(signal);
+      if (!token.ok) return token;
+      const body = JSON.stringify(payload);
+      const send = (accessToken: string | undefined) =>
         fetchFn({
           ...callbacks,
-          url: validatedUrl.value.toString(),
+          url,
           method: "POST",
-          headers: buildBaseHeaders(
-            accessToken,
-            responseSession?.ok ? responseSession.value : undefined,
-          ),
-          body: JSON.stringify(payload),
+          headers: buildBaseHeaders(accessToken, requestSessionId),
+          body,
           timeoutMs,
           maxResponseBytes,
-          signal: input.signal,
+          signal,
         });
-      const reader =
-        input.expectedId === undefined
-          ? undefined
-          : createSseReader(input.expectedId, (request) => {
-              void post(serverRequestReply(request)).catch(() => undefined);
-            });
-      const transportRes = await post(input.payload, {
-        onHeaders(headers) {
-          responseSession = parseSessionId(headers);
-        },
-        onEventStreamChunk:
-          reader === undefined
-            ? undefined
-            : (text) => responseSession?.ok === false || reader.consume(text),
-      });
-      if (!transportRes.ok) {
-        return transportRes;
-      }
-
-      const response = transportRes.value;
-      if (response.status >= 200 && response.status < 300) {
-        const returnedSession =
-          responseSession ?? parseSessionId(response.headers);
-        if (!returnedSession.ok) return returnedSession;
-        sessionId = returnedSession.value ?? sessionId;
-      }
-
-      if (response.status === 401) {
-        if (attempt === 0 && config.oauth !== undefined) {
-          const refreshed = await oauthClient.refreshAccessToken({
-            serverId: config.serverId,
-            clientId: config.oauth.clientId,
-            tokenEndpoint: config.oauth.tokenEndpoint,
-            resource: config.oauth.resource,
-            failedAccessToken: accessToken,
-            signal: input.signal,
+      let response = await send(token.value);
+      if (
+        response.ok &&
+        response.value.status === 401 &&
+        config.oauth !== undefined
+      ) {
+        const refreshed = await oauthClient.refreshAccessToken({
+          serverId: config.serverId,
+          clientId: config.oauth.clientId,
+          tokenEndpoint: config.oauth.tokenEndpoint,
+          resource: config.oauth.resource,
+          failedAccessToken: token.value,
+          signal,
+        });
+        if (!refreshed.ok) {
+          return err({
+            kind: "unauthorized",
+            message: redactErrorMessage(
+              `HTTP MCP 401 refresh failed (${refreshed.error.kind})`,
+            ),
           });
-          if (!refreshed.ok) {
-            return err({
-              kind: "unauthorized",
-              message: redactErrorMessage(
-                `HTTP MCP 401 refresh failed (${refreshed.error.kind})`,
-              ),
-            });
-          }
-          accessToken = refreshed.value.accessToken;
-          continue;
         }
+        response = await send(refreshed.value.accessToken);
+      }
+      if (response.ok && response.value.status === 401) {
         return err({
           kind: "unauthorized",
           message: "HTTP MCP server rejected bearer credentials with 401",
         });
       }
-
-      if (input.expectedId === undefined) {
-        if (response.status >= 200 && response.status < 300) {
-          return ok(undefined);
-        }
-        return err({
-          kind: "http-error",
-          status: response.status,
-          message: `HTTP MCP notification failed with status ${response.status}`,
-        });
-      }
-
-      if (response.status < 200 || response.status >= 300) {
-        return err({
-          kind: "http-error",
-          status: response.status,
-          message: `HTTP MCP request failed with status ${response.status}`,
-        });
-      }
-
-      const contentType = (
-        response.headers["content-type"] ?? "application/json"
-      ).toLowerCase();
-
-      if (reader !== undefined && contentType.includes("text/event-stream")) {
-        return reader.finish(response.bodyText);
-      }
-
-      let parsedJson: unknown;
-      try {
-        parsedJson = JSON.parse(response.bodyText);
-      } catch {
-        return err({
-          kind: "invalid-response",
-          message: "HTTP MCP server returned invalid JSON",
-        });
-      }
-      const rpcRes = parseJsonRpcMessage(parsedJson);
-      if (!rpcRes.ok) return rpcRes;
-      const msg = rpcRes.value;
-      if (msg.kind !== "response" || msg.id !== input.expectedId) {
-        return err({
-          kind: "invalid-response",
-          message: "HTTP MCP expected a matching JSON-RPC response",
-        });
-      }
-      return msg.outcome;
+      return response;
     }
 
-    return err({
-      kind: "unauthorized",
-      message: "HTTP MCP request failed after bounded refresh retry",
+    let responseSession: ReturnType<typeof parseSessionId> | undefined;
+    let replyError: ExternalMcpClientError | undefined;
+    function failReply(error: ExternalMcpClientError) {
+      replyError ??= error;
+      controller.abort();
+    }
+    async function reply(request: ServerRequest) {
+      const result = await post(
+        serverRequestReply(request),
+        responseSession?.ok ? responseSession.value : undefined,
+      );
+      if (!result.ok) failReply(result.error);
+    }
+    const reader =
+      input.expectedId === undefined
+        ? undefined
+        : createSseReader(input.expectedId, (request) => {
+            void reply(request).catch(() =>
+              failReply({
+                kind: "transport-error",
+                message: "HTTP MCP server request reply failed",
+              }),
+            );
+          });
+    const transportRes = await post(input.payload, sessionId, {
+      onHeaders(headers) {
+        responseSession = parseSessionId(headers);
+      },
+      onEventStreamChunk:
+        reader === undefined
+          ? undefined
+          : (text) => responseSession?.ok === false || reader.consume(text),
     });
+    if (replyError !== undefined) return err(replyError);
+    if (!transportRes.ok) return transportRes;
+
+    const response = transportRes.value;
+    if (response.status >= 200 && response.status < 300) {
+      const returnedSession =
+        responseSession ?? parseSessionId(response.headers);
+      if (!returnedSession.ok) return returnedSession;
+      sessionId = returnedSession.value ?? sessionId;
+    }
+
+    if (input.expectedId === undefined) {
+      if (response.status >= 200 && response.status < 300) {
+        return ok(undefined);
+      }
+      return err({
+        kind: "http-error",
+        status: response.status,
+        message: `HTTP MCP notification failed with status ${response.status}`,
+      });
+    }
+
+    if (response.status < 200 || response.status >= 300) {
+      return err({
+        kind: "http-error",
+        status: response.status,
+        message: `HTTP MCP request failed with status ${response.status}`,
+      });
+    }
+
+    const contentType = (
+      response.headers["content-type"] ?? "application/json"
+    ).toLowerCase();
+
+    if (reader !== undefined && contentType.includes("text/event-stream")) {
+      return reader.finish(response.bodyText);
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(response.bodyText);
+    } catch {
+      return err({
+        kind: "invalid-response",
+        message: "HTTP MCP server returned invalid JSON",
+      });
+    }
+    const rpcRes = parseJsonRpcMessage(parsedJson);
+    if (!rpcRes.ok) return rpcRes;
+    const msg = rpcRes.value;
+    if (msg.kind !== "response" || msg.id !== input.expectedId) {
+      return err({
+        kind: "invalid-response",
+        message: "HTTP MCP expected a matching JSON-RPC response",
+      });
+    }
+    return msg.outcome;
   }
 
   return {

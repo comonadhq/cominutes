@@ -538,6 +538,34 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
     },
   );
 
+  function initializeStream(
+    id: unknown,
+    method: string,
+    accepted: Promise<boolean>,
+  ) {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const send = (message: unknown) =>
+          controller.enqueue(
+            new TextEncoder().encode(
+              "data: " + JSON.stringify(message) + "\n\n",
+            ),
+          );
+        send({ jsonrpc: "2.0", id: "srv-1", method });
+        if (await accepted) {
+          send({ jsonrpc: "2.0", id, result: {} });
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: {
+        "content-type": "text/event-stream",
+        "mcp-session-id": "sess-init-1",
+      },
+    });
+  }
+
   test.each(["ping", "roots/list"])(
     "the SSE initialize response assigns the session before the %s reply",
     async (method) => {
@@ -550,27 +578,7 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
           const rpc: unknown = await req.json();
           if (!isRecord(rpc)) return new Response(null, { status: 400 });
           if (rpc["method"] === "initialize") {
-            const stream = new ReadableStream<Uint8Array>({
-              async start(controller) {
-                const send = (message: unknown) =>
-                  controller.enqueue(
-                    new TextEncoder().encode(
-                      "data: " + JSON.stringify(message) + "\n\n",
-                    ),
-                  );
-                send({ jsonrpc: "2.0", id: "srv-1", method });
-                if (await accepted.promise) {
-                  send({ jsonrpc: "2.0", id: rpc["id"], result: {} });
-                }
-                controller.close();
-              },
-            });
-            return new Response(stream, {
-              headers: {
-                "content-type": "text/event-stream",
-                "mcp-session-id": "sess-init-1",
-              },
-            });
+            return initializeStream(rpc["id"], method, accepted.promise);
           }
           const session = req.headers.get("mcp-session-id");
           posts.push({ method: req.method, session, rpc });
@@ -616,6 +624,176 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
       }
     },
   );
+
+  test.each([
+    "expiry",
+    "refresh skew",
+    "refresh failure",
+    "storage rejection",
+    "one 401",
+    "repeated 401",
+  ])("a delayed SSE request checks the access token on %s", async (outcome) => {
+    const retry = outcome === "one 401" || outcome === "repeated 401";
+    const method = retry ? "roots/list" : "ping";
+    let now = 0;
+    const grants: Array<string | null> = [];
+    const replies: unknown[] = [];
+    const expiredPosts: unknown[] = [];
+    const accepted = Promise.withResolvers<boolean>();
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/token") {
+          const grant = new URLSearchParams(await req.text()).get(
+            "refresh_token",
+          );
+          grants.push(grant);
+          if (grant === "rot-1") {
+            return Response.json({
+              access_token: "short",
+              refresh_token: "rot-2",
+              expires_in: 1,
+            });
+          }
+          if (grant === "rot-2" && outcome !== "refresh failure") {
+            return Response.json({
+              access_token: "fresh",
+              refresh_token: "rot-3",
+              expires_in: 3600,
+            });
+          }
+          if (grant === "rot-3") {
+            return Response.json({ access_token: "retry", expires_in: 3600 });
+          }
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        const rpc: unknown = await req.json();
+        if (!isRecord(rpc)) return new Response(null, { status: 400 });
+        const auth = req.headers.get("authorization");
+        if (
+          rpc["method"] === "initialize" &&
+          auth === "Bearer short" &&
+          now === 0
+        ) {
+          now += outcome === "refresh skew" ? 150 : 1_150;
+          return initializeStream(rpc["id"], method, accepted.promise);
+        }
+        if (
+          auth === "Bearer expired" ||
+          (auth === "Bearer short" && now >= 1_000)
+        )
+          expiredPosts.push(rpc);
+        const session = req.headers.get("mcp-session-id");
+        const valid =
+          auth === (retry ? "Bearer retry" : "Bearer fresh") &&
+          session === "sess-init-1" &&
+          outcome !== "repeated 401";
+        if (rpc["id"] === "srv-1") {
+          replies.push({ auth, session, rpc });
+          if (valid) accepted.resolve(true);
+        }
+        return new Response(null, { status: valid ? 202 : 401 });
+      },
+    });
+    servers.push(server);
+    const base = "http://127.0.0.1:" + server.port;
+    const resource = base + "/mcp";
+    const credentialStore = createInMemoryCredentialStore();
+    await credentialStore.setToken(oauthInput.serverId, {
+      accessToken: "expired",
+      tokenType: "Bearer",
+      expiresAtMs: 0,
+      refreshToken: "rot-1",
+      resource,
+    });
+    const client = createHttpExternalMcpClient(
+      {
+        transport: "http",
+        serverId: oauthInput.serverId,
+        displayName: "Calendar",
+        endpointUrl: resource,
+        oauth: {
+          clientId: oauthInput.clientId,
+          tokenEndpoint: base + "/token",
+          resource,
+        },
+        timeoutMs: 1500,
+      },
+      {
+        credentialStore,
+        oauthClient: createOAuth21Client({
+          credentialStore: {
+            ...credentialStore,
+            async setToken(serverId, token) {
+              if (
+                outcome === "storage rejection" &&
+                token.accessToken === "fresh"
+              )
+                throw new Error("Storage unavailable");
+              return credentialStore.setToken(serverId, token);
+            },
+          },
+          nowMs: () => now,
+        }),
+      },
+    );
+    const unhandled: unknown[] = [];
+    const recordRejection = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", recordRejection);
+    try {
+      const connection = await client.connect();
+      await Bun.sleep(0);
+      expect(unhandled).toEqual([]);
+      expect(expiredPosts).toEqual([]);
+      if (outcome === "refresh failure" || outcome === "storage rejection") {
+        expect(replies).toEqual([]);
+      } else if (retry) {
+        const rpc = {
+          jsonrpc: "2.0",
+          id: "srv-1",
+          error: { code: -32601, message: "Method not found" },
+        };
+        expect(replies).toEqual([
+          { auth: "Bearer fresh", session: "sess-init-1", rpc },
+          { auth: "Bearer retry", session: "sess-init-1", rpc },
+        ]);
+      } else {
+        expect(replies).toEqual([
+          {
+            auth: "Bearer fresh",
+            session: "sess-init-1",
+            rpc: { jsonrpc: "2.0", id: "srv-1", result: {} },
+          },
+        ]);
+      }
+      expect(grants).toEqual(
+        retry ? ["rot-1", "rot-2", "rot-3"] : ["rot-1", "rot-2"],
+      );
+      if (outcome === "storage rejection") {
+        expect(connection).toMatchObject({
+          ok: false,
+          error: { kind: "transport-error" },
+        });
+      } else if (outcome === "refresh failure" || outcome === "repeated 401") {
+        expect(connection).toMatchObject({
+          ok: false,
+          error: { kind: "unauthorized" },
+        });
+      } else {
+        expect(connection).toMatchObject({
+          ok: true,
+          value: { sessionId: "sess-init-1" },
+        });
+      }
+    } finally {
+      process.off("unhandledRejection", recordRejection);
+      accepted.resolve(false);
+      await client.close();
+    }
+  });
 
   test("answers server requests on SSE before the tools/list response", async () => {
     const reply = Promise.withResolvers<unknown>();
