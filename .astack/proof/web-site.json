@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "web-site",
-  "base": "020d9795f8715a1bde49207786ed657e5f4cfe91",
+  "base": "6d697379c0f1165c3fb03c512a1ac363ef47df80",
   "scope": [
     {
       "path": "apps/web/**",
@@ -16,7 +16,7 @@
       "obligation": "WEB-SITE-1"
     },
     {
-      "path": ".astack/proof/web.json",
+      "path": ".astack/proof/b07-s1-people-voiceprints.json",
       "obligation": "WEB-SITE-1"
     },
     {

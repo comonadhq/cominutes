@@ -9,7 +9,9 @@
     "docs/b04-s1-spec.md",
     "docs/b04-s2-spec.md",
     "docs/b03-s1-spec.md",
-    "docs/web-spec.md"
+    "docs/web-spec.md",
+    "docs/b10-s1-spec.md",
+    "docs/b07-s1-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -49,6 +51,8 @@
     "apps/web/tests/demos.test.tsx",
     "apps/web/tests/waitlist.test.tsx",
     "apps/web/tests/deploy.test.ts",
+    "tests/b10-s1.test.ts",
+    "tests/b07-s1.test.ts",
     "apps/web/tests/site.test.tsx",
     "apps/web/tests/shell.test.tsx",
     "apps/web/tests/stage.test.tsx",
@@ -218,6 +222,38 @@
     {
       "criterion": "WEB-DEPLOY-1",
       "controls": ["web-deploy"]
+    },
+    {
+      "criterion": "MCP-OAUTH-1",
+      "controls": ["mcp-oauth"]
+    },
+    {
+      "criterion": "MCP-APPROVAL-1",
+      "controls": ["mcp-approval"]
+    },
+    {
+      "criterion": "MCP-TAINT-1",
+      "controls": ["mcp-taint"]
+    },
+    {
+      "criterion": "MCP-AUDIT-1",
+      "controls": ["mcp-audit", "mcp-redaction"]
+    },
+    {
+      "criterion": "PEOPLE1",
+      "controls": ["b07-s1-people-voiceprints", "b07-alias"]
+    },
+    {
+      "criterion": "MATCH1",
+      "controls": ["b07-match"]
+    },
+    {
+      "criterion": "DELETE1",
+      "controls": ["b07-delete"]
+    },
+    {
+      "criterion": "I4.2",
+      "controls": ["b07-barrier"]
     },
     {
       "criterion": "WEB-SITE-1",
