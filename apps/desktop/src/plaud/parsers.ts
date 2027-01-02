@@ -94,7 +94,7 @@ export function plaudRecordingId(deviceId: string, sessionId: number): string {
       ? String.fromCharCode(byte)
       : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
   }
-  return `plaud:${encoded}:${sessionId}`;
+  return `plaud:v2:${encoded}:${sessionId}`;
 }
 
 export function parseScanOutput(
