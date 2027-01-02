@@ -7,6 +7,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   readlink,
   rm,
@@ -2213,50 +2214,73 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
-  test("preserves competing desktop-session.json replacement file and symlink on EFBIG rollback while removing unreplaced partial files before close", async () => {
+  test("never unlinks competing desktop-session.json file or symlink across EFBIG rollback timings while cleaning partial temp files for retry", async () => {
     const workDir = await mkdtemp(
       join(tmpdir(), "cominutes-cap-efbig-replace-"),
     );
     const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
     const desktopRoot = join(import.meta.dir, "..");
     const externalTarget = join(workDir, "external-target.txt");
     await writeFile(externalTarget, "do-not-delete");
 
     const childScript = [
-      'import { existsSync, renameSync, symlinkSync, unlinkSync } from "node:fs";',
-      'import { open, unlink } from "node:fs/promises";',
+      'import { existsSync, readdirSync, renameSync, symlinkSync } from "node:fs";',
+      'import { lstat, open, unlink } from "node:fs/promises";',
       'import { join } from "node:path";',
       'import { createBlobStore, createVaultRepository } from "@cominutes/core";',
       'import { createDesktopCaptureSupervisor, createSyntheticTestCaptureRunner } from "./src/capture/index";',
       'import { createDesktopBlobFsAdapter, createNodeSha256Adapter } from "./src/storage";',
       'import { createTestSqliteAdapter } from "./tests/helpers";',
-      "const [stagingRootDir, sessionId, mode, replacementSourcePath, externalTargetPath] = process.argv.slice(1);",
-      "if (!stagingRootDir || !sessionId || !mode || !replacementSourcePath || !externalTargetPath) process.exit(2);",
+      "const [stagingRootDir, sessionId, mode, timing, replacementSourcePath, externalTargetPath] = process.argv.slice(1);",
+      "if (!stagingRootDir || !sessionId || !mode || !timing || !replacementSourcePath || !externalTargetPath) process.exit(2);",
       "const probePath = `${stagingRootDir}-probe-${sessionId}`;",
       'const probeHandle = await open(probePath, "wx", 0o600);',
       "const fileHandleProto = Object.getPrototypeOf(probeHandle);",
+      "const probeStat = await lstat(probePath, { bigint: true });",
+      "const bigIntStatsProto = Object.getPrototypeOf(probeStat);",
       "await probeHandle.close();",
       "await unlink(probePath);",
-      'const metaPath = join(stagingRootDir, sessionId, "desktop-session.json");',
+      "const sessionDir = join(stagingRootDir, sessionId);",
+      'const metaPath = join(sessionDir, "desktop-session.json");',
       "const origWriteFile = fileHandleProto.writeFile;",
       "const origClose = fileHandleProto.close;",
+      "const origIsFile = bigIntStatsProto.isFile;",
       "let interceptedWrite = false;",
-      "let metaExistedAtClose;",
+      "let placedCompeting = false;",
+      "let metaExistedDuringWrite;",
+      "let tmpFilesDuringWrite = 0;",
+      "const placeCompeting = () => {",
+      "  if (placedCompeting) return;",
+      "  placedCompeting = true;",
+      '  if (mode === "file") {',
+      "    renameSync(replacementSourcePath, metaPath);",
+      '  } else if (mode === "symlink") {',
+      "    const tmpLinkPath = join(stagingRootDir, `.competing-link-${sessionId}`);",
+      "    symlinkSync(externalTargetPath, tmpLinkPath);",
+      "    renameSync(tmpLinkPath, metaPath);",
+      "  }",
+      "};",
       "fileHandleProto.writeFile = function (...args) {",
-      "  if (!interceptedWrite && existsSync(metaPath)) {",
+      "  if (!interceptedWrite && existsSync(sessionDir)) {",
       "    interceptedWrite = true;",
-      '    if (mode === "file") {',
-      "      renameSync(replacementSourcePath, metaPath);",
-      '    } else if (mode === "symlink") {',
-      "      unlinkSync(metaPath);",
-      "      symlinkSync(externalTargetPath, metaPath);",
+      "    metaExistedDuringWrite = existsSync(metaPath);",
+      '    tmpFilesDuringWrite = readdirSync(sessionDir).filter((name) => name.startsWith(".desktop-session.") && name.endsWith(".tmp")).length;',
+      '    if (timing === "during-write") {',
+      "      placeCompeting();",
       "    }",
       "  }",
       "  return origWriteFile.apply(this, args);",
       "};",
+      "bigIntStatsProto.isFile = function (...args) {",
+      '  if (interceptedWrite && timing === "post-lstat" && !placedCompeting) {',
+      "    placeCompeting();",
+      "  }",
+      "  return origIsFile.apply(this, args);",
+      "};",
       "fileHandleProto.close = function (...args) {",
-      "  if (interceptedWrite && metaExistedAtClose === undefined) {",
-      "    metaExistedAtClose = existsSync(metaPath);",
+      '  if (interceptedWrite && timing === "post-lstat" && !placedCompeting) {',
+      "    placeCompeting();",
       "  }",
       "  return origClose.apply(this, args);",
       "};",
@@ -2280,7 +2304,7 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       "try {",
       "  const res = await supervisor.startRecording({",
       "    sessionId,",
-      '    title: "T".repeat(8_192),',
+      '    title: timing === "after-mkdir" ? \'"\'.repeat(2 * 1024 * 1024) : "T".repeat(8_192),',
       "    flushIntervalMs: 100,",
       "  });",
       "  process.stdout.write(JSON.stringify({",
@@ -2289,31 +2313,52 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       "    errorMessage: res.ok ? undefined : res.error.message,",
       "    status: supervisor.getState().status,",
       "    interceptedWrite,",
-      "    metaExistedAtClose,",
+      "    placedCompeting,",
+      "    metaExistedDuringWrite,",
+      "    tmpFilesDuringWrite,",
       "  }));",
       "} finally {",
       "  fileHandleProto.writeFile = origWriteFile;",
       "  fileHandleProto.close = origClose;",
+      "  bigIntStatsProto.isFile = origIsFile;",
       "  sql.close();",
+      "}",
+    ].join("\n");
+
+    const racerScript = [
+      'import { existsSync, renameSync, symlinkSync } from "node:fs";',
+      "const [sessionDir, metaPath, mode, replacementSourcePath, linkTarget, tmpLinkPath] = process.argv.slice(1);",
+      "if (!sessionDir || !metaPath || !mode || !replacementSourcePath || !linkTarget || !tmpLinkPath) process.exit(2);",
+      'process.stdout.write("ready\\n");',
+      "const deadline = Date.now() + 5_000;",
+      "while (!existsSync(sessionDir) && Date.now() < deadline) {}",
+      "if (!existsSync(sessionDir)) process.exit(3);",
+      'if (mode === "symlink") {',
+      "  symlinkSync(linkTarget, tmpLinkPath);",
+      "  renameSync(tmpLinkPath, metaPath);",
+      "} else {",
+      "  renameSync(replacementSourcePath, metaPath);",
       "}",
     ].join("\n");
 
     const runScenario = (
       sessionId: string,
       mode: "file" | "symlink" | "none",
+      timing: "post-lstat" | "during-write" | "after-mkdir",
       replacementSourcePath: string,
     ) => {
       const child = spawnSync(
         "bash",
         [
           "-c",
-          'trap "" XFSZ; ulimit -f 1; exec "$1" -e "$2" "$3" "$4" "$5" "$6" "$7"',
+          'trap "" XFSZ; ulimit -f 1; exec "$1" -e "$2" "$3" "$4" "$5" "$6" "$7" "$8"',
           "_",
           process.execPath,
           childScript,
           stagingDir,
           sessionId,
           mode,
+          timing,
           replacementSourcePath,
           externalTarget,
         ],
@@ -2335,54 +2380,147 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
             : "",
         status: record["status"],
         interceptedWrite: record["interceptedWrite"],
-        metaExistedAtClose: record["metaExistedAtClose"],
+        placedCompeting: record["placedCompeting"],
+        metaExistedDuringWrite: record["metaExistedDuringWrite"],
+        tmpFilesDuringWrite: record["tmpFilesDuringWrite"],
       };
     };
 
     try {
-      const replacementSourcePath = join(workDir, "replacement-meta.json");
       const replacementPayload = '{"owner":"competing-replacement"}';
-      await writeFile(replacementSourcePath, replacementPayload);
-      const replacementStat = await lstat(replacementSourcePath, {
-        bigint: true,
-      });
+      const hookedTimings: ReadonlyArray<"post-lstat" | "during-write"> = [
+        "post-lstat",
+        "during-write",
+      ];
 
-      const fileSessionId = "sess-efbig-replace-file";
-      const fileSessionDir = join(stagingDir, fileSessionId);
-      const fileMetaPath = join(fileSessionDir, "desktop-session.json");
-      const fileAttempt = runScenario(
-        fileSessionId,
-        "file",
-        replacementSourcePath,
-      );
-      expect(fileAttempt.ok).toBe(false);
-      expect(fileAttempt.errorKind).toBe("storage-error");
-      expect(fileAttempt.errorMessage).toContain("EFBIG");
-      expect(fileAttempt.status).toBe("Idle");
-      expect(fileAttempt.interceptedWrite).toBe(true);
-      expect(existsSync(fileSessionDir)).toBe(true);
-      expect(existsSync(fileMetaPath)).toBe(true);
-      const survivingFileStat = await lstat(fileMetaPath, { bigint: true });
-      expect(survivingFileStat.isSymbolicLink()).toBe(false);
-      expect(survivingFileStat.isFile()).toBe(true);
-      expect(survivingFileStat.dev).toBe(replacementStat.dev);
-      expect(survivingFileStat.ino).toBe(replacementStat.ino);
-      expect(await readFile(fileMetaPath, "utf8")).toBe(replacementPayload);
+      for (const timing of hookedTimings) {
+        const replacementSourcePath = join(
+          workDir,
+          `replacement-${timing}.json`,
+        );
+        await writeFile(replacementSourcePath, replacementPayload);
+        const replacementStat = await lstat(replacementSourcePath, {
+          bigint: true,
+        });
 
-      const linkSessionId = "sess-efbig-replace-link";
-      const linkSessionDir = join(stagingDir, linkSessionId);
-      const linkMetaPath = join(linkSessionDir, "desktop-session.json");
-      const linkAttempt = runScenario(linkSessionId, "symlink", externalTarget);
-      expect(linkAttempt.ok).toBe(false);
-      expect(linkAttempt.errorKind).toBe("storage-error");
-      expect(linkAttempt.errorMessage).toContain("EFBIG");
-      expect(linkAttempt.status).toBe("Idle");
-      expect(linkAttempt.interceptedWrite).toBe(true);
-      expect(existsSync(linkSessionDir)).toBe(true);
-      const survivingLinkStat = await lstat(linkMetaPath);
-      expect(survivingLinkStat.isSymbolicLink()).toBe(true);
-      expect(await readlink(linkMetaPath)).toBe(externalTarget);
-      expect(await readFile(externalTarget, "utf8")).toBe("do-not-delete");
+        const fileSessionId = `sess-efbig-${timing}-file`;
+        const fileSessionDir = join(stagingDir, fileSessionId);
+        const fileMetaPath = join(fileSessionDir, "desktop-session.json");
+        const fileAttempt = runScenario(
+          fileSessionId,
+          "file",
+          timing,
+          replacementSourcePath,
+        );
+        expect(fileAttempt.ok).toBe(false);
+        expect(fileAttempt.errorKind).toBe("storage-error");
+        expect(fileAttempt.errorMessage).toContain("EFBIG");
+        expect(fileAttempt.status).toBe("Idle");
+        expect(fileAttempt.interceptedWrite).toBe(true);
+        expect(fileAttempt.placedCompeting).toBe(true);
+        expect(existsSync(fileSessionDir)).toBe(true);
+        expect(existsSync(fileMetaPath)).toBe(true);
+        expect(fileAttempt.metaExistedDuringWrite).toBe(false);
+        expect(fileAttempt.tmpFilesDuringWrite).toBe(1);
+        expect(await readdir(fileSessionDir)).toEqual(["desktop-session.json"]);
+        const survivingFileStat = await lstat(fileMetaPath, { bigint: true });
+        expect(survivingFileStat.isSymbolicLink()).toBe(false);
+        expect(survivingFileStat.isFile()).toBe(true);
+        expect(survivingFileStat.dev).toBe(replacementStat.dev);
+        expect(survivingFileStat.ino).toBe(replacementStat.ino);
+        expect(await readFile(fileMetaPath, "utf8")).toBe(replacementPayload);
+
+        const linkSessionId = `sess-efbig-${timing}-link`;
+        const linkSessionDir = join(stagingDir, linkSessionId);
+        const linkMetaPath = join(linkSessionDir, "desktop-session.json");
+        const linkAttempt = runScenario(
+          linkSessionId,
+          "symlink",
+          timing,
+          externalTarget,
+        );
+        expect(linkAttempt.ok).toBe(false);
+        expect(linkAttempt.errorKind).toBe("storage-error");
+        expect(linkAttempt.errorMessage).toContain("EFBIG");
+        expect(linkAttempt.status).toBe("Idle");
+        expect(linkAttempt.interceptedWrite).toBe(true);
+        expect(linkAttempt.placedCompeting).toBe(true);
+        expect(existsSync(linkSessionDir)).toBe(true);
+        expect(linkAttempt.metaExistedDuringWrite).toBe(false);
+        expect(linkAttempt.tmpFilesDuringWrite).toBe(1);
+        expect(await readdir(linkSessionDir)).toEqual(["desktop-session.json"]);
+        const survivingLinkStat = await lstat(linkMetaPath);
+        expect(survivingLinkStat.isSymbolicLink()).toBe(true);
+        expect(await readlink(linkMetaPath)).toBe(externalTarget);
+        expect(await readFile(externalTarget, "utf8")).toBe("do-not-delete");
+      }
+
+      const afterMkdirVariants: ReadonlyArray<{
+        readonly sessionId: string;
+        readonly mode: "file" | "symlink";
+      }> = [
+        { sessionId: "sess-efbig-after-mkdir-file", mode: "file" },
+        { sessionId: "sess-efbig-after-mkdir-link", mode: "symlink" },
+      ];
+      for (const variant of afterMkdirVariants) {
+        const sessionDir = join(stagingDir, variant.sessionId);
+        const metaPath = join(sessionDir, "desktop-session.json");
+        const replacementSourcePath = join(
+          workDir,
+          `replacement-${variant.sessionId}.json`,
+        );
+        await writeFile(replacementSourcePath, replacementPayload);
+        const replacementStat = await lstat(replacementSourcePath, {
+          bigint: true,
+        });
+        const tmpLinkPath = join(workDir, `racer-link-${variant.sessionId}`);
+        const writer = spawn(
+          process.execPath,
+          [
+            "-e",
+            racerScript,
+            sessionDir,
+            metaPath,
+            variant.mode,
+            replacementSourcePath,
+            externalTarget,
+            tmpLinkPath,
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        const closed = once(writer, "close");
+        await once(writer.stdout, "data");
+
+        const attempt = runScenario(
+          variant.sessionId,
+          variant.mode,
+          "after-mkdir",
+          replacementSourcePath,
+        );
+        const [exitCode] = await closed;
+
+        expect(exitCode).toBe(0);
+        expect(attempt.ok).toBe(false);
+        expect(attempt.errorKind).toBe("storage-error");
+        expect(attempt.errorMessage).toContain("EFBIG");
+        expect(attempt.status).toBe("Idle");
+        expect(attempt.interceptedWrite).toBe(true);
+        expect(attempt.tmpFilesDuringWrite).toBe(1);
+        expect(existsSync(sessionDir)).toBe(true);
+        expect(await readdir(sessionDir)).toEqual(["desktop-session.json"]);
+        const metaStat = await lstat(metaPath, { bigint: true });
+        if (variant.mode === "symlink") {
+          expect(metaStat.isSymbolicLink()).toBe(true);
+          expect(await readlink(metaPath)).toBe(externalTarget);
+          expect(await readFile(externalTarget, "utf8")).toBe("do-not-delete");
+        } else {
+          expect(metaStat.isSymbolicLink()).toBe(false);
+          expect(metaStat.isFile()).toBe(true);
+          expect(metaStat.dev).toBe(replacementStat.dev);
+          expect(metaStat.ino).toBe(replacementStat.ino);
+          expect(await readFile(metaPath, "utf8")).toBe(replacementPayload);
+        }
+      }
 
       const normalSessionId = "sess-efbig-no-replace";
       const normalSessionDir = join(stagingDir, normalSessionId);
@@ -2390,6 +2528,7 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       const normalAttempt = runScenario(
         normalSessionId,
         "none",
+        "during-write",
         externalTarget,
       );
       expect(normalAttempt.ok).toBe(false);
@@ -2397,10 +2536,42 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       expect(normalAttempt.errorMessage).toContain("EFBIG");
       expect(normalAttempt.status).toBe("Idle");
       expect(normalAttempt.interceptedWrite).toBe(true);
-      expect(normalAttempt.metaExistedAtClose).toBe(false);
+      expect(normalAttempt.metaExistedDuringWrite).toBe(false);
+      expect(normalAttempt.tmpFilesDuringWrite).toBe(1);
       expect(existsSync(normalMetaPath)).toBe(false);
       expect(existsSync(normalSessionDir)).toBe(false);
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: createSyntheticTestCaptureRunner(() => 6_000),
+        nowMs: () => 6_000,
+      });
+      const retryStart = await supervisor.startRecording({
+        sessionId: normalSessionId,
+        title: "Clean Retry After EFBIG Temp Rollback",
+        flushIntervalMs: 100,
+      });
+      expect(retryStart.ok).toBe(true);
+      const liveEntries = await readdir(normalSessionDir);
+      expect(liveEntries).toContain("desktop-session.json");
+      expect(
+        liveEntries.some(
+          (name) =>
+            name.startsWith(".desktop-session.") && name.endsWith(".tmp"),
+        ),
+      ).toBe(false);
+      const retrySealed = await supervisor.stopRecording();
+      expect(retrySealed.ok).toBe(true);
+      if (retrySealed.ok) {
+        expect(retrySealed.value.recordingId).toBe(
+          `capture:${normalSessionId}`,
+        );
+      }
     } finally {
+      fixture.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
