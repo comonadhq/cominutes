@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import endpoint, { subscribe } from "../../../api/waitlist";
+import * as endpoint from "../src/app/api/waitlist/route";
+import { subscribe } from "../src/subscribe";
 import { act } from "react";
 import { mount, page } from "./dom";
 import { Waitlist } from "../src/Waitlist";
@@ -8,8 +9,20 @@ const domain = "example.com";
 const reader = "reader@" + domain;
 const site = "https://example.com";
 const config = { key: "fixture", topic: "release" };
-test("the Vercel route rejects a GET before contacting Resend", async () => {
-  expect((await endpoint.fetch(new Request(site))).status).toBe(405);
+test("the route rejects every method but POST before contacting Resend", async () => {
+  for (const method of [
+    "GET",
+    "HEAD",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "OPTIONS",
+  ] as const) {
+    const response = await endpoint[method](new Request(site, { method }));
+    expect([method, response.status]).toEqual([method, 405]);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  }
+  expect((await endpoint.POST(post({ email: "reader@" }))).status).toBe(400);
 });
 function post(data: unknown, origin = site) {
   return new Request(site + "/api/waitlist", {
@@ -18,6 +31,26 @@ function post(data: unknown, origin = site) {
     body: JSON.stringify(data),
   });
 }
+test("the origin check uses the requested host when Next.js rewrites the URL", async () => {
+  const internal = "http://localhost:3000";
+  for (const [host, origin, status] of [
+    ["127.0.0.1:3000", "http://127.0.0.1:3000", 400],
+    ["127.0.0.1:3000", internal, 403],
+    ["127.0.0.1:3000", "https://127.0.0.1:3000", 403],
+    ["bad host", internal, 403],
+  ] as const) {
+    const request = new Request(internal + "/api/waitlist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", host, origin },
+      body: "{}",
+    });
+    expect([host, origin, (await endpoint.POST(request)).status]).toEqual([
+      host,
+      origin,
+      status,
+    ]);
+  }
+});
 test("[control:web-topic] new signups join only the release topic, even with unrelated default opt-ins", async () => {
   const calls: Request[] = [];
   const response = await subscribe(

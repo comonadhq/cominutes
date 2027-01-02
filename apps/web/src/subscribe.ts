@@ -39,6 +39,13 @@ function otherTopics(raw: unknown, release: string) {
 
 const address =
   /^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+function requestedOrigin(request: Request) {
+  const url = new URL(request.url);
+  const host = request.headers.get("host");
+  if (host === null) return url.origin;
+  return URL.parse(url.protocol + "//" + host)?.origin;
+}
+
 export async function subscribe(
   request: Request,
   { key, topic }: Settings,
@@ -46,7 +53,7 @@ export async function subscribe(
 ) {
   if (request.method !== "POST") return reply(405);
   const origin = request.headers.get("origin");
-  if (origin && origin !== new URL(request.url).origin) return reply(403);
+  if (origin && origin !== requestedOrigin(request)) return reply(403);
   if (
     request.headers.get("content-type")?.split(";")[0]?.trim() !==
     "application/json"
@@ -119,16 +126,3 @@ export async function subscribe(
     return reply(503);
   }
 }
-
-export default {
-  fetch(request: Request) {
-    return subscribe(
-      request,
-      {
-        key: process.env.RESEND_API_KEY,
-        topic: process.env.RESEND_WAITLIST_TOPIC_ID,
-      },
-      (r) => fetch(r),
-    );
-  },
-};

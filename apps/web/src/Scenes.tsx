@@ -1,3 +1,5 @@
+"use client";
+
 import { memo, useState } from "react";
 import { Icon } from "./Icon";
 import type { Rendering } from "./lifecycle";

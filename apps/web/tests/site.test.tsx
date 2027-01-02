@@ -2,11 +2,14 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Window } from "happy-dom";
-import { renderPage } from "../src/prerender";
+import type { Metadata } from "next";
+import { GET as llmsRoute } from "../src/app/llms.txt/route";
+import robotsRoute from "../src/app/robots";
+import sitemapRoute from "../src/app/sitemap";
 import { pages } from "../src/site";
+import { renderRoute, routeMetadata, routePaths, siteMetadata } from "./render";
 
 const root = join(import.meta.dir, "..");
-const template = readFileSync(join(root, "index.html"), "utf8");
 const asset = (name: string) => readFileSync(join(root, "public", name));
 const win = new Window({
   settings: {
@@ -16,12 +19,12 @@ const win = new Window({
   },
 });
 const parser = new win.DOMParser();
-const home = { index: [], models: [] };
 
 function render(path: string) {
-  return parser.parseFromString(renderPage(path, template, home), "text/html");
+  return parser.parseFromString(renderRoute(path), "text/html");
 }
-type Doc = ReturnType<typeof render>;
+const absolute = (url: unknown) =>
+  new URL(String(url), String(siteMetadata.metadataBase)).href;
 
 const routes = [
   "/",
@@ -35,17 +38,13 @@ const routes = [
   "/terms",
 ];
 const docs = new Map(routes.map((path) => [path, render(path)]));
-function doc(path: string): Doc {
+function doc(path: string) {
   const found = docs.get(path);
   if (!found) throw new Error("Missing route " + path);
   return found;
 }
+type Doc = ReturnType<typeof render>;
 const text = (path: string) => doc(path).body.textContent ?? "";
-function meta(page: Doc, key: string) {
-  return page
-    .querySelector(`meta[name="${key}"], meta[property="${key}"]`)
-    ?.getAttribute("content");
-}
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -61,40 +60,61 @@ function graph(page: Doc) {
 }
 const types = (path: string) => graph(doc(path)).map((n) => n["@type"]);
 
+const image = {
+  url: "/og-image.png",
+  width: 1200,
+  height: 630,
+  alt: "CoMinutes. Your meetings stay on your devices.",
+};
+
 test("[control:web-prerender] every route renders body content and its own search metadata", () => {
   expect(pages.map((p) => String(p.path))).toEqual(routes);
+  expect(routePaths).toEqual([...routes].sort());
+  expect(String(siteMetadata.metadataBase)).toBe("https://cominutes.com/");
   const titles = new Set<string>();
   for (const [path, page] of docs) {
     const url = "https://cominutes.com" + path;
+    const { title, description, alternates, openGraph, twitter }: Metadata =
+      routeMetadata(path);
     expect(page.documentElement.getAttribute("lang")).toBe("en-GB");
-    expect(page.title.length).toBeLessThanOrEqual(60);
-    titles.add(page.title);
-    const description = meta(page, "description") ?? "";
+    if (typeof title !== "string" || typeof description !== "string")
+      throw new Error("Missing title or description on " + path);
+    expect(title.length).toBeLessThanOrEqual(60);
+    titles.add(title);
     expect(description.length).toBeGreaterThan(70);
     expect(description.length).toBeLessThanOrEqual(155);
-    expect(
-      page.querySelector('link[rel="canonical"]')?.getAttribute("href"),
-    ).toBe(url);
-    expect(meta(page, "og:url")).toBe(url);
-    expect(meta(page, "og:title")).toBe(page.title);
-    expect(meta(page, "og:description")).toBe(description);
-    expect(meta(page, "og:site_name")).toBe("CoMinutes");
-    expect(meta(page, "og:type")).toMatch(/^(website|article)$/);
-    expect(meta(page, "og:image")).toBe("https://cominutes.com/og-image.png");
-    expect(meta(page, "twitter:card")).toBe("summary_large_image");
+    expect(absolute(alternates?.canonical)).toBe(url);
+    expect(absolute(openGraph?.url)).toBe(url);
+    expect(openGraph).toMatchObject({
+      title,
+      description,
+      siteName: "CoMinutes",
+      locale: "en_GB",
+      images: [image],
+    });
+    expect(openGraph && "type" in openGraph ? openGraph.type : "").toMatch(
+      /^(website|article)$/,
+    );
+    expect(twitter).toEqual({
+      card: "summary_large_image",
+      title,
+      description,
+      images: [image],
+    });
     expect(page.querySelectorAll("h1").length).toBe(1);
     expect(graph(page).length).toBeGreaterThan(0);
-    for (const script of page.querySelectorAll("script")) {
-      const kind = script.getAttribute("type");
-      expect(kind === "application/ld+json" || script.hasAttribute("src")).toBe(
-        true,
-      );
-    }
   }
   expect(titles.size).toBe(routes.length);
-  expect(doc("/").title).toBe(
+  expect(routeMetadata("/").title).toBe(
     "CoMinutes: Local-First, Open-Source Meeting Recorder for Mac",
   );
+  expect(routeMetadata("/").description?.length).toBe(152);
+  expect(routeMetadata("/about").openGraph).toMatchObject({
+    type: "article",
+    publishedTime: "2027-01-02",
+    modifiedTime: "2027-01-02",
+  });
+  expect(routeMetadata("/about").authors).toEqual([{ name: "Alex Vakhitov" }]);
   expect(doc("/").querySelector("h1")?.textContent).toBe(
     "Your meetings stay on your devices.",
   );
@@ -143,27 +163,31 @@ test("[control:web-schema] structured data matches each route and the visible FA
   }
 });
 
-test("[control:web-404] trailing slashes resolve and unknown paths render a noindex 404", () => {
-  expect(render("/about/").title).toBe(doc("/about").title);
+test("[control:web-404] unknown paths render the 404 page without a canonical URL", () => {
   const missing = render("/no-such-page");
   expect(missing.querySelector("h1")?.textContent).toBe("Page not found");
-  expect(meta(missing, "robots")).toBe("noindex");
-  expect(missing.querySelector('link[rel="canonical"]')).toBeNull();
+  expect(routeMetadata("/no-such-page")).toEqual({
+    title: "Page not found | CoMinutes",
+  });
+  expect(siteMetadata.alternates).toBeUndefined();
 });
 
-test("[control:web-crawl] crawl files and social assets cover every route", () => {
-  const robots = asset("robots.txt").toString();
-  expect(robots).toContain("User-agent: *\nAllow: /");
-  expect(robots).toContain("Sitemap: https://cominutes.com/sitemap.xml");
-  const sitemap = asset("sitemap.xml").toString();
-  expect(
-    [
-      ...sitemap.matchAll(
-        /<loc>(.*?)<\/loc>\s*<lastmod>2027-01-02<\/lastmod>/g,
-      ),
-    ].map((m) => m[1]),
-  ).toEqual(routes.map((path) => "https://cominutes.com" + path));
-  const llms = asset("llms.txt").toString();
+test("[control:web-crawl] crawl files and social assets cover every route", async () => {
+  expect(robotsRoute()).toEqual({
+    rules: { userAgent: "*", allow: "/" },
+    sitemap: "https://cominutes.com/sitemap.xml",
+  });
+  expect(sitemapRoute()).toEqual(
+    routes.map((path) => ({
+      url: "https://cominutes.com" + path,
+      lastModified: "2027-01-02",
+    })),
+  );
+  const response = llmsRoute();
+  expect(response.headers.get("content-type")).toBe(
+    "text/plain; charset=utf-8",
+  );
+  const llms = await response.text();
   for (const path of routes)
     expect(llms).toContain(`(https://cominutes.com${path})`);
   expect(llms).toContain("https://github.com/vahaah/plaud-link");
@@ -213,7 +237,7 @@ test("[control:web-legal] legal notices appear verbatim where required", () => {
 test("[control:web-voice] prose avoids long dashes, semicolons, clichés and internal rule IDs", () => {
   for (const [path, page] of docs) {
     const copy = render(path);
-    for (const el of copy.querySelectorAll("pre, code")) el.remove();
+    for (const el of copy.querySelectorAll("pre, code, script")) el.remove();
     const prose = copy.body.textContent ?? "";
     expect({ path, hit: prose.match(/.{0,30}[—–;].{0,30}/)?.[0] }).toEqual({
       path,

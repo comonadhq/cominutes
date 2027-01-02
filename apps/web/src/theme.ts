@@ -1,13 +1,11 @@
-import { useSyncExternalStore } from "react";
 import {
   DesignTokens,
   resolvePalette,
   type ColorMode,
 } from "@cominutes/ui/tokens";
-import { savePreference } from "./storage";
 
-const themeKey = "cominutes-theme";
-const lightQuery = "(prefers-color-scheme: light)";
+export const themeKey = "cominutes-theme";
+export const lightQuery = "(prefers-color-scheme: light)";
 
 export const sceneColors = {
   dark: { mic: "#9795ff", system: "#60bdf8", glow: "#6565ff", ceiling: 0.18 },
@@ -67,37 +65,4 @@ export const themeCss =
   `@media ${lightQuery}{:root:not([data-mode]){${palette("light")}}}` +
   `:root[data-mode="light"]{${palette("light")}}`;
 
-function parseMode(value: string | null | undefined): ColorMode | undefined {
-  return value === "light" || value === "dark" ? value : undefined;
-}
-
-function currentMode(): ColorMode {
-  return (
-    parseMode(document.documentElement.dataset.mode) ??
-    (window.matchMedia(lightQuery).matches ? "light" : "dark")
-  );
-}
-
-function subscribe(notify: () => void) {
-  const observer = new window.MutationObserver(notify);
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["data-mode"],
-  });
-  const media = window.matchMedia(lightQuery);
-  media.addEventListener("change", notify);
-  return () => {
-    observer.disconnect();
-    media.removeEventListener("change", notify);
-  };
-}
-
-export function useTheme() {
-  return useSyncExternalStore<ColorMode>(subscribe, currentMode, () => "dark");
-}
-
-export function toggleTheme() {
-  const next = currentMode() === "dark" ? "light" : "dark";
-  document.documentElement.dataset.mode = next;
-  savePreference(themeKey, next);
-}
+export const restoreTheme = `try{var m=localStorage.getItem("${themeKey}");if(m==="light"||m==="dark")document.documentElement.dataset.mode=m}catch(e){document.documentElement.removeAttribute("data-mode")}`;

@@ -1,12 +1,12 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { analyticsOptedOut, setAnalyticsOptOut } from "./analytics";
-import { App, type HomeData } from "./App";
+import type { ReactNode } from "react";
+import { AnalyticsChoice } from "./AnalyticsChoice";
 import { inline, slug, type Article, type Block } from "./content/blocks";
 import { faqs } from "./content/faq";
 import { Icon } from "./Icon";
 import { company, founder, published } from "./links";
-import { JoinButton, Shell, type OpenWaitlist } from "./Shell";
-import { breadcrumbs, findPage, guides, type Body, type Page } from "./site";
+import { JoinButton, Shell } from "./Shell";
+import { breadcrumbs, guides, type ContentPage, type Page } from "./site";
+import { StructuredData } from "./StructuredData";
 
 function Text({ source }: { source: string }) {
   return inline(source).map((part, i) => {
@@ -29,34 +29,6 @@ function Text({ source }: { source: string }) {
       }
     }
   });
-}
-
-type Choice = "loading" | "counted" | "excluded" | "blocked";
-
-function AnalyticsChoice() {
-  const [choice, set] = useState<Choice>("loading");
-  useEffect(() => set(analyticsOptedOut() ? "excluded" : "counted"), []);
-  const excluded = choice === "excluded";
-  function toggle() {
-    if (!setAnalyticsOptOut(!excluded)) set("blocked");
-    else set(excluded ? "counted" : "excluded");
-  }
-  return (
-    <div className="instrument callout accent">
-      <p aria-live="polite">
-        {choice === "blocked"
-          ? "Your browser blocked local storage, so we couldn’t save that choice."
-          : excluded
-            ? "Visits from this browser aren’t counted."
-            : "Visits from this browser are counted in our aggregate analytics."}
-      </p>
-      <div className="controls">
-        <button disabled={choice === "loading"} onClick={toggle}>
-          {excluded ? "Count my visits again" : "Opt out of analytics"}
-        </button>
-      </div>
-    </div>
-  );
 }
 
 function BlockView({ block }: { block: Block }) {
@@ -179,27 +151,20 @@ function PageHead({
   );
 }
 
-function Closing({ open }: { open: OpenWaitlist }) {
+function Closing() {
   return (
     <section className="card next">
       <div>
         <h2>Get CoMinutes when it launches on Mac.</h2>
         <p>Join the waitlist and we’ll email you once, at launch.</p>
       </div>
-      <JoinButton open={open} />
+      <JoinButton />
     </section>
   );
 }
 
-function ArticlePage({
-  page,
-  article,
-  open,
-}: {
-  page: Page;
-  article: Article;
-  open?: OpenWaitlist;
-}) {
+function ArticlePage({ page, article }: { page: Page; article: Article }) {
+  const legal = page.body.kind === "legal";
   const entries = article.sections.map((s) => ({ ...s, id: slug(s.heading) }));
   const contents = entries.length >= 3 && (
     <ol>
@@ -228,7 +193,7 @@ function ArticlePage({
               company.name
             )}
             {" · "}
-            {open ? "" : "Last updated "}
+            {legal ? "Last updated " : ""}
             <time dateTime={published.iso}>{published.label}</time>
           </p>
         </PageHead>
@@ -266,12 +231,12 @@ function ArticlePage({
           )}
         </div>
       </article>
-      {open && <Closing open={open} />}
+      {!legal && <Closing />}
     </div>
   );
 }
 
-function GuidesPage({ page, open }: { page: Page; open: OpenWaitlist }) {
+function GuidesPage({ page }: { page: Page }) {
   return (
     <div className="wrap page">
       <PageHead
@@ -301,12 +266,12 @@ function GuidesPage({ page, open }: { page: Page; open: OpenWaitlist }) {
         </a>
         .
       </p>
-      <Closing open={open} />
+      <Closing />
     </div>
   );
 }
 
-function FaqPage({ page, open }: { page: Page; open: OpenWaitlist }) {
+function FaqPage({ page }: { page: Page }) {
   return (
     <div className="wrap page">
       <PageHead
@@ -334,47 +299,37 @@ function FaqPage({ page, open }: { page: Page; open: OpenWaitlist }) {
         </a>
         .
       </p>
-      <Closing open={open} />
+      <Closing />
     </div>
   );
 }
 
-function NotFound() {
+export function MissingPage() {
   return (
     <Shell path="/404">
-      {() => (
-        <div className="wrap page missing">
-          <span className="eyebrow topic">404</span>
-          <h1>Page not found</h1>
-          <p className="lead">
-            That address doesn’t match anything on this site.
-          </p>
-          <div className="actions flex gap-3">
-            <a href="/">Back to the homepage</a>
-            <a href="/guides">Browse the guides</a>
-          </div>
+      <div className="wrap page missing">
+        <span className="eyebrow topic">404</span>
+        <h1>Page not found</h1>
+        <p className="lead">
+          That address doesn’t match anything on this site.
+        </p>
+        <div className="actions flex gap-3">
+          <a href="/">Back to the homepage</a>
+          <a href="/guides">Browse the guides</a>
         </div>
-      )}
+      </div>
     </Shell>
   );
 }
 
-function PageBody({
-  page,
-  body,
-  open,
-}: {
-  page: Page;
-  body: Exclude<Body, { kind: "home" }>;
-  open: OpenWaitlist;
-}) {
+function PageBody({ page }: { page: ContentPage }) {
+  const { body } = page;
   switch (body.kind) {
     case "guides":
-      return <GuidesPage page={page} open={open} />;
+      return <GuidesPage page={page} />;
     case "faq":
-      return <FaqPage page={page} open={open} />;
+      return <FaqPage page={page} />;
     case "article":
-      return <ArticlePage page={page} article={body.article} open={open} />;
     case "legal":
       return <ArticlePage page={page} article={body.article} />;
     default: {
@@ -384,14 +339,13 @@ function PageBody({
   }
 }
 
-export function Site({ path, home }: { path: string; home: HomeData }) {
-  const page = findPage(path);
-  if (!page) return <NotFound />;
-  const { body } = page;
-  if (body.kind === "home") return <App {...home} />;
+export function SitePage({ page }: { page: ContentPage }) {
   return (
-    <Shell path={page.path}>
-      {(open) => <PageBody page={page} body={body} open={open} />}
-    </Shell>
+    <>
+      <StructuredData page={page} />
+      <Shell path={page.path}>
+        <PageBody page={page} />
+      </Shell>
+    </>
   );
 }

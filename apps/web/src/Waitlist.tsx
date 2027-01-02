@@ -1,3 +1,5 @@
+"use client";
+
 import { useState, type FormEvent } from "react";
 import { CoMinutesLogo } from "@cominutes/ui";
 import { Icon } from "./Icon";

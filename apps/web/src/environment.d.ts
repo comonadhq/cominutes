@@ -1,3 +1,4 @@
 import "bun";
 import "node";
-import "vite/client";
+import "next";
+import "next/image-types/global";

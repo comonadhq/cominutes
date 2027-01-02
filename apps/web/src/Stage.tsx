@@ -1,3 +1,5 @@
+"use client";
+
 import {
   createContext,
   use,
@@ -13,10 +15,13 @@ import {
   type Scene,
   type StageHandle,
 } from "./lifecycle";
-import { useTheme } from "./theme";
+import { useTheme } from "./useTheme";
 
-const loadRenderer: LoadPainter = async () =>
-  (await import("./gpu/renderer")).attach;
+const loadRenderer: LoadPainter = async () => {
+  if (typeof window !== "undefined")
+    return (await import("./gpu/renderer")).attach;
+  throw new Error("The GPU renderer runs only in the browser");
+};
 
 export const PainterSource = createContext<LoadPainter>(loadRenderer);
 

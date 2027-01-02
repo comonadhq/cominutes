@@ -16,7 +16,7 @@ fi
 script_dir=$(cd "$(dirname "$0")" && pwd) || exit 1
 cd "$(git rev-parse --show-toplevel)" || exit 1
 git diff --quiet "$base" HEAD -- \
-  apps/web ':(exclude)apps/web/tests' api/waitlist.ts api/tsconfig.json vercel.json \
+  apps/web ':(exclude)apps/web/tests' vercel.json tsconfig.base.json \
   packages/ui/src packages/ui/package.json \
   packages/contracts/src packages/contracts/package.json \
   assets/brand/favicon.svg \

@@ -22,6 +22,7 @@ const SKIP = new Set([
   ".git",
   ".cursor",
   "dist",
+  ".next",
   ".turbo",
   "pack-stage",
   "release",

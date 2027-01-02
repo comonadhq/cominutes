@@ -1,14 +1,20 @@
+"use client";
+
 import { CoMinutesWordmark } from "@cominutes/ui";
 import {
+  createContext,
+  use,
+  useEffect,
   useRef,
   useState,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from "react";
+import { loadAnalytics } from "./analytics";
 import { Icon } from "./Icon";
 import { architecture, company, contact, licence, office, repo } from "./links";
-import { toggleTheme, useTheme } from "./theme";
+import { toggleTheme, useTheme } from "./useTheme";
 import { Waitlist } from "./Waitlist";
 
 const sections = [
@@ -170,18 +176,21 @@ function trapTab(event: KeyboardEvent<HTMLDialogElement>) {
   (event.shiftKey ? last : first)?.focus();
 }
 
-export type OpenWaitlist = (event: MouseEvent<HTMLElement>) => void;
+type OpenWaitlist = (event: MouseEvent<HTMLElement>) => void;
+const WaitlistOpener = createContext<OpenWaitlist>(() => {});
 
 export function Shell({
   path,
   children,
 }: {
   path: string;
-  children: (openWaitlist: OpenWaitlist) => ReactNode;
+  children: ReactNode;
 }) {
   const modal = useRef<HTMLDialogElement>(null);
   const background = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLElement>(null);
+
+  useEffect(() => loadAnalytics(document, window.location.hostname), []);
 
   const open: OpenWaitlist = (event) => {
     const dialog = modal.current;
@@ -210,7 +219,7 @@ export function Shell({
         </a>
         <Nav path={path} />
         <main id="content" tabIndex={-1}>
-          {children(open)}
+          <WaitlistOpener value={open}>{children}</WaitlistOpener>
         </main>
         <Footer path={path} />
       </div>
@@ -233,10 +242,25 @@ export function Shell({
   );
 }
 
-export function JoinButton({ open }: { open: OpenWaitlist }) {
+export function WaitlistTrigger({
+  className,
+  children,
+}: {
+  className: string;
+  children: ReactNode;
+}) {
+  const open = use(WaitlistOpener);
   return (
-    <button className="primary" aria-haspopup="dialog" onClick={open}>
-      Join the waitlist <Icon name="arrow" size={16} />
+    <button className={className} aria-haspopup="dialog" onClick={open}>
+      {children}
     </button>
+  );
+}
+
+export function JoinButton() {
+  return (
+    <WaitlistTrigger className="primary">
+      Join the waitlist <Icon name="arrow" size={16} />
+    </WaitlistTrigger>
   );
 }

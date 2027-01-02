@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import config from "../next.config";
 
 test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs", () => {
   const cwd = mkdtempSync(join(tmpdir(), "web-deploy-"));
@@ -45,7 +46,7 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
   }
   try {
     git("init", "-q", "-b", "feature");
-    const base = commit("apps/web/index.html");
+    const base = commit("apps/web/next.config.ts");
     git("update-ref", "refs/remotes/origin/main", base);
     commit("apps/desktop/src/main.ts");
     commit("packages/hub/src/index.ts");
@@ -67,7 +68,7 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
     git("branch", "-f", "main", docs);
     commit("apps/mobile/app.tsx");
     expect(ignored("")).toBe(0);
-    const api = commit("api/waitlist.ts");
+    const api = commit("apps/web/src/app/api/waitlist/route.ts");
     expect(ignored(docs)).toBe(1);
     const theme = commit("packages/ui/src/tokens/index.ts");
     expect(ignored(api)).toBe(1);
@@ -91,30 +92,44 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
   }
 });
 
-type Rule = {
-  source: string;
-  destination?: string;
-  has?: { type: string; value: string }[];
-  headers?: { key: string; value: string }[];
-};
-const vercel: {
-  buildCommand: string;
-  outputDirectory: string;
-  ignoreCommand: string;
-  cleanUrls: boolean;
-  trailingSlash: boolean;
-  rewrites: Rule[];
-  headers: Rule[];
-} = JSON.parse(
-  readFileSync(join(import.meta.dir, "../../../vercel.json"), "utf8"),
-);
+const vercel = (file: string): unknown =>
+  JSON.parse(readFileSync(join(import.meta.dir, file), "utf8"));
 
-test("[control:web-vercel] Vercel serves clean static routes and proxies only Plausible", () => {
-  expect(vercel.buildCommand).toBe("bun run --cwd apps/web build");
-  expect(vercel.outputDirectory).toBe("apps/web/dist");
-  expect(vercel.ignoreCommand).toBe("sh apps/web/ignore-build.sh");
-  expect([vercel.cleanUrls, vercel.trailingSlash]).toEqual([true, false]);
-  expect(vercel.rewrites).toEqual([
+async function headersFor(host: string) {
+  const rules = (await config.headers?.()) ?? [];
+  return rules
+    .filter((rule) =>
+      (rule.has ?? []).every(
+        (c) => c.type === "host" && new RegExp(`^(?:${c.value})$`).test(host),
+      ),
+    )
+    .flatMap((rule) => rule.headers);
+}
+async function header(host: string, key: string) {
+  return (await headersFor(host))
+    .filter((h) => h.key === key)
+    .map((h) => h.value);
+}
+
+test("[control:web-vercel] Vercel builds the Next.js app and Next proxies only Plausible", async () => {
+  expect(vercel("../../../vercel.json")).toEqual({
+    $schema: "https://openapi.vercel.sh/vercel.json",
+    framework: "nextjs",
+    installCommand: "bun install --frozen-lockfile",
+    buildCommand: "bun run --cwd apps/web build",
+    outputDirectory: "apps/web/.next",
+    ignoreCommand: "sh apps/web/ignore-build.sh",
+  });
+  expect(vercel("../vercel.json")).toEqual({
+    $schema: "https://openapi.vercel.sh/vercel.json",
+    framework: "nextjs",
+    installCommand: "cd ../.. && bun install --frozen-lockfile",
+    buildCommand: "bun run build",
+    outputDirectory: ".next",
+    ignoreCommand: "sh ignore-build.sh",
+  });
+  expect(config.trailingSlash).toBe(false);
+  expect(await config.rewrites?.()).toEqual([
     {
       source: "/js/script.js",
       destination:
@@ -124,18 +139,30 @@ test("[control:web-vercel] Vercel serves clean static routes and proxies only Pl
   ]);
 });
 
-test("[control:web-noindex] only vercel.app hosts receive the noindex header", () => {
-  const robots = (host: string) =>
-    vercel.headers
-      .filter((rule) =>
-        (rule.has ?? []).every(
-          (c) => c.type === "host" && new RegExp(`^(?:${c.value})$`).test(host),
-        ),
-      )
-      .flatMap((rule) => rule.headers ?? [])
-      .filter((h) => h.key === "X-Robots-Tag")
-      .map((h) => h.value);
-  expect(robots("cominutes.vercel.app")).toEqual(["noindex, nofollow"]);
-  expect(robots("cominutes.com")).toEqual([]);
-  expect(robots("cominutesxvercel.app")).toEqual([]);
+test("[control:web-noindex] only vercel.app hosts receive the noindex header", async () => {
+  const robots = (host: string) => header(host, "X-Robots-Tag");
+  expect(await robots("cominutes.vercel.app")).toEqual(["noindex, nofollow"]);
+  expect(await robots("cominutes.com")).toEqual([]);
+  expect(await robots("cominutesxvercel.app")).toEqual([]);
+  expect(await robots("cominutes.vercel.app.example.com")).toEqual([]);
+});
+
+test("[control:web-csp] every host gets a same-origin content security policy", async () => {
+  for (const host of ["cominutes.com", "cominutes.vercel.app"]) {
+    const [policy, ...rest] = await header(host, "Content-Security-Policy");
+    expect(rest).toEqual([]);
+    expect(policy?.split("; ")).toEqual([
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data:",
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'none'",
+    ]);
+    expect(await header(host, "Referrer-Policy")).toEqual(["no-referrer"]);
+    expect(await header(host, "X-Content-Type-Options")).toEqual(["nosniff"]);
+  }
 });

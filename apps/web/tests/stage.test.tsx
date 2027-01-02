@@ -1,19 +1,14 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { Window } from "happy-dom";
 import { act, useState } from "react";
 import { App } from "../src/App";
-import { renderPage } from "../src/prerender";
 import { PainterSource, Stage } from "../src/Stage";
 import type { Input, LoadPainter } from "../src/lifecycle";
 import { button, click, mount } from "./dom";
-
-const template = readFileSync(join(import.meta.dir, "../index.html"), "utf8");
-const home = { index: [], models: [] };
+import { renderRoute } from "./render";
 
 test("[control:web-gpu-static] pre-rendered pages carry static vector scenes and no canvas", () => {
-  const html = renderPage("/", template, home);
+  const html = renderRoute("/");
   const win = new Window();
   const page = new win.DOMParser().parseFromString(html, "text/html");
   expect(
@@ -28,7 +23,7 @@ test("[control:web-gpu-static] pre-rendered pages carry static vector scenes and
     ["live", "static", true],
   ]);
   expect(html).not.toContain("<canvas");
-  expect(renderPage("/", template, home)).toBe(html);
+  expect(renderRoute("/")).toBe(html);
 });
 
 type Browser = { gpu: boolean; reduced: boolean };

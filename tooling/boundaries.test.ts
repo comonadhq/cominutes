@@ -138,6 +138,27 @@ describe("zero-Effect and UI SDK seam boundaries [control:ui-boundaries]", () =>
     ]);
   });
 
+  test("rejects Effect imports and dependencies inside apps/web", () => {
+    const root = mkdtempSync(join(tmpdir(), "cominutes-web-boundary-"));
+    const webDir = join(root, "apps", "web");
+    mkdirSync(join(webDir, "src"), { recursive: true });
+    mkdirSync(join(webDir, ".next"), { recursive: true });
+    writeFileSync(
+      join(webDir, "src", "leak.ts"),
+      'import "bun";\nimport { Effect } from "effect";\nimport "@cominutes/core";\n',
+    );
+    writeFileSync(join(webDir, ".next", "built.js"), 'import "effect";\n');
+    writeFileSync(
+      join(webDir, "package.json"),
+      JSON.stringify({ dependencies: { "@effect/platform": "1.0.0" } }),
+    );
+    expect(scanZeroEffect(root)).toEqual([
+      { file: "apps/web/src/leak.ts", specifier: "effect" },
+      { file: "apps/web/src/leak.ts", specifier: "@cominutes/core" },
+      { file: "apps/web/package.json", specifier: "@effect/platform" },
+    ]);
+  });
+
   test("rejects raw @ui-sdk imports outside packages/ui including root app entry points", () => {
     const root = mkdtempSync(join(tmpdir(), "cominutes-uisdk-seam-"));
     const appSrc = join(root, "apps", "desktop", "src");

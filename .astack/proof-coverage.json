@@ -275,7 +275,7 @@
     },
     {
       "criterion": "WEB-ROUTE-1",
-      "controls": ["web-vercel", "web-noindex"]
+      "controls": ["web-vercel", "web-noindex", "web-csp"]
     },
     {
       "criterion": "WEB-GPU-1",

@@ -3,3 +3,8 @@ declare module "*.wgsl" {
   const source: ShaderSource;
   export default source;
 }
+
+declare module "*.tla" {
+  const source: string;
+  export default source;
+}
