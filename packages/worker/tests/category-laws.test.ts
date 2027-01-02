@@ -250,11 +250,11 @@ const LOCALITY_CASES: readonly {
 
 const WORKER_ID_CASES: readonly {
   readonly input: unknown;
-  readonly expected: Result<WorkerId, QueueError>;
+  readonly expected: Result<string, QueueError>;
 }[] = [
   {
     input: "worker-mac-1",
-    expected: { ok: true, value: mustParseWorkerId("worker-mac-1") },
+    expected: { ok: true, value: "worker-mac-1" },
   },
   {
     input: "",
@@ -405,7 +405,9 @@ describe("B05 ChangeProof category laws and deep structural equality", () => {
       expect(composeIdLeft(parseWorkerId)(row.input)).toEqual(
         parseWorkerId(row.input),
       );
-      expect(parseWorkerId(row.input)).toEqual(row.expected);
+      expect<Result<string, QueueError>>(parseWorkerId(row.input)).toEqual(
+        row.expected,
+      );
     }
 
     const rawQuote = "  We   Ship\tOn\nMonday  ";
@@ -474,7 +476,9 @@ describe("B05 ChangeProof category laws and deep structural equality", () => {
       expect(composeIdRight(parseWorkerId)(row.input)).toEqual(
         parseWorkerId(row.input),
       );
-      expect(composeIdRight(parseWorkerId)(row.input)).toEqual(row.expected);
+      expect<Result<string, QueueError>>(
+        composeIdRight(parseWorkerId)(row.input),
+      ).toEqual(row.expected);
     }
 
     const rawQuote = "  We   Ship\tOn\nMonday  ";

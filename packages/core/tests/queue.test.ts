@@ -23,7 +23,9 @@ import {
   requeueJobForNewRevision,
   stageInferenceClass,
   type JobStage,
+  type QueueError,
   type RecordingPolicy,
+  type Result,
   type WorkerProviderCapability,
   type WorkerRegistration,
 } from "../src/index";
@@ -109,6 +111,14 @@ describe("pure capability queue, fencing tokens, authoritative locality and poli
     for (const stage of JOB_STAGES) {
       expect(stageInferenceClass(stage)).toBe(expected[stage]);
     }
+    expect<Result<string, QueueError>>(parseWorkerId("worker-mac-1")).toEqual({
+      ok: true,
+      value: "worker-mac-1",
+    });
+    expect<Result<string, QueueError>>(parseWorkerId("")).toEqual({
+      ok: false,
+      error: { kind: "invalid-worker-id", value: "" },
+    });
   });
 
   test("rejects worker spoofing cloud:openai as local and allows cloud worker running local engine under CloudAllowed with effectiveLocality cloud", () => {
