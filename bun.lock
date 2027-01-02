@@ -53,6 +53,24 @@
         "@types/react": "catalog:",
       },
     },
+    "apps/web": {
+      "name": "@cominutes/web",
+      "version": "0.1.0",
+      "dependencies": {
+        "@cominutes/ui": "workspace:*",
+        "react": "catalog:",
+        "react-dom": "catalog:",
+      },
+      "devDependencies": {
+        "@tailwindcss/vite": "catalog:",
+        "@types/react": "catalog:",
+        "@types/react-dom": "catalog:",
+        "@vitejs/plugin-react": "catalog:",
+        "happy-dom": "catalog:",
+        "tailwindcss": "catalog:",
+        "vite": "catalog:",
+      },
+    },
     "packages/cli": {
       "name": "@cominutes/cli",
       "version": "0.1.0",
@@ -401,6 +419,8 @@
     "@cominutes/tooling": ["@cominutes/tooling@workspace:tooling"],
 
     "@cominutes/ui": ["@cominutes/ui@workspace:packages/ui"],
+
+    "@cominutes/web": ["@cominutes/web@workspace:apps/web"],
 
     "@cominutes/worker": ["@cominutes/worker@workspace:packages/worker"],
 
