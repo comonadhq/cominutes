@@ -2548,4 +2548,211 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       expect(await activeTextsAt(crossRowSharedBoundary, 2_001)).toEqual([]);
     });
   });
+
+  test("preserves dirty owner scratchpad across reload and recording switch after a failed save until retry succeeds", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-dirty-pad-"));
+    let clock = 1_760_510_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-dirty-a",
+        title: "Meeting Alpha",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_510_002_000,
+      });
+      await services.vault.createRecording({
+        recordingId: "rec-dirty-b",
+        title: "Meeting Beta",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_510_001_000,
+      });
+      await services.metadata.saveScratchpad(
+        "rec-dirty-a",
+        "Persisted Alpha Notes",
+        tick(),
+      );
+      await services.metadata.saveScratchpad(
+        "rec-dirty-b",
+        "Persisted Beta Notes",
+        tick(),
+      );
+
+      const inProcess = createInProcessPreloadApi(services);
+      const origSave = inProcess.api.recordings.saveScratchpad;
+      const origGet = inProcess.api.recordings.get;
+      let shouldFailAlphaSave = true;
+      let alphaSaveAttempts = 0;
+      let alphaGetCount = 0;
+
+      const wrappedApi = {
+        ...inProcess.api,
+        recordings: {
+          ...inProcess.api.recordings,
+          get: async (req: Parameters<typeof origGet>[0]) => {
+            const res = await origGet(req);
+            if (req.recordingId === "rec-dirty-a") {
+              alphaGetCount += 1;
+            }
+            return res;
+          },
+          saveScratchpad: async (req: Parameters<typeof origSave>[0]) => {
+            if (req.recordingId === "rec-dirty-a") {
+              alphaSaveAttempts += 1;
+              if (shouldFailAlphaSave) {
+                return {
+                  ok: false as const,
+                  error: {
+                    kind: "storage-error" as const,
+                    message: "Simulated SQLite disk full on scratchpad save",
+                  },
+                };
+              }
+            }
+            return origSave(req);
+          },
+        },
+      };
+
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("dirty-scratchpad-root");
+        const getTitle = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Meeting title"]') ?? {},
+            "value",
+          );
+        const getPadValue = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Owner scratchpad"]') ??
+              {},
+            "value",
+          );
+        const getPadStatus = (): string =>
+          (
+            slot.container.querySelector('[data-slot="scratchpad-status"]')
+              ?.textContent ?? ""
+          ).trim();
+        const openMeeting = async (title: string): Promise<void> => {
+          const btn = slot.container.querySelector(
+            `[aria-label="Open meeting ${title}"]`,
+          );
+          expect(btn).not.toBeNull();
+          await dom.flush(() => {
+            btn?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+          });
+        };
+
+        await slot.render(
+          createElement(DesktopApp, {
+            api: wrappedApi,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            getTitle() === "Meeting Alpha" &&
+            getPadValue() === "Persisted Alpha Notes",
+          "Meeting Alpha initial persisted scratchpad loaded",
+        );
+
+        await dom.flush(() => {
+          setControlValue(
+            dom.window,
+            slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+            "Unsaved Alpha Draft",
+          );
+        });
+        await dom.waitFor(
+          () => alphaSaveAttempts === 1 && getPadStatus() === "Unsaved",
+          "first Alpha scratchpad save failed and stayed dirty",
+          1_500,
+        );
+        expect(
+          slot.container.querySelector('[data-slot="workspace-banner"]')
+            ?.textContent,
+        ).toContain("Simulated SQLite disk full on scratchpad save");
+
+        const getsBeforeReload = alphaGetCount;
+        await openMeeting("Meeting Alpha");
+        await dom.waitFor(
+          () => alphaGetCount > getsBeforeReload,
+          "reloaded Meeting Alpha detail",
+        );
+        expect(getPadValue()).toBe("Unsaved Alpha Draft");
+        expect(getPadStatus()).toBe("Unsaved");
+
+        await openMeeting("Meeting Beta");
+        await dom.waitFor(
+          () =>
+            getTitle() === "Meeting Beta" &&
+            getPadValue() === "Persisted Beta Notes",
+          "switched to Meeting Beta",
+        );
+
+        const getsBeforeReturn = alphaGetCount;
+        await openMeeting("Meeting Alpha");
+        await dom.waitFor(
+          () =>
+            alphaGetCount > getsBeforeReturn && getTitle() === "Meeting Alpha",
+          "returned to Meeting Alpha",
+        );
+        expect(getPadValue()).toBe("Unsaved Alpha Draft");
+        expect(getPadStatus()).toBe("Unsaved");
+
+        shouldFailAlphaSave = false;
+        const saveBtn = slot.container.querySelector(
+          '[aria-label="Save Scratchpad"]',
+        );
+        expect(saveBtn).not.toBeNull();
+        await dom.flush(() => {
+          saveBtn?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        await dom.waitFor(
+          () => getPadStatus() === "Saved",
+          "retry save succeeded and returned to Saved",
+        );
+
+        const savedInDb = await services.metadata.getScratchpad("rec-dirty-a");
+        expect(savedInDb.ok).toBe(true);
+        if (savedInDb.ok) {
+          expect(savedInDb.value?.markdownText).toBe("Unsaved Alpha Draft");
+        }
+
+        await services.metadata.saveScratchpad(
+          "rec-dirty-a",
+          "Persisted Alpha Updated",
+          tick(),
+        );
+        const getsBeforeFinalReload = alphaGetCount;
+        await openMeeting("Meeting Alpha");
+        await dom.waitFor(
+          () =>
+            alphaGetCount > getsBeforeFinalReload &&
+            getPadValue() === "Persisted Alpha Updated",
+          "reloading after Saved shows freshly persisted notes",
+        );
+        expect(getPadStatus()).toBe("Saved");
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

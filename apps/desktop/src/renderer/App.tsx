@@ -494,14 +494,16 @@ export function DesktopApp({
       }
       const currentRev = scratchpadEditRevRef.current.get(recordingId) ?? 0;
       const pendingEntry = scratchpadQueueRef.current.get(recordingId);
+      const localEntry = latestLocalScratchpadRef.current.get(recordingId);
       const hasPendingOrInFlight =
         pendingEntry?.pendingMarkdown !== undefined ||
         pendingEntry?.debounceTimer !== undefined ||
         pendingEntry?.inFlight !== undefined;
       const preserveLocalScratchpad =
-        currentRev !== readStartRev || hasPendingOrInFlight;
+        currentRev !== readStartRev ||
+        hasPendingOrInFlight ||
+        localEntry?.saveState === "dirty";
       if (preserveLocalScratchpad) {
-        const localEntry = latestLocalScratchpadRef.current.get(recordingId);
         const preservedDraft =
           pendingEntry?.pendingMarkdown ??
           pendingEntry?.inFlightMarkdown ??
