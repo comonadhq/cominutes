@@ -262,6 +262,7 @@ export function DesktopApp({
     WireRecordingPolicy | undefined
   >(undefined);
   const [pendingDelete, setPendingDelete] = useState(false);
+  const deletingRef = useRef(false);
 
   const [providers, setProviders] = useState<readonly DesktopProviderInfo[]>(
     [],
@@ -1393,52 +1394,65 @@ export function DesktopApp({
   ]);
 
   const handleConfirmDelete = useCallback(async (): Promise<void> => {
-    if (activeDetail === undefined) return;
+    if (activeDetail === undefined || deletingRef.current) return;
     const deletedId = activeDetail.recordingId;
-    const res = await api.recordings.deleteRecording({
-      recordingId: deletedId,
-      confirmed: true,
-    });
-    if (!mountedRef.current) return;
-    if (!res.ok) {
-      setBanner({
-        tone: "error",
-        text: "message" in res.error ? res.error.message : res.error.kind,
+    const deletedTitle = activeDetail.title;
+    deletingRef.current = true;
+    try {
+      const res = await api.recordings.deleteRecording({
+        recordingId: deletedId,
+        confirmed: true,
       });
-      return;
-    }
-    const pendingEntry = scratchpadQueueRef.current.get(deletedId);
-    if (pendingEntry !== undefined) {
-      if (pendingEntry.debounceTimer !== undefined) {
-        clearTimeout(pendingEntry.debounceTimer);
-        pendingEntry.debounceTimer = undefined;
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setBanner({
+          tone: "error",
+          text: "message" in res.error ? res.error.message : res.error.kind,
+        });
+        return;
       }
-      pendingEntry.pendingMarkdown = undefined;
-      if (pendingEntry.inFlight === undefined) {
-        scratchpadQueueRef.current.delete(deletedId);
-      }
-    }
-    scratchpadEditRevRef.current.delete(deletedId);
-    latestLocalScratchpadRef.current.delete(deletedId);
-    setPendingDelete(false);
-    const deletedPrefix = `${encodeURIComponent(deletedId)}:`;
-    setCompletedActionIds((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (id.startsWith(deletedPrefix)) {
-          changed = true;
-        } else {
-          next.add(id);
+      const pendingEntry = scratchpadQueueRef.current.get(deletedId);
+      if (pendingEntry !== undefined) {
+        if (pendingEntry.debounceTimer !== undefined) {
+          clearTimeout(pendingEntry.debounceTimer);
+          pendingEntry.debounceTimer = undefined;
+        }
+        pendingEntry.pendingMarkdown = undefined;
+        if (pendingEntry.inFlight === undefined) {
+          scratchpadQueueRef.current.delete(deletedId);
         }
       }
-      return changed ? next : prev;
-    });
-    setBanner({
-      tone: "info",
-      text: `Deleted "${activeDetail.title}" with causal tombstone and queue revocation.`,
-    });
-    await refreshAll();
+      scratchpadEditRevRef.current.delete(deletedId);
+      latestLocalScratchpadRef.current.delete(deletedId);
+      setPendingDelete(false);
+      const deletedPrefix = `${encodeURIComponent(deletedId)}:`;
+      setCompletedActionIds((prev) => {
+        let changed = false;
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (id.startsWith(deletedPrefix)) {
+            changed = true;
+          } else {
+            next.add(id);
+          }
+        }
+        return changed ? next : prev;
+      });
+      setBanner({
+        tone: "info",
+        text: `Deleted "${deletedTitle}" with causal tombstone and queue revocation.`,
+      });
+      await refreshAll();
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      setPendingDelete(false);
+      setBanner({
+        tone: "error",
+        text: cause instanceof Error ? cause.message : String(cause),
+      });
+    } finally {
+      deletingRef.current = false;
+    }
   }, [activeDetail, api, refreshAll]);
 
   const handleRenameSpeaker = useCallback(

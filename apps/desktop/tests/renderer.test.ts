@@ -4724,4 +4724,329 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("rejected deleteRecording catches IPC transport errors into error banner without unhandled rejection and preserves unsaved scratchpad across reload, switch, and Generate Minutes", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-del-reject-"));
+    let clock = 1_760_570_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+    const observedPrompts: string[] = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+      httpFetcher: async (request) => {
+        const bodyText =
+          typeof request.body === "string"
+            ? request.body
+            : new TextDecoder().decode(request.body);
+        observedPrompts.push(bodyText);
+        const payload = JSON.stringify({
+          summary: `Delete reject recovery Minutes #${observedPrompts.length}`,
+          decisions: [],
+          actionItems: [
+            {
+              owner: "Vault Owner",
+              text: "Verify action survives rejected delete",
+              citation: {
+                recordingId: "rec-del-rej-a",
+                segmentId: "seg-del-rej-a",
+                trackRole: "local_mic",
+                startMs: 0,
+                endMs: 2_000,
+                quote: "Alpha line for rejected delete check",
+              },
+            },
+          ],
+          topics: [],
+          citations: [
+            {
+              recordingId: "rec-del-rej-a",
+              segmentId: "seg-del-rej-a",
+              trackRole: "local_mic",
+              startMs: 0,
+              endMs: 2_000,
+              quote: "Alpha line for rejected delete check",
+            },
+          ],
+        });
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            message: { role: "assistant", content: payload },
+          }),
+        };
+      },
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-del-rej-a",
+        title: "Reject Delete Alpha",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_570_002_000,
+      });
+      await services.vault.upsertTranscriptSegments("rec-del-rej-a", [
+        {
+          segmentId: "seg-del-rej-a",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 0,
+          endMs: 2_000,
+          text: "Alpha line for rejected delete check",
+          revision: 1,
+        },
+      ]);
+      await services.metadata.saveScratchpad(
+        "rec-del-rej-a",
+        "Persisted Alpha Notes",
+        tick(),
+      );
+      const rev1 = await services.worker.generateMinutes({
+        recordingId: "rec-del-rej-a",
+        textProviderId: "local:ollama",
+      });
+      expect(rev1.ok).toBe(true);
+
+      await services.vault.createRecording({
+        recordingId: "rec-del-rej-b",
+        title: "Reject Delete Beta",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_570_001_000,
+      });
+
+      const inProcess = createInProcessPreloadApi(services);
+      const origGet = inProcess.api.recordings.get;
+      const origSave = inProcess.api.recordings.saveScratchpad;
+      const origDelete = inProcess.api.recordings.deleteRecording;
+      let failSave = true;
+      let alphaGets = 0;
+      let saveAttempts = 0;
+      let deleteAttempts = 0;
+
+      const wrappedApi = {
+        ...inProcess.api,
+        recordings: {
+          ...inProcess.api.recordings,
+          get: async (req: Parameters<typeof origGet>[0]) => {
+            const res = await origGet(req);
+            if (req.recordingId === "rec-del-rej-a") {
+              alphaGets += 1;
+            }
+            return res;
+          },
+          saveScratchpad: async (req: Parameters<typeof origSave>[0]) => {
+            if (req.recordingId === "rec-del-rej-a") {
+              saveAttempts += 1;
+              if (failSave) {
+                return {
+                  ok: false as const,
+                  error: {
+                    kind: "storage-error" as const,
+                    message: "Scratchpad temporarily offline",
+                  },
+                };
+              }
+            }
+            return origSave(req);
+          },
+          deleteRecording: async (req: Parameters<typeof origDelete>[0]) => {
+            if (req.recordingId === "rec-del-rej-a") {
+              deleteAttempts += 1;
+              throw new Error("IPC transport failed");
+            }
+            return origDelete(req);
+          },
+        },
+      };
+
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("delete-reject-root");
+        const getTitle = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Meeting title"]') ?? {},
+            "value",
+          );
+        const getPadValue = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Owner scratchpad"]') ??
+              {},
+            "value",
+          );
+        const getPadStatus = (): string =>
+          (
+            slot.container.querySelector('[data-slot="scratchpad-status"]')
+              ?.textContent ?? ""
+          ).trim();
+        const getActionCheckbox = () =>
+          slot.container.querySelector(
+            'section[aria-label="Action items"] input[type="checkbox"]',
+          );
+        const getBannerText = (): string =>
+          (
+            slot.container.querySelector('[data-slot="workspace-banner"]')
+              ?.textContent ?? ""
+          ).trim();
+
+        await slot.render(
+          createElement(DesktopApp, {
+            api: wrappedApi,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            getTitle() === "Reject Delete Alpha" &&
+            getPadValue() === "Persisted Alpha Notes" &&
+            getActionCheckbox() !== null,
+          "Reject Delete Alpha loaded",
+        );
+
+        await dom.flush(() => {
+          getActionCheckbox()?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        expect(Reflect.get(getActionCheckbox() ?? {}, "checked")).toBe(true);
+
+        await dom.flush(() => {
+          setControlValue(
+            dom.window,
+            slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+            "Unsaved Draft Surviving IPC Rejection",
+          );
+        });
+        await dom.waitFor(
+          () => saveAttempts === 1 && getPadStatus() === "Unsaved",
+          "unsaved draft recorded after save failure",
+          1_500,
+        );
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Delete recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector(
+              '[aria-label="Confirm Delete Recording"]',
+            ) !== null,
+          "delete confirmation bar shown",
+        );
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Confirm Delete Recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+
+        await dom.waitFor(
+          () =>
+            deleteAttempts === 1 &&
+            getBannerText().includes("IPC transport failed"),
+          "rejected deleteRecording rendered IPC transport failed banner",
+          1_000,
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+        expect(unhandledRejections).toEqual([]);
+        expect(
+          slot.container.querySelector('[data-slot="delete-confirm-bar"]'),
+        ).toBeNull();
+
+        const getsBeforeReload = alphaGets;
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Open meeting Reject Delete Alpha"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () => alphaGets > getsBeforeReload,
+          "reloaded Reject Delete Alpha",
+        );
+        expect(getPadValue()).toBe("Unsaved Draft Surviving IPC Rejection");
+        expect(getPadStatus()).toBe("Unsaved");
+        expect(Reflect.get(getActionCheckbox() ?? {}, "checked")).toBe(true);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Open meeting Reject Delete Beta"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () => getTitle() === "Reject Delete Beta",
+          "switched to Reject Delete Beta",
+        );
+
+        const getsBeforeReturn = alphaGets;
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Open meeting Reject Delete Alpha"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            alphaGets > getsBeforeReturn &&
+            getTitle() === "Reject Delete Alpha",
+          "switched back to Reject Delete Alpha",
+        );
+        expect(getPadValue()).toBe("Unsaved Draft Surviving IPC Rejection");
+        expect(getPadStatus()).toBe("Unsaved");
+        expect(Reflect.get(getActionCheckbox() ?? {}, "checked")).toBe(true);
+
+        failSave = false;
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Generate Minutes"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () => getBannerText().includes("Generated Minutes Rev 2"),
+          "Generate Minutes flushed surviving draft into Rev 2",
+          2_000,
+        );
+        expect(observedPrompts[1]).toContain(
+          "Unsaved Draft Surviving IPC Rejection",
+        );
+        expect(observedPrompts[1]).not.toContain("Persisted Alpha Notes");
+
+        const persistedPad =
+          await services.metadata.getScratchpad("rec-del-rej-a");
+        expect(persistedPad.ok).toBe(true);
+        if (persistedPad.ok) {
+          expect(persistedPad.value?.markdownText).toBe(
+            "Unsaved Draft Surviving IPC Rejection",
+          );
+        }
+        expect(unhandledRejections).toEqual([]);
+      });
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });
