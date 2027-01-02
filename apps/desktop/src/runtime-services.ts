@@ -344,10 +344,11 @@ export async function createDesktopServices(options: {
       const res = await metadata.hasSummaryFile(recordingId, fileName);
       return res.ok ? ok(res.value) : err(res.error.message);
     },
-    async updateRecordingDurationMs(recordingId, durationMs) {
+    async updateRecordingDurationMs(recordingId, durationMs, mode) {
       const res = await metadata.updateRecordingDurationMs(
         recordingId,
         durationMs,
+        mode,
       );
       return res.ok ? ok(undefined) : err(res.error.message);
     },

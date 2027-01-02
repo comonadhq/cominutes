@@ -779,6 +779,131 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           expect(rejected.error.kind).toBe("sql-error");
         }
       }
+
+      expect(
+        (
+          await vault.createRecording({
+            recordingId: "rec-dur-est-empty",
+            title: "Transcript Estimate Eligible",
+            source: "plaud_note",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 0,
+            createdAtMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await meta.updateRecordingDurationMs(
+            "rec-dur-est-empty",
+            31_000,
+            "transcript-estimate",
+          )
+        ).ok,
+      ).toBe(true);
+      const estUpdated = await vault.getRecording("rec-dur-est-empty");
+      expect(estUpdated.ok).toBe(true);
+      if (estUpdated.ok) {
+        expect(estUpdated.value.durationMs).toBe(31_000);
+      }
+
+      expect(
+        (
+          await meta.updateRecordingDurationMs(
+            "rec-dur-est-empty",
+            45_000,
+            "transcript-estimate",
+          )
+        ).ok,
+      ).toBe(true);
+      const estNoOverwriteNonzero =
+        await vault.getRecording("rec-dur-est-empty");
+      expect(estNoOverwriteNonzero.ok).toBe(true);
+      if (estNoOverwriteNonzero.ok) {
+        expect(estNoOverwriteNonzero.value.durationMs).toBe(31_000);
+      }
+
+      expect(
+        (
+          await meta.updateRecordingDurationMs(
+            "rec-dur-est-empty",
+            10_000,
+            "verified-audio",
+          )
+        ).ok,
+      ).toBe(true);
+      const audioReplacedEst = await vault.getRecording("rec-dur-est-empty");
+      expect(audioReplacedEst.ok).toBe(true);
+      if (audioReplacedEst.ok) {
+        expect(audioReplacedEst.value.durationMs).toBe(10_000);
+      }
+
+      const blobStore = createBlobStore({
+        fs: createDesktopBlobFsAdapter(workDir),
+        hash,
+        nextTempName: () => "tmp-track-guard",
+      });
+      const oggBytes = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 500,
+      });
+      const storedBlob = await blobStore.putBlob({ chunks: [oggBytes] });
+      expect(storedBlob.ok).toBe(true);
+      if (!storedBlob.ok) return;
+      expect((await vault.recordBlob(storedBlob.value, 1_000)).ok).toBe(true);
+
+      expect(
+        (
+          await vault.createRecording({
+            recordingId: "rec-dur-zero-with-track",
+            title: "Zero Duration With Track Attached",
+            source: "plaud_note",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 0,
+            createdAtMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await vault.attachTrack({
+            recordingId: "rec-dur-zero-with-track",
+            trackRole: "plaud_mixed",
+            blobId: storedBlob.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      expect(
+        (
+          await meta.updateRecordingDurationMs(
+            "rec-dur-zero-with-track",
+            31_000,
+            "transcript-estimate",
+          )
+        ).ok,
+      ).toBe(true);
+      const trackGuardRec = await vault.getRecording("rec-dur-zero-with-track");
+      expect(trackGuardRec.ok).toBe(true);
+      if (trackGuardRec.ok) {
+        expect(trackGuardRec.value.durationMs).toBe(0);
+      }
+
+      expect(
+        (
+          await meta.updateRecordingDurationMs(
+            "rec-dur-zero-with-track",
+            10_000,
+            "verified-audio",
+          )
+        ).ok,
+      ).toBe(true);
+      const trackAudioRec = await vault.getRecording("rec-dur-zero-with-track");
+      expect(trackAudioRec.ok).toBe(true);
+      if (trackAudioRec.ok) {
+        expect(trackAudioRec.value.durationMs).toBe(10_000);
+      }
     } finally {
       sql.close();
       await rm(workDir, { recursive: true, force: true });

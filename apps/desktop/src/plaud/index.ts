@@ -28,6 +28,7 @@ export {
   type PlaudExportItemError,
   type PlaudExportLayout,
   type PlaudTranscodableAudioExt,
+  type RecordingDurationUpdateMode,
 } from "./export-importer";
 export {
   parseListOutput,

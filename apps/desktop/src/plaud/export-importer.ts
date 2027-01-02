@@ -36,6 +36,9 @@ import {
 export type PlaudExportLayout =
   "extracted-directory" | "single-zip" | "multi-part-zip";
 
+export type RecordingDurationUpdateMode =
+  "verified-audio" | "transcript-estimate";
+
 export type PlaudTranscodableAudioExt = "mp3" | "wav" | "m4a";
 
 export type PlaudAudioTranscoder = (
@@ -125,6 +128,7 @@ export type PlaudExportImporterDeps = {
   readonly updateRecordingDurationMs?: (
     recordingId: string,
     durationMs: number,
+    mode?: RecordingDurationUpdateMode,
   ) => Promise<Result<void, string>> | Result<void, string>;
 };
 
@@ -1356,9 +1360,15 @@ export function createPlaudExportImporter(
                 newlyEstimatedTranscriptDuration) &&
               deps.updateRecordingDurationMs !== undefined
             ) {
+              const durationUpdateMode: RecordingDurationUpdateMode =
+                (newlyAttachedAudio && hasVerifiedAudioDuration) ||
+                needsAudioDurationRepair
+                  ? "verified-audio"
+                  : "transcript-estimate";
               const updatedDuration = await deps.updateRecordingDurationMs(
                 recordingId,
                 audioDurationMs,
+                durationUpdateMode,
               );
               if (!updatedDuration.ok) {
                 errors.push({

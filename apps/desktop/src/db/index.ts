@@ -2,6 +2,7 @@ export {
   createDesktopMetadataStore,
   type DesktopMetadataStore,
   type PersistedPlaudSummary,
+  type RecordingDurationUpdateMode,
   type TranscriptionQueueItem,
   type TranscriptionQueueStatus,
 } from "./desktop-store";

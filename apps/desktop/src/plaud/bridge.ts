@@ -21,6 +21,7 @@ import {
   type PlaudExportError,
   type PlaudExportImportOptions,
   type PlaudExportImportOutcome,
+  type RecordingDurationUpdateMode,
 } from "./export-importer";
 import {
   parseListOutput,
@@ -589,6 +590,7 @@ export type PlaudDesktopBridgeDeps = {
   readonly updateRecordingDurationMs?: (
     recordingId: string,
     durationMs: number,
+    mode?: RecordingDurationUpdateMode,
   ) => Promise<Result<void, string>> | Result<void, string>;
 };
 

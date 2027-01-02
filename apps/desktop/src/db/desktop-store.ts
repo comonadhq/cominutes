@@ -7,7 +7,12 @@ import {
   type SqlError,
   type SqlRow,
 } from "@cominutes/core";
-import type { ImportedPlaudSummary } from "../plaud/export-importer";
+import type {
+  ImportedPlaudSummary,
+  RecordingDurationUpdateMode,
+} from "../plaud/export-importer";
+
+export type { RecordingDurationUpdateMode };
 
 export type PersistedPlaudSummary = ImportedPlaudSummary & {
   readonly summaryId: string;
@@ -52,6 +57,7 @@ export type DesktopMetadataStore = {
   readonly updateRecordingDurationMs: (
     recordingId: string,
     durationMs: number,
+    mode?: RecordingDurationUpdateMode,
   ) => Promise<Result<void, SqlError>>;
 };
 
@@ -308,6 +314,7 @@ export function createDesktopMetadataStore(
     async updateRecordingDurationMs(
       recordingId: string,
       durationMs: number,
+      mode: RecordingDurationUpdateMode = "verified-audio",
     ): Promise<Result<void, SqlError>> {
       if (!Number.isFinite(durationMs) || durationMs < 0) {
         return err({
@@ -316,13 +323,40 @@ export function createDesktopMetadataStore(
         });
       }
       const normalized = Math.round(durationMs);
-      const res = await sql.run(
-        `UPDATE recordings
-         SET duration_ms = ?
-         WHERE recording_id = ? AND (? > 0 OR duration_ms = 0)`,
-        [normalized, recordingId, normalized],
-      );
-      return res.ok ? ok(undefined) : res;
+      if (!Number.isSafeInteger(normalized)) {
+        return err({
+          kind: "sql-error",
+          message: `Invalid recording durationMs: ${String(durationMs)}`,
+        });
+      }
+      switch (mode) {
+        case "transcript-estimate": {
+          const res = await sql.run(
+            `UPDATE recordings
+             SET duration_ms = ?
+             WHERE recording_id = ?
+               AND duration_ms = 0
+               AND NOT EXISTS (
+                 SELECT 1 FROM recording_tracks WHERE recording_id = ?
+               )`,
+            [normalized, recordingId, recordingId],
+          );
+          return res.ok ? ok(undefined) : res;
+        }
+        case "verified-audio": {
+          const res = await sql.run(
+            `UPDATE recordings
+             SET duration_ms = ?
+             WHERE recording_id = ? AND (? > 0 OR duration_ms = 0)`,
+            [normalized, recordingId, normalized],
+          );
+          return res.ok ? ok(undefined) : res;
+        }
+        default: {
+          const exhaustive: never = mode;
+          return exhaustive;
+        }
+      }
     },
   };
 }

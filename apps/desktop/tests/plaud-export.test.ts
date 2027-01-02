@@ -1516,7 +1516,7 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
           const r = await metadata.upsertSummary(summary, 1_000);
           return r.ok ? ok(undefined) : err(r.error.message);
         },
-        updateRecordingDurationMs: async (recordingId, durationMs) => {
+        updateRecordingDurationMs: async (recordingId, durationMs, mode) => {
           durationUpdateCalls.push({ recordingId, durationMs });
           if (failRetryOnce && recordingId === retryRecId) {
             failRetryOnce = false;
@@ -1525,6 +1525,7 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
           const r = await metadata.updateRecordingDurationMs(
             recordingId,
             durationMs,
+            mode,
           );
           return r.ok ? ok(undefined) : err(r.error.message);
         },
@@ -1641,6 +1642,134 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
         expect(audioAfterPass4.value.durationMs).toBe(10_000);
       }
     } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("prevents a paused transcript-only import from overwriting verified audio duration during concurrent imports", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-plaud-conc-dur-race-"),
+    );
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    let signalTranscriptPaused: (() => void) | undefined;
+    const transcriptPaused = new Promise<void>((resolve) => {
+      signalTranscriptPaused = resolve;
+    });
+    let releaseTranscript: (() => void) | undefined;
+    const allowTranscriptResume = new Promise<void>((resolve) => {
+      releaseTranscript = resolve;
+    });
+
+    try {
+      const metadata = createDesktopMetadataStore(fixture.sql);
+      expect((await metadata.initialize()).ok).toBe(true);
+
+      const meetingRel = join("Recordings", "2027-01-22 Concurrent Duration");
+      const summaryExportDir = join(workDir, "summary-export");
+      const transcriptExportDir = join(workDir, "transcript-export");
+      const audioExportDir = join(workDir, "audio-export");
+      await mkdir(join(summaryExportDir, meetingRel), { recursive: true });
+      await mkdir(join(transcriptExportDir, meetingRel), { recursive: true });
+      await mkdir(join(audioExportDir, meetingRel), { recursive: true });
+
+      const ogg10000ms = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 500,
+        serial: 0x988,
+      });
+      await writeFile(
+        join(summaryExportDir, meetingRel, "summary.txt"),
+        "Initial summary before concurrent transcript and audio imports.",
+      );
+      await writeFile(
+        join(transcriptExportDir, meetingRel, "transcript.txt"),
+        [
+          "00:00:00 Speaker 1",
+          "Opening remark.",
+          "00:00:30 Speaker 2",
+          "Closing remark yielding a 31000ms estimate.",
+        ].join("\n"),
+      );
+      await writeFile(
+        join(audioExportDir, meetingRel, "recording.ogg"),
+        ogg10000ms,
+      );
+
+      const recordingId = plaudExportRecordingId(
+        "Recordings/2027-01-22 Concurrent Duration",
+      );
+      const calls: Array<{
+        readonly durationMs: number;
+        readonly mode: string | undefined;
+      }> = [];
+
+      const importer = createPlaudExportImporter({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        tempRootDir: join(workDir, "tmp"),
+        updateRecordingDurationMs: async (id, durationMs, mode) => {
+          if (durationMs === 31_000) {
+            signalTranscriptPaused?.();
+            await allowTranscriptResume;
+          }
+          calls.push({ durationMs, mode });
+          const r = await metadata.updateRecordingDurationMs(
+            id,
+            durationMs,
+            mode,
+          );
+          return r.ok ? ok(undefined) : err(r.error.message);
+        },
+      });
+
+      const summaryPass = await importer.importExport({
+        sourcePath: summaryExportDir,
+      });
+      expect(summaryPass.ok).toBe(true);
+      if (!summaryPass.ok) return;
+      expect(summaryPass.value.errors).toEqual([]);
+
+      const pendingTranscript = importer.importExport({
+        sourcePath: transcriptExportDir,
+      });
+      await transcriptPaused;
+
+      const audioPass = await importer.importExport({
+        sourcePath: audioExportDir,
+      });
+      expect(audioPass.ok).toBe(true);
+      if (!audioPass.ok) return;
+      expect(audioPass.value.errors).toEqual([]);
+      expect(audioPass.value.imported).toBe(1);
+
+      const afterAudio = await fixture.vault.getRecording(recordingId);
+      expect(afterAudio.ok).toBe(true);
+      if (afterAudio.ok) {
+        expect(afterAudio.value.durationMs).toBe(10_000);
+        expect(afterAudio.value.tracks).toHaveLength(1);
+      }
+
+      releaseTranscript?.();
+      const staleTranscript = await pendingTranscript;
+      expect(staleTranscript.ok).toBe(true);
+      if (!staleTranscript.ok) return;
+      expect(staleTranscript.value.errors).toEqual([]);
+
+      const afterStale = await fixture.vault.getRecording(recordingId);
+      expect(afterStale.ok).toBe(true);
+      if (afterStale.ok) {
+        expect(afterStale.value.durationMs).toBe(10_000);
+        expect(afterStale.value.tracks).toHaveLength(1);
+      }
+      expect(calls).toEqual([
+        { durationMs: 10_000, mode: "verified-audio" },
+        { durationMs: 31_000, mode: "transcript-estimate" },
+      ]);
+    } finally {
+      releaseTranscript?.();
       fixture.close();
       await rm(workDir, { recursive: true, force: true });
     }
