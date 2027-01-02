@@ -1,59 +1,54 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname } from "node:path";
 
 const MAX_SYMLINK_HOPS = 40;
 
+function canonicalBaseDir(): string {
+  const cwd = process.cwd();
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return cwd;
+  }
+}
+
 export function canonicalScopePath(targetPath: string): string {
-  let currentTarget = resolve(targetPath);
-  for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops += 1) {
-    let cursor = currentTarget;
-    const trailing: string[] = [];
-    let followedSymlink = false;
-    while (true) {
+  let resolved = targetPath.startsWith("/") ? "/" : canonicalBaseDir();
+  const queue = targetPath.split("/");
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (seg === undefined || seg === "" || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      resolved = dirname(resolved);
+      continue;
+    }
+    const candidate = resolved === "/" ? `/${seg}` : `${resolved}/${seg}`;
+    let isSymlink = false;
+    try {
+      isSymlink = lstatSync(candidate).isSymbolicLink();
+    } catch {
+      isSymlink = false;
+    }
+    if (isSymlink && hops < MAX_SYMLINK_HOPS) {
       try {
-        const realBase = realpathSync(cursor);
-        return trailing.length === 0
-          ? realBase
-          : join(realBase, ...trailing.reverse());
+        const rawLink = readlinkSync(candidate);
+        hops += 1;
+        if (rawLink.startsWith("/")) {
+          resolved = "/";
+        }
+        queue.unshift(...rawLink.split("/"));
+        continue;
       } catch {
-        let isSymlink = false;
-        try {
-          isSymlink = lstatSync(cursor).isSymbolicLink();
-        } catch {
-          isSymlink = false;
-        }
-        if (isSymlink) {
-          try {
-            const rawLink = readlinkSync(cursor);
-            const parentDir = dirname(cursor);
-            let realParent = parentDir;
-            try {
-              realParent = realpathSync(parentDir);
-            } catch {
-              realParent = parentDir;
-            }
-            const linkTarget = resolve(realParent, rawLink);
-            currentTarget =
-              trailing.length === 0
-                ? linkTarget
-                : join(linkTarget, ...trailing.reverse());
-            followedSymlink = true;
-            break;
-          } catch {
-            return resolve(targetPath);
-          }
-        }
-        const parent = dirname(cursor);
-        if (parent === cursor) {
-          return currentTarget;
-        }
-        trailing.push(basename(cursor));
-        cursor = parent;
+        resolved = candidate;
+        continue;
       }
     }
-    if (!followedSymlink) {
-      return currentTarget;
-    }
+    resolved = candidate;
   }
-  return currentTarget;
+
+  return resolved;
 }

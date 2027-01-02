@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1840,6 +1841,156 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
     } finally {
       rmSync(baseDir, { recursive: true, force: true });
       rmSync(sourceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("fails fast on nested cross-handle calls when target handle already has queued writes waiting on the active transaction", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-cycle-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const sqlA = createBunSqliteAdapter(dbPath);
+      const sqlB = createBunSqliteAdapter(dbPath);
+      try {
+        const repoA = createVaultRepository(sqlA);
+        expect((await repoA.initialize()).ok).toBe(true);
+        expect(
+          (
+            await sqlA.exec(
+              "CREATE TABLE kv (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);",
+            )
+          ).ok,
+        ).toBe(true);
+        expect(
+          (await sqlA.run("INSERT INTO kv (id, n) VALUES (1, 0)")).ok,
+        ).toBe(true);
+
+        let markTxActive: () => void = () => {};
+        const txActive = new Promise<void>((resolve) => {
+          markTxActive = resolve;
+        });
+        let resumeTx: () => void = () => {};
+        const canResume = new Promise<void>((resolve) => {
+          resumeTx = resolve;
+        });
+
+        const txPromise = sqlA.transaction(async () => {
+          markTxActive();
+          await canResume;
+          const nestedGet = await sqlB.get("SELECT n FROM kv WHERE id = 1");
+          const nestedAll = await sqlB.all("SELECT n FROM kv WHERE id = 1");
+          return ok({ nestedGet, nestedAll });
+        });
+
+        await txActive;
+        const queuedWrite1 = sqlB.run("UPDATE kv SET n = 1 WHERE id = 1");
+        const queuedWrite2 = sqlB.run("UPDATE kv SET n = 2 WHERE id = 1");
+        resumeTx();
+
+        const txOutcome = await Promise.race([
+          txPromise,
+          new Promise<"timeout">((resolve) =>
+            setTimeout(() => resolve("timeout"), 500),
+          ),
+        ]);
+        expect(txOutcome).not.toBe("timeout");
+        if (txOutcome === "timeout" || !txOutcome.ok) return;
+
+        expect(txOutcome.value.nestedGet.ok).toBe(false);
+        expect(txOutcome.value.nestedAll.ok).toBe(false);
+        expect((await queuedWrite1).ok).toBe(true);
+        expect((await queuedWrite2).ok).toBe(true);
+        expect(await sqlB.get("SELECT n FROM kv WHERE id = 1")).toEqual(
+          ok({ n: 2 }),
+        );
+      } finally {
+        sqlA.close();
+        sqlB.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves caller PRAGMA busy_timeout across nested cross-handle exec, run, and failed transaction calls", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-busy-timeout-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const sqlA = createBunSqliteAdapter(dbPath);
+      const sqlB = createBunSqliteAdapter(dbPath);
+      try {
+        const repoA = createVaultRepository(sqlA);
+        expect((await repoA.initialize()).ok).toBe(true);
+        expect((await sqlB.exec("PRAGMA busy_timeout = 137;")).ok).toBe(true);
+        expect(await sqlB.get("PRAGMA busy_timeout;")).toEqual(
+          ok({ timeout: 137 }),
+        );
+
+        const txRes = await sqlA.transaction(async () => {
+          const execRes = await sqlB.exec("SELECT 1");
+          const afterExec = await sqlB.get("PRAGMA busy_timeout;");
+          const runRes = await sqlB.run("SELECT 1");
+          const afterRun = await sqlB.get("PRAGMA busy_timeout;");
+          const nestedTx = await sqlB.transaction(async () => ok(1));
+          const afterTx = await sqlB.get("PRAGMA busy_timeout;");
+          return ok({
+            execRes,
+            afterExec,
+            runRes,
+            afterRun,
+            nestedTx,
+            afterTx,
+          });
+        });
+        expect(txRes.ok).toBe(true);
+        if (!txRes.ok) return;
+
+        expect(txRes.value.execRes).toEqual(ok(undefined));
+        expect(txRes.value.afterExec).toEqual(ok({ timeout: 137 }));
+        expect(txRes.value.runRes.ok).toBe(true);
+        expect(txRes.value.afterRun).toEqual(ok({ timeout: 137 }));
+        expect(txRes.value.nestedTx.ok).toBe(false);
+        expect(txRes.value.afterTx).toEqual(ok({ timeout: 137 }));
+        expect(await sqlB.get("PRAGMA busy_timeout;")).toEqual(
+          ok({ timeout: 137 }),
+        );
+      } finally {
+        sqlA.close();
+        sqlB.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("expands symlinks left-to-right before applying parent segments in dangling symlink targets", () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "cominutes-posix-scope-"));
+    try {
+      const realParent = join(baseDir, "real-parent");
+      const realSub = join(realParent, "sub");
+      mkdirSync(realSub, { recursive: true });
+
+      const aliasToSub = join(baseDir, "alias-sub");
+      symlinkSync(realSub, aliasToSub);
+
+      const danglingViaAliasParent = join(baseDir, "dangling-via-alias-parent");
+      symlinkSync(`${aliasToSub}/../future`, danglingViaAliasParent);
+
+      const expectedFuture = createBunBlobFsAdapter(
+        join(realParent, "future"),
+      ).lockScopeKey;
+      expect(createBunBlobFsAdapter(danglingViaAliasParent).lockScopeKey).toBe(
+        expectedFuture,
+      );
+
+      if (lstatSync("/tmp").isSymbolicLink()) {
+        const danglingTmpParent = join(baseDir, "dangling-tmp-parent");
+        symlinkSync("/tmp/../future", danglingTmpParent);
+        expect(createBunBlobFsAdapter(danglingTmpParent).lockScopeKey).toBe(
+          "/private/future",
+        );
+      }
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
     }
   });
 });

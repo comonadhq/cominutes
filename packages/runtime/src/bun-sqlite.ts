@@ -14,6 +14,12 @@ import { canonicalScopePath } from "./scope-path";
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 
+const WAIT_FOR_CYCLE_ERROR: SqlError = {
+  kind: "sql-error",
+  message:
+    "database is locked: handle has queued writes waiting on active transaction",
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -31,7 +37,8 @@ type WriteLock = {
 };
 
 type ActiveTxScope = {
-  readonly fileKey: string;
+  readonly fileKey: string | undefined;
+  readonly adapter: object;
   active: boolean;
 };
 
@@ -86,8 +93,9 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
   const db = new Database(dbPath, { create: true });
   db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
   const isMemory = dbPath === ":memory:" || dbPath === "";
+  const adapterToken = {};
+  const queuedFileWrites = new Map<string, number>();
   let queueTail: Promise<void> = Promise.resolve();
-  let inTransaction = false;
 
   function resolveFileKey(): string | undefined {
     return isMemory ? undefined : canonicalScopePath(dbPath);
@@ -109,6 +117,29 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     return false;
   }
 
+  function hasWaitForCycle(fileKey: string | undefined): boolean {
+    const scopes = activeFileTxScopes.getStore();
+    if (scopes === undefined) {
+      return false;
+    }
+    for (const scope of scopes) {
+      if (!scope.active) {
+        continue;
+      }
+      if (scope.adapter === adapterToken) {
+        return true;
+      }
+      if (
+        fileKey !== undefined &&
+        scope.fileKey === fileKey &&
+        (queuedFileWrites.get(fileKey) ?? 0) > 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function enqueueAdapter<T>(task: () => Promise<T>): Promise<T> {
     const run = queueTail.then(task, task);
     queueTail = run.then(
@@ -116,6 +147,29 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       () => undefined,
     );
     return run;
+  }
+
+  function enqueueTrackedWrite<T>(
+    fileKey: string | undefined,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    if (fileKey !== undefined) {
+      queuedFileWrites.set(fileKey, (queuedFileWrites.get(fileKey) ?? 0) + 1);
+    }
+    return enqueueAdapter(async () => {
+      try {
+        return await withScopedWriteLock(fileKey, task);
+      } finally {
+        if (fileKey !== undefined) {
+          const remaining = (queuedFileWrites.get(fileKey) ?? 1) - 1;
+          if (remaining <= 0) {
+            queuedFileWrites.delete(fileKey);
+          } else {
+            queuedFileWrites.set(fileKey, remaining);
+          }
+        }
+      }
+    });
   }
 
   function execSync(sql: string): Result<void, SqlError> {
@@ -140,7 +194,26 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     }
   }
 
+  function readBusyTimeoutMs(): number {
+    try {
+      const row: unknown = db.query("PRAGMA busy_timeout;").get();
+      if (isRecord(row)) {
+        const value = row["timeout"] ?? row["busy_timeout"];
+        if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+          return Math.trunc(value);
+        }
+      }
+    } catch (cause) {
+      void cause;
+    }
+    return DEFAULT_BUSY_TIMEOUT_MS;
+  }
+
   function runWithZeroBusyTimeout<T>(work: () => T): T {
+    const previousTimeoutMs = readBusyTimeoutMs();
+    if (previousTimeoutMs === 0) {
+      return work();
+    }
     try {
       db.exec("PRAGMA busy_timeout = 0;");
     } catch (cause) {
@@ -149,10 +222,12 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     try {
       return work();
     } finally {
-      try {
-        db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
-      } catch (cause) {
-        void cause;
+      if (readBusyTimeoutMs() === 0) {
+        try {
+          db.exec(`PRAGMA busy_timeout = ${previousTimeoutMs};`);
+        } catch (cause) {
+          void cause;
+        }
       }
     }
   }
@@ -232,9 +307,11 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     if (!beginRes.ok) {
       return beginRes;
     }
-    inTransaction = true;
-    const txScope: ActiveTxScope | undefined =
-      fileKey === undefined ? undefined : { fileKey, active: true };
+    const txScope: ActiveTxScope = {
+      fileKey,
+      adapter: adapterToken,
+      active: true,
+    };
     let active = true;
     const inactiveError: SqlError = {
       kind: "sql-error",
@@ -261,12 +338,10 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       },
     };
     try {
-      const result =
-        txScope === undefined
-          ? await fn(tx)
-          : await activeFileTxScopes.run(appendActiveTxScope(txScope), () =>
-              fn(tx),
-            );
+      const result = await activeFileTxScopes.run(
+        appendActiveTxScope(txScope),
+        () => fn(tx),
+      );
       active = false;
       if (result.ok) {
         db.exec("COMMIT");
@@ -283,25 +358,22 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       }
       return err(toSqlError(cause));
     } finally {
-      if (txScope !== undefined) {
-        txScope.active = false;
-      }
-      inTransaction = false;
+      txScope.active = false;
     }
   }
 
   const adapterBase = {
     exec(sql: string): Promise<Result<void, SqlError>> {
       const fileKey = resolveFileKey();
-      const nested = isNestedOnFile(fileKey);
-      if (nested && !inTransaction) {
-        return Promise.resolve(runWithZeroBusyTimeout(() => execSync(sql)));
+      if (hasWaitForCycle(fileKey)) {
+        return Promise.resolve(err(WAIT_FOR_CYCLE_ERROR));
       }
-      return enqueueAdapter(() =>
-        nested
-          ? Promise.resolve(runWithZeroBusyTimeout(() => execSync(sql)))
-          : withScopedWriteLock(fileKey, () => direct.exec(sql)),
-      );
+      if (isNestedOnFile(fileKey)) {
+        return enqueueAdapter(() =>
+          Promise.resolve(runWithZeroBusyTimeout(() => execSync(sql))),
+        );
+      }
+      return enqueueTrackedWrite(fileKey, () => direct.exec(sql));
     },
 
     run(
@@ -309,17 +381,15 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       params: readonly SqlParam[] = [],
     ): Promise<Result<{ readonly changes: number }, SqlError>> {
       const fileKey = resolveFileKey();
-      const nested = isNestedOnFile(fileKey);
-      if (nested && !inTransaction) {
-        return Promise.resolve(
-          runWithZeroBusyTimeout(() => runSync(sql, params)),
+      if (hasWaitForCycle(fileKey)) {
+        return Promise.resolve(err(WAIT_FOR_CYCLE_ERROR));
+      }
+      if (isNestedOnFile(fileKey)) {
+        return enqueueAdapter(() =>
+          Promise.resolve(runWithZeroBusyTimeout(() => runSync(sql, params))),
         );
       }
-      return enqueueAdapter(() =>
-        nested
-          ? Promise.resolve(runWithZeroBusyTimeout(() => runSync(sql, params)))
-          : withScopedWriteLock(fileKey, () => direct.run(sql, params)),
-      );
+      return enqueueTrackedWrite(fileKey, () => direct.run(sql, params));
     },
 
     get(
@@ -327,8 +397,8 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       params: readonly SqlParam[] = [],
     ): Promise<Result<SqlRow | undefined, SqlError>> {
       const fileKey = resolveFileKey();
-      if (isNestedOnFile(fileKey) && !inTransaction) {
-        return direct.get(sql, params);
+      if (hasWaitForCycle(fileKey)) {
+        return Promise.resolve(err(WAIT_FOR_CYCLE_ERROR));
       }
       return enqueueAdapter(() => direct.get(sql, params));
     },
@@ -338,8 +408,8 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       params: readonly SqlParam[] = [],
     ): Promise<Result<readonly SqlRow[], SqlError>> {
       const fileKey = resolveFileKey();
-      if (isNestedOnFile(fileKey) && !inTransaction) {
-        return direct.all(sql, params);
+      if (hasWaitForCycle(fileKey)) {
+        return Promise.resolve(err(WAIT_FOR_CYCLE_ERROR));
       }
       return enqueueAdapter(() => direct.all(sql, params));
     },
@@ -348,16 +418,14 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
       fn: (tx: SqlExecutor) => Promise<Result<A, E>>,
     ): Promise<Result<A, E | SqlError>> {
       const fileKey = resolveFileKey();
-      const nested = isNestedOnFile(fileKey);
-      if (nested && !inTransaction) {
-        return runTransactionBody(fileKey, fn, true);
+      if (hasWaitForCycle(fileKey)) {
+        return Promise.resolve(err(WAIT_FOR_CYCLE_ERROR));
       }
-      return enqueueAdapter(() =>
-        nested
-          ? runTransactionBody(fileKey, fn, true)
-          : withScopedWriteLock(fileKey, () =>
-              runTransactionBody(fileKey, fn, false),
-            ),
+      if (isNestedOnFile(fileKey)) {
+        return enqueueAdapter(() => runTransactionBody(fileKey, fn, true));
+      }
+      return enqueueTrackedWrite(fileKey, () =>
+        runTransactionBody(fileKey, fn, false),
       );
     },
 
