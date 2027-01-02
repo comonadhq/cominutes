@@ -5,6 +5,7 @@ import {
   rm,
   rmdir,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -418,7 +419,9 @@ export function createDesktopCaptureSupervisor(
         });
       }
 
+      const metaPath = join(sessionDir, "desktop-session.json");
       let createdSessionDir = false;
+      let attemptedMetaWrite = false;
       try {
         await mkdir(sessionDir, { mode: 0o700 });
         createdSessionDir = true;
@@ -428,13 +431,14 @@ export function createDesktopCaptureSupervisor(
           platform: deps.platform,
           startedAtMs,
         };
-        await writeFile(
-          join(sessionDir, "desktop-session.json"),
-          JSON.stringify(meta),
-          { flag: "wx", mode: 0o600 },
-        );
+        const serializedMeta = JSON.stringify(meta);
+        attemptedMetaWrite = true;
+        await writeFile(metaPath, serializedMeta, { flag: "wx", mode: 0o600 });
       } catch (cause) {
         if (createdSessionDir) {
+          if (attemptedMetaWrite) {
+            await unlink(metaPath).catch(() => undefined);
+          }
           await rmdir(sessionDir).catch(() => undefined);
         }
         state = previousState;

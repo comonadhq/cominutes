@@ -1962,6 +1962,155 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("rolls back partial desktop-session.json and sessionDir on metadata write failure so retries succeed while leaving pre-existing dirs untouched", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-meta-efbig-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    const desktopRoot = join(import.meta.dir, "..");
+
+    const childScript = [
+      'import { createBlobStore, createVaultRepository } from "@cominutes/core";',
+      'import { createDesktopCaptureSupervisor, createSyntheticTestCaptureRunner } from "./src/capture/index";',
+      'import { createDesktopBlobFsAdapter, createNodeSha256Adapter } from "./src/storage";',
+      'import { createTestSqliteAdapter } from "./tests/helpers";',
+      "const stagingRootDir = process.argv[1];",
+      "const sessionId = process.argv[2];",
+      "if (stagingRootDir === undefined || sessionId === undefined) process.exit(2);",
+      "const blobStore = createBlobStore({",
+      "  fs: createDesktopBlobFsAdapter(`${stagingRootDir}-blobs`),",
+      "  hash: createNodeSha256Adapter(),",
+      '  nextTempName: () => "tmp-1",',
+      "});",
+      'const sql = createTestSqliteAdapter(":memory:");',
+      "const vault = createVaultRepository(sql, { hash: createNodeSha256Adapter() });",
+      "const init = await vault.initialize();",
+      "if (!init.ok) throw new Error(init.error.kind);",
+      "const supervisor = createDesktopCaptureSupervisor({",
+      "  blobStore,",
+      "  vault,",
+      "  stagingRootDir,",
+      '  platform: "linux",',
+      "  runner: createSyntheticTestCaptureRunner(() => 5_000),",
+      "  nowMs: () => 5_000,",
+      "});",
+      "const res = await supervisor.startRecording({",
+      "  sessionId,",
+      '  title: "T".repeat(8_192),',
+      "  flushIntervalMs: 100,",
+      "});",
+      "process.stdout.write(JSON.stringify({",
+      "  ok: res.ok,",
+      "  errorKind: res.ok ? undefined : res.error.kind,",
+      "  errorMessage: res.ok ? undefined : res.error.message,",
+      "  status: supervisor.getState().status,",
+      "}));",
+      "sql.close();",
+    ].join("\n");
+
+    const runUnderFileSizeLimit = (sessionId: string) => {
+      const child = spawnSync(
+        "bash",
+        [
+          "-c",
+          'trap "" XFSZ; ulimit -f 1; exec "$1" -e "$2" "$3" "$4"',
+          "_",
+          process.execPath,
+          childScript,
+          stagingDir,
+          sessionId,
+        ],
+        { cwd: desktopRoot, encoding: "utf8" },
+      );
+      expect(child.status).toBe(0);
+      const decoded: unknown = JSON.parse(child.stdout);
+      expect(typeof decoded === "object" && decoded !== null).toBe(true);
+      const record =
+        typeof decoded === "object" && decoded !== null
+          ? Object.fromEntries(Object.entries(decoded))
+          : {};
+      return {
+        ok: record["ok"],
+        errorKind: record["errorKind"],
+        errorMessage:
+          typeof record["errorMessage"] === "string"
+            ? record["errorMessage"]
+            : "",
+        status: record["status"],
+      };
+    };
+
+    try {
+      const partialSessionId = "sess-partial-meta";
+      const partialSessionDir = join(stagingDir, partialSessionId);
+      const partialMetaPath = join(partialSessionDir, "desktop-session.json");
+
+      const firstAttempt = runUnderFileSizeLimit(partialSessionId);
+      expect(firstAttempt.ok).toBe(false);
+      expect(firstAttempt.errorKind).toBe("storage-error");
+      expect(firstAttempt.errorMessage).toContain("EFBIG");
+      expect(firstAttempt.status).toBe("Idle");
+
+      expect(existsSync(partialMetaPath)).toBe(false);
+      expect(existsSync(partialSessionDir)).toBe(false);
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: createSyntheticTestCaptureRunner(() => 6_000),
+        nowMs: () => 6_000,
+      });
+
+      const retryStart = await supervisor.startRecording({
+        sessionId: partialSessionId,
+        title: "Clean Retry After EFBIG",
+        flushIntervalMs: 100,
+      });
+      expect(retryStart.ok).toBe(true);
+      const sealed = await supervisor.stopRecording();
+      expect(sealed.ok).toBe(true);
+      if (sealed.ok) {
+        expect(sealed.value.recordingId).toBe(`capture:${partialSessionId}`);
+      }
+
+      const occupiedSessionId = "sess-preexisting-occupied";
+      const occupiedDir = join(stagingDir, occupiedSessionId);
+      const occupiedMetaPath = join(occupiedDir, "desktop-session.json");
+      const occupiedExtraPath = join(occupiedDir, "staged.txt");
+      await mkdir(occupiedDir, { recursive: true });
+      await writeFile(occupiedMetaPath, '{"keep":"original"}');
+      await writeFile(occupiedExtraPath, "preserve-me");
+
+      const occupiedAttempt = runUnderFileSizeLimit(occupiedSessionId);
+      expect(occupiedAttempt.ok).toBe(false);
+      expect(occupiedAttempt.errorKind).toBe("storage-error");
+      expect(occupiedAttempt.errorMessage).toContain("already exists");
+      expect(existsSync(occupiedDir)).toBe(true);
+      expect(await readFile(occupiedMetaPath, "utf8")).toBe(
+        '{"keep":"original"}',
+      );
+      expect(await readFile(occupiedExtraPath, "utf8")).toBe("preserve-me");
+
+      const emptySessionId = "sess-preexisting-empty";
+      const emptyDir = join(stagingDir, emptySessionId);
+      await mkdir(emptyDir, { recursive: true });
+      const emptyAttempt = await supervisor.startRecording({
+        sessionId: emptySessionId,
+        title: "Must Not Remove Pre-Existing Empty Dir",
+        flushIntervalMs: 100,
+      });
+      expect(emptyAttempt.ok).toBe(false);
+      if (!emptyAttempt.ok) {
+        expect(emptyAttempt.error.kind).toBe("storage-error");
+      }
+      expect(existsSync(emptyDir)).toBe(true);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 
