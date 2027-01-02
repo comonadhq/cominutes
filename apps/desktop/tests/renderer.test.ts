@@ -5851,6 +5851,8 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
     "two recordings",
     "edit Beta during Alpha save",
     "edit after ack during capture seal",
+    "transient autosave failure",
+    "persistent autosave failure",
   ])(
     "bootDesktopApp flushes debounced scratchpad edits from DesktopApp before closing SQLite on before-quit (%s)",
     async (scenario) => {
@@ -5867,6 +5869,14 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       const editBeta = scenario === "edit Beta during Alpha save";
       const editAfterAck = scenario === "edit after ack during capture seal";
       const holdAlpha = scenario === "two recordings" || editBeta;
+      const persistentFailure = scenario === "persistent autosave failure";
+      const autosaveFails =
+        persistentFailure || scenario === "transient autosave failure";
+      let failWrites = autosaveFails;
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
       const alphaStarted = Promise.withResolvers<void>();
       const resumeQuit = Promise.withResolvers<void>();
       const sealStarted = Promise.withResolvers<void>();
@@ -5914,6 +5924,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         platform: "darwin",
         disableFfmpeg: true,
       } satisfies Parameters<typeof createDesktopServices>[0];
+      process.on("unhandledRejection", onUnhandledRejection);
       try {
         const booted = await bootDesktopApp({
           app: Object.assign(appEvents, {
@@ -6031,6 +6042,10 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
                 recordings: {
                   ...api.recordings,
                   async saveScratchpad(payload) {
+                    if (failWrites) {
+                      events.push("save:failed");
+                      throw new Error("Scratchpad write failed");
+                    }
                     if (holdAlpha && payload.recordingId === "rec-quit-pad-1") {
                       alphaStarted.resolve();
                       await resumeQuit.promise;
@@ -6080,6 +6095,16 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             expect(dispatch(windowEvents, "close").prevented).toBe(true);
             expect(visible).toBe(false);
           }
+          const padStatus = () =>
+            slot.container.querySelector('[data-slot="scratchpad-status"]')
+              ?.textContent;
+          if (autosaveFails) {
+            await dom.waitFor(
+              () => events.length === 1 && padStatus() === "Unsaved",
+              "autosave failed and left the draft unsaved",
+            );
+            failWrites = persistentFailure;
+          }
           for (const recording of recordings) {
             if (recording.persisted) continue;
             expect(
@@ -6088,7 +6113,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
               ),
             ).toEqual({ ok: true, value: undefined });
           }
-          expect(events).toEqual([]);
+          expect(events).toEqual(autosaveFails ? ["save:failed"] : []);
           await dom.flush(() => {
             const firstQuit = dispatch(appEvents, "before-quit");
             expect(firstQuit.prevented).toBe(true);
@@ -6115,15 +6140,22 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             await quitDone.promise;
           });
           expect(displayed).toBe(recordings.at(-1)?.notes);
-          expect(events).toEqual([
-            ...(scenario === "two recordings" ? ["rec-quit-pad-2"] : []),
-            "rec-quit-pad-1",
-            "ack",
-            ...(editAfterAck ? ["sealed"] : []),
-            "vault:close",
-            "app:quit",
-          ]);
+          if (autosaveFails) {
+            expect(padStatus()).toBe(persistentFailure ? "Unsaved" : "Saved");
+            dom.window.dispatchEvent(new dom.window.Event("beforeunload"));
+          }
         });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(unhandledRejections).toEqual([]);
+        expect(events).toEqual([
+          ...(autosaveFails ? ["save:failed"] : []),
+          ...(scenario === "two recordings" ? ["rec-quit-pad-2"] : []),
+          persistentFailure ? "save:failed" : "rec-quit-pad-1",
+          "ack",
+          ...(editAfterAck ? ["sealed"] : []),
+          "vault:close",
+          "app:quit",
+        ]);
         expect(ipcMain.eventNames()).toEqual([]);
         expect(renderer.eventNames()).toEqual([]);
         const reopened = await createDesktopServices(serviceOptions);
@@ -6134,12 +6166,15 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             );
             expect(saved.ok).toBe(true);
             if (saved.ok)
-              expect(saved.value?.markdownText).toBe(recording.notes);
+              expect(saved.value?.markdownText).toBe(
+                persistentFailure ? undefined : recording.notes,
+              );
           }
         } finally {
           reopened.close();
         }
       } finally {
+        process.off("unhandledRejection", onUnhandledRejection);
         resumeQuit.resolve();
         await rm(userDataDir, { recursive: true, force: true });
       }

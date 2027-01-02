@@ -525,19 +525,38 @@ export function DesktopApp({
   );
 
   const flushAllPendingScratchpads = useCallback(async (): Promise<void> => {
+    const attemptedFailedDirtyIds = new Set<string>();
     for (let pass = 0; pass < 32; pass += 1) {
-      const pendingIds: string[] = [];
+      const pendingIds = new Set<string>();
       for (const [recordingId, entry] of scratchpadQueueRef.current) {
         if (
           entry.debounceTimer !== undefined ||
           entry.inFlight !== undefined ||
           entry.pendingMarkdown !== undefined
         ) {
-          pendingIds.push(recordingId);
+          pendingIds.add(recordingId);
         }
       }
-      if (pendingIds.length === 0) break;
-      await Promise.allSettled(pendingIds.map(flushAndAwaitScratchpad));
+      for (const [recordingId, local] of latestLocalScratchpadRef.current) {
+        if (
+          local.saveState === "dirty" &&
+          !attemptedFailedDirtyIds.has(recordingId)
+        ) {
+          pendingIds.add(recordingId);
+        }
+      }
+      if (pendingIds.size === 0) break;
+      await Promise.allSettled(
+        Array.from(pendingIds, async (recordingId) => {
+          await flushAndAwaitScratchpad(recordingId);
+          if (
+            latestLocalScratchpadRef.current.get(recordingId)?.saveState ===
+            "dirty"
+          ) {
+            attemptedFailedDirtyIds.add(recordingId);
+          }
+        }),
+      );
     }
   }, [flushAndAwaitScratchpad]);
 
@@ -545,7 +564,7 @@ export function DesktopApp({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      void flushAllPendingScratchpads();
+      if (!quittingRef.current) void flushAllPendingScratchpads();
     };
   }, [flushAllPendingScratchpads]);
 
@@ -557,7 +576,7 @@ export function DesktopApp({
       return flushAllPendingScratchpads();
     });
     const onBeforeUnload = () => {
-      void flushAllPendingScratchpads();
+      if (!quittingRef.current) void flushAllPendingScratchpads();
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
