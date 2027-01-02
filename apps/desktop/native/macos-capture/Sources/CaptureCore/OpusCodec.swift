@@ -2,7 +2,29 @@ import Foundation
 
 #if canImport(AVFoundation) && canImport(AudioToolbox)
 import AudioToolbox
-import AVFoundation
+@preconcurrency import AVFoundation
+
+private final class SingleBufferFeed<Buffer: AVAudioBuffer>: @unchecked Sendable {
+  private var supplied = false
+  private let buffer: Buffer
+
+  init(_ buffer: Buffer) {
+    self.buffer = buffer
+  }
+
+  func next(
+    endStatus: AVAudioConverterInputStatus,
+    outStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>
+  ) -> AVAudioBuffer? {
+    if supplied {
+      outStatus.pointee = endStatus
+      return nil
+    }
+    supplied = true
+    outStatus.pointee = .haveData
+    return buffer
+  }
+}
 
 public final class OpusStreamEncoder: @unchecked Sendable {
   public let channelCount: UInt8
@@ -148,16 +170,10 @@ public final class OpusStreamEncoder: @unchecked Sendable {
         maximumPacketSize: maxPacketSize
       )
 
-      var supplied = false
+      let feed = SingleBufferFeed(pcmBuffer)
       var convError: NSError?
       let status = converter.convert(to: compressed, error: &convError) { _, outStatus in
-        if supplied {
-          outStatus.pointee = .noDataNow
-          return nil
-        }
-        supplied = true
-        outStatus.pointee = .haveData
-        return pcmBuffer
+        feed.next(endStatus: .noDataNow, outStatus: outStatus)
       }
 
       if let error = convError {
@@ -266,16 +282,10 @@ public enum OpusCodec {
         return .failure(.codecError("Unable to allocate PCM decode buffer"))
       }
 
-      var fed = false
+      let feed = SingleBufferFeed(compressed)
       var convError: NSError?
       let status = converter.convert(to: pcmOut, error: &convError) { _, outStatus in
-        if fed {
-          outStatus.pointee = .noDataNow
-          return nil
-        }
-        fed = true
-        outStatus.pointee = .haveData
-        return compressed
+        feed.next(endStatus: .noDataNow, outStatus: outStatus)
       }
 
       if let error = convError {
@@ -389,16 +399,10 @@ public enum OpusCodec {
       return .failure(.codecError("Unable to allocate 48 kHz resampler output buffer"))
     }
 
-    var fed = false
+    let feed = SingleBufferFeed(srcBuffer)
     var convError: NSError?
     let status = converter.convert(to: dstBuffer, error: &convError) { _, outStatus in
-      if fed {
-        outStatus.pointee = .endOfStream
-        return nil
-      }
-      fed = true
-      outStatus.pointee = .haveData
-      return srcBuffer
+      feed.next(endStatus: .endOfStream, outStatus: outStatus)
     }
 
     if let error = convError {
