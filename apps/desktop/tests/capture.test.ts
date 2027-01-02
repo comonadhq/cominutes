@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_RECORDING_POLICY,
+  err,
   ok,
   parseRecordingSource,
   type RecordingSource,
@@ -2938,6 +2939,140 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       expect(stored.value.durationMs).toBe(sealed.value.durationMs);
       expect(stored.value.tracks).toHaveLength(2);
     } finally {
+      if (supervisor.getState().status === "Recording") {
+        await supervisor.simulateCrashForTest();
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects startRecording while a failed stopRecording is still unwinding so a subsequent session starts and seals cleanly", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-stop-race-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    let signalStopEntered: (() => void) | undefined;
+    const stopEntered = new Promise<void>((resolve) => {
+      signalStopEntered = resolve;
+    });
+    let releaseStop: (() => void) | undefined;
+    const allowStopFinish = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+
+    const innerRunner = createSyntheticTestCaptureRunner(() => 16_000);
+    const startedSessions: string[] = [];
+    const runner: CaptureProcessRunner = {
+      async start(req) {
+        startedSessions.push(req.sessionId);
+        const started = await innerRunner.start(req);
+        if (!started.ok || req.sessionId !== "a") {
+          return started;
+        }
+        const innerHandle = started.value;
+        return ok({
+          async stopAndSeal() {
+            await innerHandle.killAbruptly();
+            req.onEvent({
+              type: "error",
+              code: "io_error",
+              message: "simulated full disk during stop",
+              recoverable: false,
+              timestampMs: 16_500,
+            });
+            signalStopEntered?.();
+            await allowStopFinish;
+            return err({
+              kind: "helper-error",
+              code: "io_error",
+              message: "simulated full disk during stop",
+            });
+          },
+          async killAbruptly() {
+            return innerHandle.killAbruptly();
+          },
+        });
+      },
+      async recover(sessionDir) {
+        return innerRunner.recover(sessionDir);
+      },
+    };
+
+    const supervisor = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner,
+      nowMs: () => 16_000,
+    });
+
+    try {
+      const startA = await supervisor.startRecording({
+        sessionId: "a",
+        title: "Session A",
+        flushIntervalMs: 500,
+      });
+      expect(startA.ok).toBe(true);
+
+      const stoppingA = supervisor.stopRecording();
+      await stopEntered;
+
+      const duringStopState = supervisor.getState();
+      expect(duringStopState.status).toBe("Failed");
+      if (duringStopState.status === "Failed") {
+        expect(duringStopState.sessionId).toBe("a");
+      }
+
+      const startBWhileStopping = await supervisor.startRecording({
+        sessionId: "b",
+        title: "Session B",
+        flushIntervalMs: 500,
+      });
+      expect(startBWhileStopping).toEqual(
+        err({ kind: "already-recording", sessionId: "a" }),
+      );
+      expect(startedSessions).toEqual(["a"]);
+      expect(supervisor.getState()).toEqual(duringStopState);
+
+      releaseStop?.();
+      const stopARes = await stoppingA;
+      expect(stopARes.ok).toBe(false);
+      if (!stopARes.ok) {
+        expect(stopARes.error.kind).toBe("helper-error");
+      }
+
+      const startBAfterStop = await supervisor.startRecording({
+        sessionId: "b",
+        title: "Session B",
+        flushIntervalMs: 500,
+      });
+      expect(startBAfterStop.ok).toBe(true);
+      const stateB = supervisor.getState();
+      expect(stateB.status).toBe("Recording");
+      if (stateB.status === "Recording") {
+        expect(stateB.sessionId).toBe("b");
+      }
+
+      const stopBRes = await supervisor.stopRecording();
+      expect(stopBRes.ok).toBe(true);
+      if (!stopBRes.ok) return;
+      expect(stopBRes.value.recordingId).toBe("capture:b");
+      expect(stopBRes.value.tracks).toHaveLength(2);
+      const sealedStateB = supervisor.getState();
+      expect(sealedStateB.status).toBe("Sealed");
+      if (sealedStateB.status === "Sealed") {
+        expect(sealedStateB.sessionId).toBe("b");
+      }
+
+      const storedB = await fixture.vault.getRecording("capture:b");
+      expect(storedB.ok).toBe(true);
+      if (storedB.ok) {
+        expect(storedB.value.tracks).toHaveLength(2);
+      }
+    } finally {
+      releaseStop?.();
       if (supervisor.getState().status === "Recording") {
         await supervisor.simulateCrashForTest();
       }

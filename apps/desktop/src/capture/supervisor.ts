@@ -184,6 +184,7 @@ export function createDesktopCaptureSupervisor(
     return (
       liveSessionIds.has(entryName) ||
       recoveringSessionIds.has(entryName) ||
+      stoppingSessionId === entryName ||
       ((state.status === "Starting" || state.status === "Recording") &&
         state.sessionId === entryName)
     );
@@ -360,6 +361,12 @@ export function createDesktopCaptureSupervisor(
     async startRecording(
       input: StartRecordingInput,
     ): Promise<Result<CaptureLifecycleState, CaptureSupervisorError>> {
+      if (stoppingSessionId !== undefined) {
+        return err({
+          kind: "already-recording",
+          sessionId: stoppingSessionId,
+        });
+      }
       if (state.status === "Starting" || state.status === "Recording") {
         return err({
           kind: "already-recording",
@@ -613,18 +620,22 @@ export function createDesktopCaptureSupervisor(
 
         const started = await runnerRes.value.start(startReq);
         if (!started.ok) {
-          state = previousState;
+          if (state.status === "Starting" && state.sessionId === sessionId) {
+            state = previousState;
+          }
           return started;
         }
 
         if (bufferedTerminalError !== undefined) {
-          const failed = transitionCaptureState(state, {
-            kind: "fail",
-            code: bufferedTerminalError.code,
-            message: bufferedTerminalError.message,
-            failedAtMs: bufferedTerminalError.timestampMs,
-          });
-          state = failed.ok ? failed.value : { status: "Idle" };
+          if (state.status === "Starting" && state.sessionId === sessionId) {
+            const failed = transitionCaptureState(state, {
+              kind: "fail",
+              code: bufferedTerminalError.code,
+              message: bufferedTerminalError.message,
+              failedAtMs: bufferedTerminalError.timestampMs,
+            });
+            state = failed.ok ? failed.value : { status: "Idle" };
+          }
           await started.value.killAbruptly().catch(() => undefined);
           return err({
             kind: "helper-error",
@@ -689,7 +700,10 @@ export function createDesktopCaptureSupervisor(
       try {
         const sealedRes = await handle.stopAndSeal();
         const postSealState = currentState();
-        if (postSealState.status === "Failed") {
+        if (
+          postSealState.status === "Failed" &&
+          postSealState.sessionId === recordingSnapshot.sessionId
+        ) {
           return err({
             kind: "helper-error",
             code: postSealState.code,
@@ -697,16 +711,21 @@ export function createDesktopCaptureSupervisor(
           });
         }
         if (!sealedRes.ok) {
-          state = {
-            status: "Failed",
-            sessionId: recordingSnapshot.sessionId,
-            code:
-              sealedRes.error.kind === "helper-error"
-                ? sealedRes.error.code
-                : sealedRes.error.kind,
-            message: supervisorErrorMessage(sealedRes.error),
-            failedAtMs: nowMs(),
-          };
+          if (
+            postSealState.status === "Recording" &&
+            postSealState.sessionId === recordingSnapshot.sessionId
+          ) {
+            state = {
+              status: "Failed",
+              sessionId: recordingSnapshot.sessionId,
+              code:
+                sealedRes.error.kind === "helper-error"
+                  ? sealedRes.error.code
+                  : sealedRes.error.kind,
+              message: supervisorErrorMessage(sealedRes.error),
+              failedAtMs: nowMs(),
+            };
+          }
           return sealedRes;
         }
 
@@ -722,7 +741,10 @@ export function createDesktopCaptureSupervisor(
           discardedCorruptSegments: sealedRes.value.discardedCorruptSegments,
         });
         const postIngestState = currentState();
-        if (postIngestState.status === "Failed") {
+        if (
+          postIngestState.status === "Failed" &&
+          postIngestState.sessionId === recordingSnapshot.sessionId
+        ) {
           return err({
             kind: "helper-error",
             code: postIngestState.code,
@@ -730,28 +752,38 @@ export function createDesktopCaptureSupervisor(
           });
         }
         if (!ingested.ok) {
-          state = {
-            status: "Failed",
-            sessionId: recordingSnapshot.sessionId,
-            code:
-              ingested.error.kind === "helper-error"
-                ? ingested.error.code
-                : ingested.error.kind,
-            message: supervisorErrorMessage(ingested.error),
-            failedAtMs: nowMs(),
-          };
+          if (
+            postIngestState.status === "Recording" &&
+            postIngestState.sessionId === recordingSnapshot.sessionId
+          ) {
+            state = {
+              status: "Failed",
+              sessionId: recordingSnapshot.sessionId,
+              code:
+                ingested.error.kind === "helper-error"
+                  ? ingested.error.code
+                  : ingested.error.kind,
+              message: supervisorErrorMessage(ingested.error),
+              failedAtMs: nowMs(),
+            };
+          }
           return ingested;
         }
 
-        const nextState = transitionCaptureState(state, {
-          kind: "seal",
-          recordingId: ingested.value.recordingId,
-          sealedAtMs: nowMs(),
-          durationMs: ingested.value.durationMs,
-          tracks: ingested.value.tracks,
-        });
-        if (nextState.ok) {
-          state = nextState.value;
+        if (
+          postIngestState.status === "Recording" &&
+          postIngestState.sessionId === recordingSnapshot.sessionId
+        ) {
+          const nextState = transitionCaptureState(postIngestState, {
+            kind: "seal",
+            recordingId: ingested.value.recordingId,
+            sealedAtMs: nowMs(),
+            durationMs: ingested.value.durationMs,
+            tracks: ingested.value.tracks,
+          });
+          if (nextState.ok) {
+            state = nextState.value;
+          }
         }
 
         await rm(recordingSnapshot.sessionDir, {
