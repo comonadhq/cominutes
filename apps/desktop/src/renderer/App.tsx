@@ -1395,16 +1395,6 @@ export function DesktopApp({
   const handleConfirmDelete = useCallback(async (): Promise<void> => {
     if (activeDetail === undefined) return;
     const deletedId = activeDetail.recordingId;
-    const pendingEntry = scratchpadQueueRef.current.get(deletedId);
-    if (pendingEntry !== undefined) {
-      if (pendingEntry.debounceTimer !== undefined) {
-        clearTimeout(pendingEntry.debounceTimer);
-        pendingEntry.debounceTimer = undefined;
-      }
-      pendingEntry.pendingMarkdown = undefined;
-    }
-    scratchpadEditRevRef.current.delete(deletedId);
-    latestLocalScratchpadRef.current.delete(deletedId);
     const res = await api.recordings.deleteRecording({
       recordingId: deletedId,
       confirmed: true,
@@ -1417,6 +1407,19 @@ export function DesktopApp({
       });
       return;
     }
+    const pendingEntry = scratchpadQueueRef.current.get(deletedId);
+    if (pendingEntry !== undefined) {
+      if (pendingEntry.debounceTimer !== undefined) {
+        clearTimeout(pendingEntry.debounceTimer);
+        pendingEntry.debounceTimer = undefined;
+      }
+      pendingEntry.pendingMarkdown = undefined;
+      if (pendingEntry.inFlight === undefined) {
+        scratchpadQueueRef.current.delete(deletedId);
+      }
+    }
+    scratchpadEditRevRef.current.delete(deletedId);
+    latestLocalScratchpadRef.current.delete(deletedId);
     setPendingDelete(false);
     const deletedPrefix = `${encodeURIComponent(deletedId)}:`;
     setCompletedActionIds((prev) => {

@@ -3303,4 +3303,354 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("failed recording deletion preserves dirty owner scratchpad and completed Minutes actions across reload and Generate Minutes", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-delete-fail-pad-"));
+    let clock = 1_760_550_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+    const observedPrompts: string[] = [];
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+      httpFetcher: async (request) => {
+        const bodyText =
+          typeof request.body === "string"
+            ? request.body
+            : new TextDecoder().decode(request.body);
+        observedPrompts.push(bodyText);
+        const payload = JSON.stringify({
+          summary: `Delete recovery Minutes #${observedPrompts.length}`,
+          decisions: [],
+          actionItems: [
+            {
+              owner: "Vault Owner",
+              text: "Verify draft survives failed delete",
+              citation: {
+                recordingId: "rec-del-fail",
+                segmentId: "seg-del-1",
+                trackRole: "local_mic",
+                startMs: 0,
+                endMs: 2_000,
+                quote: "Meeting line for deletion recovery",
+              },
+            },
+          ],
+          topics: [],
+          citations: [
+            {
+              recordingId: "rec-del-fail",
+              segmentId: "seg-del-1",
+              trackRole: "local_mic",
+              startMs: 0,
+              endMs: 2_000,
+              quote: "Meeting line for deletion recovery",
+            },
+          ],
+        });
+        return {
+          status: 200,
+          bodyText: JSON.stringify({
+            message: { role: "assistant", content: payload },
+          }),
+        };
+      },
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-del-fail",
+        title: "Delete Recovery Meeting",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-del-fail", [
+        {
+          segmentId: "seg-del-1",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 0,
+          endMs: 2_000,
+          text: "Meeting line for deletion recovery",
+          revision: 1,
+        },
+      ]);
+      await services.metadata.saveScratchpad(
+        "rec-del-fail",
+        "Persisted Original Notes",
+        tick(),
+      );
+      const rev1 = await services.worker.generateMinutes({
+        recordingId: "rec-del-fail",
+        textProviderId: "local:ollama",
+      });
+      expect(rev1.ok).toBe(true);
+
+      const inProcess = createInProcessPreloadApi(services);
+      const origGet = inProcess.api.recordings.get;
+      const origSave = inProcess.api.recordings.saveScratchpad;
+      const origDelete = inProcess.api.recordings.deleteRecording;
+      const origGenerate = inProcess.api.minutes.generate;
+      let failSave = true;
+      let failDelete = true;
+      let getCount = 0;
+      let saveAttempts = 0;
+      let deleteAttempts = 0;
+      let generateCalls = 0;
+      const savedDrafts: string[] = [];
+
+      const wrappedApi = {
+        ...inProcess.api,
+        recordings: {
+          ...inProcess.api.recordings,
+          get: async (req: Parameters<typeof origGet>[0]) => {
+            const res = await origGet(req);
+            if (req.recordingId === "rec-del-fail") {
+              getCount += 1;
+            }
+            return res;
+          },
+          saveScratchpad: async (req: Parameters<typeof origSave>[0]) => {
+            if (req.recordingId === "rec-del-fail") {
+              saveAttempts += 1;
+              savedDrafts.push(req.markdownText);
+              if (failSave) {
+                return {
+                  ok: false as const,
+                  error: {
+                    kind: "storage-error" as const,
+                    message: "Scratchpad disk full",
+                  },
+                };
+              }
+            }
+            return origSave(req);
+          },
+          deleteRecording: async (req: Parameters<typeof origDelete>[0]) => {
+            if (req.recordingId === "rec-del-fail") {
+              deleteAttempts += 1;
+              if (failDelete) {
+                return {
+                  ok: false as const,
+                  error: {
+                    kind: "storage-error" as const,
+                    message: "Delete blocked by vault lock",
+                  },
+                };
+              }
+            }
+            return origDelete(req);
+          },
+        },
+        minutes: {
+          ...inProcess.api.minutes,
+          generate: async (req: Parameters<typeof origGenerate>[0]) => {
+            generateCalls += 1;
+            return origGenerate(req);
+          },
+        },
+      };
+
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("delete-fail-pad-root");
+        const getPadValue = (): unknown =>
+          Reflect.get(
+            slot.container.querySelector('[aria-label="Owner scratchpad"]') ??
+              {},
+            "value",
+          );
+        const getPadStatus = (): string =>
+          (
+            slot.container.querySelector('[data-slot="scratchpad-status"]')
+              ?.textContent ?? ""
+          ).trim();
+        const getActionCheckbox = () =>
+          slot.container.querySelector(
+            'section[aria-label="Action items"] input[type="checkbox"]',
+          );
+        const getBannerText = (): string =>
+          (
+            slot.container.querySelector('[data-slot="workspace-banner"]')
+              ?.textContent ?? ""
+          ).trim();
+
+        await slot.render(
+          createElement(DesktopApp, {
+            api: wrappedApi,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            getPadValue() === "Persisted Original Notes" &&
+            getActionCheckbox() !== null,
+          "initial recording detail and action item loaded",
+        );
+
+        await dom.flush(() => {
+          getActionCheckbox()?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        expect(Reflect.get(getActionCheckbox() ?? {}, "checked")).toBe(true);
+
+        await dom.flush(() => {
+          setControlValue(
+            dom.window,
+            slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+            "Unsaved Draft After Save Failure",
+          );
+        });
+        await dom.waitFor(
+          () => saveAttempts === 1 && getPadStatus() === "Unsaved",
+          "initial scratchpad save failed and stayed Unsaved",
+          1_500,
+        );
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Delete recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector(
+              '[aria-label="Confirm Delete Recording"]',
+            ) !== null,
+          "delete confirmation bar visible",
+        );
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Confirm Delete Recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            deleteAttempts === 1 &&
+            getBannerText().includes("Delete blocked by vault lock"),
+          "failed delete reported error banner",
+        );
+
+        const saveAttemptsBeforeAbort = saveAttempts;
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Generate Minutes"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            (saveAttempts > saveAttemptsBeforeAbort &&
+              getBannerText().includes("Scratchpad disk full")) ||
+            generateCalls > 0,
+          "Generate Minutes completed or aborted after failed delete",
+          1_500,
+        );
+        expect(saveAttempts).toBe(saveAttemptsBeforeAbort + 1);
+        expect(generateCalls).toBe(0);
+
+        const getsBeforeReload = getCount;
+        await dom.flush(() => {
+          slot.container
+            .querySelector(
+              '[aria-label="Open meeting Delete Recovery Meeting"]',
+            )
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () => getCount > getsBeforeReload,
+          "reloaded recording after failed delete",
+        );
+        expect(getPadValue()).toBe("Unsaved Draft After Save Failure");
+        expect(getPadStatus()).toBe("Unsaved");
+        expect(Reflect.get(getActionCheckbox() ?? {}, "checked")).toBe(true);
+
+        failSave = false;
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Generate Minutes"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () => getBannerText().includes("Generated Minutes Rev 2"),
+          "Generate Minutes flushed recovered draft and generated Rev 2",
+          2_000,
+        );
+        expect(generateCalls).toBe(1);
+        expect(observedPrompts[1]).toContain(
+          "Unsaved Draft After Save Failure",
+        );
+        expect(observedPrompts[1]).not.toContain("Persisted Original Notes");
+
+        const persistedPad =
+          await services.metadata.getScratchpad("rec-del-fail");
+        expect(persistedPad.ok).toBe(true);
+        if (persistedPad.ok) {
+          expect(persistedPad.value?.markdownText).toBe(
+            "Unsaved Draft After Save Failure",
+          );
+        }
+
+        await dom.flush(() => {
+          setControlValue(
+            dom.window,
+            slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+            "Draft Discarded On Successful Delete",
+          );
+        });
+        failDelete = false;
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Delete recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector(
+              '[aria-label="Confirm Delete Recording"]',
+            ) !== null,
+          "delete confirmation bar reopened",
+        );
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Confirm Delete Recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            deleteAttempts === 2 &&
+            getBannerText().includes('Deleted "Delete Recovery Meeting"'),
+          "second delete succeeded",
+          1_500,
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, 450));
+        expect(savedDrafts).not.toContain(
+          "Draft Discarded On Successful Delete",
+        );
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });
