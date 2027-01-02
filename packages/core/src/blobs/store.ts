@@ -117,8 +117,9 @@ const adapterScopeKeys = new WeakMap<BlobFsAdapter, string>();
 let nextFsScopeId = 1;
 
 function resolveFsLockScopeKey(fs: BlobFsAdapter): string {
-  if (fs.lockScopeKey !== undefined && fs.lockScopeKey.length > 0) {
-    return `blobfs:${fs.lockScopeKey}`;
+  const scopeKey = fs.lockScopeKey;
+  if (scopeKey !== undefined && scopeKey.length > 0) {
+    return `blobfs:${scopeKey}`;
   }
   const existing = adapterScopeKeys.get(fs);
   if (existing !== undefined) return existing;
@@ -127,34 +128,39 @@ function resolveFsLockScopeKey(fs: BlobFsAdapter): string {
   return generated;
 }
 
-function getLockTable(fs: BlobFsAdapter): Map<string, Promise<void>> {
-  if (fs.lockScopeKey !== undefined && fs.lockScopeKey.length > 0) {
-    let table = scopedLockTables.get(fs.lockScopeKey);
+function getLockTable(fs: BlobFsAdapter): {
+  readonly table: Map<string, Promise<void>>;
+  readonly scopedKey: string | undefined;
+} {
+  const scopeKey = fs.lockScopeKey;
+  if (scopeKey !== undefined && scopeKey.length > 0) {
+    let table = scopedLockTables.get(scopeKey);
     if (table === undefined) {
       table = new Map<string, Promise<void>>();
-      scopedLockTables.set(fs.lockScopeKey, table);
+      scopedLockTables.set(scopeKey, table);
     }
-    return table;
+    return { table, scopedKey: scopeKey };
   }
   let table = adapterLockTables.get(fs);
   if (table === undefined) {
     table = new Map<string, Promise<void>>();
     adapterLockTables.set(fs, table);
   }
-  return table;
+  return { table, scopedKey: undefined };
 }
 
 function getOrCreateBarrier(fs: BlobFsAdapter): {
   readonly barrier: RootRwBarrier;
   readonly scopedKey: string | undefined;
 } {
-  if (fs.lockScopeKey !== undefined && fs.lockScopeKey.length > 0) {
-    let barrier = scopedBarriers.get(fs.lockScopeKey);
+  const scopeKey = fs.lockScopeKey;
+  if (scopeKey !== undefined && scopeKey.length > 0) {
+    let barrier = scopedBarriers.get(scopeKey);
     if (barrier === undefined) {
       barrier = { activeShared: 0, activeExclusive: false, queue: [] };
-      scopedBarriers.set(fs.lockScopeKey, barrier);
+      scopedBarriers.set(scopeKey, barrier);
     }
-    return { barrier, scopedKey: fs.lockScopeKey };
+    return { barrier, scopedKey: scopeKey };
   }
   let barrier = adapterBarriers.get(fs);
   if (barrier === undefined) {
@@ -241,10 +247,8 @@ async function acquireExclusiveBarrier(fs: BlobFsAdapter): Promise<() => void> {
 }
 
 export function createBlobStore(deps: BlobStoreDeps): BlobStore {
-  const lockScopeKey = resolveFsLockScopeKey(deps.fs);
-  const blobLocks = getLockTable(deps.fs);
-
   function withBlobLock<T>(blobId: BlobId, work: () => Promise<T>): Promise<T> {
+    const { table: blobLocks, scopedKey } = getLockTable(deps.fs);
     const key = String(blobId);
     const prev = blobLocks.get(key) ?? Promise.resolve();
     const run = prev.then(work, work);
@@ -256,6 +260,13 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
     void tail.finally(() => {
       if (blobLocks.get(key) === tail) {
         blobLocks.delete(key);
+        if (
+          scopedKey !== undefined &&
+          blobLocks.size === 0 &&
+          scopedLockTables.get(scopedKey) === blobLocks
+        ) {
+          scopedLockTables.delete(scopedKey);
+        }
       }
     });
     return run;
@@ -510,7 +521,9 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
   }
 
   return {
-    lockScopeKey,
+    get lockScopeKey(): string {
+      return resolveFsLockScopeKey(deps.fs);
+    },
 
     putBlob(
       input: PutBlobInput,
@@ -548,7 +561,9 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
         },
       };
       const store: ExclusiveBlobStore = {
-        lockScopeKey,
+        get lockScopeKey(): string {
+          return resolveFsLockScopeKey(deps.fs);
+        },
         putBlob(input) {
           return active
             ? putBlobDirect(input)

@@ -32,6 +32,7 @@ import {
   restoreVaultFromJson,
   revokeDevice,
   serializeVaultArchive,
+  type BlobIoError,
   type RecordingPolicy,
   type SqlError,
   type SyncOp,
@@ -1440,6 +1441,396 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
         if (!loaded.ok) return;
         expect(loaded.value.tracks.length).toBe(1);
         expect(await writerStore.getVerifiedBlob(firstEntry.blobId)).toEqual(
+          ok(firstBytes),
+        );
+      } finally {
+        restoreSql.close();
+        writerSql.close();
+      }
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+      rmSync(sourceDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves strict single-adapter FIFO so reads never overtake earlier writes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-fifo-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const sqlA = createBunSqliteAdapter(dbPath);
+      const sqlB = createBunSqliteAdapter(dbPath);
+      try {
+        const repoA = createVaultRepository(sqlA);
+        expect((await repoA.initialize()).ok).toBe(true);
+        expect(
+          (
+            await sqlA.exec(
+              "CREATE TABLE kv (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);",
+            )
+          ).ok,
+        ).toBe(true);
+        expect(
+          (await sqlA.run("INSERT INTO kv (id, n) VALUES (1, 0)")).ok,
+        ).toBe(true);
+
+        const [w1, w2, rGet, rAll] = await Promise.all([
+          sqlA.run("UPDATE kv SET n = 1 WHERE id = 1"),
+          sqlA.run("UPDATE kv SET n = 2 WHERE id = 1"),
+          sqlA.get("SELECT n FROM kv WHERE id = 1"),
+          sqlA.all("SELECT n FROM kv WHERE id = 1"),
+        ]);
+        expect(w1.ok).toBe(true);
+        expect(w2.ok).toBe(true);
+        expect(rGet).toEqual(ok({ n: 2 }));
+        expect(rAll).toEqual(ok([{ n: 2 }]));
+
+        const holderTx = sqlB.transaction(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return ok(undefined);
+        });
+        const [cw1, cw2, crGet, crAll] = await Promise.all([
+          sqlA.run("UPDATE kv SET n = 3 WHERE id = 1"),
+          sqlA.run("UPDATE kv SET n = 4 WHERE id = 1"),
+          sqlA.get("SELECT n FROM kv WHERE id = 1"),
+          sqlA.all("SELECT n FROM kv WHERE id = 1"),
+        ]);
+        expect((await holderTx).ok).toBe(true);
+        expect(cw1.ok).toBe(true);
+        expect(cw2.ok).toBe(true);
+        expect(crGet).toEqual(ok({ n: 4 }));
+        expect(crAll).toEqual(ok([{ n: 4 }]));
+      } finally {
+        sqlA.close();
+        sqlB.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles nested cross-handle calls inside an active transaction without deadlocking and supports 40 concurrent handles", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-nested-xhandle-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const crypto = createNodeCryptoAdapter();
+      const fsAdapter = createBunBlobFsAdapter(dir);
+      let tempSeq = 0;
+      const store = createBlobStore({
+        fs: fsAdapter,
+        hash: crypto,
+        nextTempName: () => `tmp-nested-${++tempSeq}`,
+      });
+      const sqlA = createBunSqliteAdapter(dbPath);
+      const sqlB = createBunSqliteAdapter(dbPath);
+      try {
+        const repoA = createVaultRepository(sqlA);
+        expect((await repoA.initialize()).ok).toBe(true);
+        expect(
+          (
+            await sqlA.exec(
+              "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+            )
+          ).ok,
+        ).toBe(true);
+
+        const startedAt = performance.now();
+        const nestedOutcome = await Promise.race([
+          sqlA.transaction(async () => {
+            const put = await store.putBlob({
+              chunks: [new TextEncoder().encode("OggS-nested-xhandle")],
+            });
+            expect(put.ok).toBe(true);
+            if (!put.ok) {
+              return err<SqlError>({
+                kind: "sql-error",
+                message: put.error.kind,
+              });
+            }
+
+            const getRes = await sqlB.get("SELECT 1 AS x");
+            const allRes = await sqlB.all("SELECT 1 AS x");
+            const execRes = await sqlB.exec("SELECT 1");
+            const runReadRes = await sqlB.run("SELECT 1");
+            const nestedTxRes = await sqlB.transaction(async () =>
+              ok("unexpected"),
+            );
+            const nestedWriteRes = await sqlB.run(
+              "INSERT INTO items (id, label) VALUES (999, 'conflict')",
+            );
+
+            return ok({
+              getRes,
+              allRes,
+              execRes,
+              runReadRes,
+              nestedTxRes,
+              nestedWriteRes,
+            });
+          }),
+          new Promise<"timeout">((resolve) =>
+            setTimeout(() => resolve("timeout"), 500),
+          ),
+        ]);
+        const elapsedMs = performance.now() - startedAt;
+
+        expect(nestedOutcome).not.toBe("timeout");
+        expect(elapsedMs).toBeLessThan(500);
+        if (nestedOutcome === "timeout" || !nestedOutcome.ok) return;
+
+        expect(nestedOutcome.value.getRes).toEqual(ok({ x: 1 }));
+        expect(nestedOutcome.value.allRes).toEqual(ok([{ x: 1 }]));
+        expect(nestedOutcome.value.execRes).toEqual(ok(undefined));
+        expect(nestedOutcome.value.runReadRes.ok).toBe(true);
+        expect(nestedOutcome.value.nestedTxRes.ok).toBe(false);
+        expect(nestedOutcome.value.nestedWriteRes.ok).toBe(false);
+
+        expect(
+          (
+            await sqlA.transaction((tx) =>
+              tx.run("INSERT INTO items (id, label) VALUES (1000, 'after-a')"),
+            )
+          ).ok,
+        ).toBe(true);
+        expect(
+          (
+            await sqlB.transaction((tx) =>
+              tx.run("INSERT INTO items (id, label) VALUES (1001, 'after-b')"),
+            )
+          ).ok,
+        ).toBe(true);
+
+        const handles = Array.from({ length: 40 }, () =>
+          createBunSqliteAdapter(dbPath),
+        );
+        try {
+          const results = await Promise.all(
+            handles.map((handle, index) =>
+              handle.transaction(async (tx) => {
+                await new Promise((resolve) => setTimeout(resolve, 1));
+                return tx.run("INSERT INTO items (id, label) VALUES (?, ?)", [
+                  index + 1,
+                  `handle-${index + 1}`,
+                ]);
+              }),
+            ),
+          );
+          for (const res of results) {
+            expect(res.ok).toBe(true);
+          }
+          const countRow = await sqlA.get("SELECT COUNT(*) AS cnt FROM items");
+          expect(countRow).toEqual(ok({ cnt: 42 }));
+        } finally {
+          for (const handle of handles) {
+            handle.close();
+          }
+        }
+      } finally {
+        sqlA.close();
+        sqlB.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("resolves dangling symlinks and live lockScopeKey before target creation so rollback preserves concurrent writer blobs", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "cominutes-dangling-scope-"));
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-dangling-src-"));
+    try {
+      const missingTarget = join(baseDir, "future-vault");
+      const danglingAbs = join(baseDir, "dangling-abs");
+      const danglingRel = join(baseDir, "dangling-rel");
+      const lateAlias = join(baseDir, "late-alias");
+      symlinkSync(missingTarget, danglingAbs);
+      symlinkSync("./future-vault", danglingRel);
+
+      const loopA = join(baseDir, "loop-a");
+      const loopB = join(baseDir, "loop-b");
+      symlinkSync(loopB, loopA);
+      symlinkSync(loopA, loopB);
+      expect(createBunBlobFsAdapter(loopA).lockScopeKey).toBeDefined();
+
+      const crypto = createNodeCryptoAdapter();
+      const fsViaDanglingAbs = createBunBlobFsAdapter(danglingAbs);
+      const fsViaDanglingRel = createBunBlobFsAdapter(danglingRel);
+      const fsViaReal = createBunBlobFsAdapter(missingTarget);
+      const fsViaLateAlias = createBunBlobFsAdapter(lateAlias);
+
+      let lateSeq = 0;
+      const lateStore = createBlobStore({
+        fs: fsViaLateAlias,
+        hash: crypto,
+        nextTempName: () => `tmp-late-${++lateSeq}`,
+      });
+      let realSeq = 0;
+      const preRealStore = createBlobStore({
+        fs: fsViaReal,
+        hash: crypto,
+        nextTempName: () => `tmp-pre-real-${++realSeq}`,
+      });
+
+      expect(fsViaDanglingAbs.lockScopeKey).toBe(fsViaReal.lockScopeKey);
+      expect(fsViaDanglingRel.lockScopeKey).toBe(fsViaReal.lockScopeKey);
+      expect(lateStore.lockScopeKey).not.toBe(preRealStore.lockScopeKey);
+
+      symlinkSync(missingTarget, lateAlias);
+      expect(fsViaLateAlias.lockScopeKey).toBe(fsViaReal.lockScopeKey);
+      expect(lateStore.lockScopeKey).toBe(preRealStore.lockScopeKey);
+
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const blob1Bytes = new TextEncoder().encode("OggS-dangling-coord-01");
+      const blob2Bytes = new TextEncoder().encode("OggS-dangling-coord-02");
+      const blob1 = await src.blobStore.putBlob({ chunks: [blob1Bytes] });
+      const blob2 = await src.blobStore.putBlob({ chunks: [blob2Bytes] });
+      expect(blob1.ok && blob2.ok).toBe(true);
+      if (!blob1.ok || !blob2.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(blob1.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (await src.repository.recordBlob(blob2.value, 1_700_000_000_100)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-dangling-archive",
+            title: "Dangling symlink test",
+            source: "desktop_macos",
+            durationMs: 2000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-dangling-archive",
+            trackRole: "local_mic",
+            blobId: blob1.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-dangling-archive",
+            trackRole: "system_audio",
+            blobId: blob2.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const firstEntry = exported.value.payload.blobs[0];
+      expect(firstEntry).toBeDefined();
+      if (firstEntry === undefined) return;
+      const firstBytes =
+        firstEntry.blobId === blob1.value.blobId ? blob1Bytes : blob2Bytes;
+
+      mkdirSync(missingTarget, { recursive: true });
+      const writerSql = createBunSqliteAdapter(
+        join(missingTarget, "vault.sqlite"),
+      );
+      const restoreSql = createBunSqliteAdapter(
+        join(danglingAbs, "vault.sqlite"),
+      );
+      expect(restoreSql.lockScopeKey).toBe(writerSql.lockScopeKey);
+
+      const writerRepo = createVaultRepository(writerSql);
+      let restoreSeq = 0;
+      let promoteCalls = 0;
+      let writerPromise: Promise<void> | undefined;
+      const restoreFs = {
+        get lockScopeKey(): string {
+          return fsViaDanglingAbs.lockScopeKey ?? "";
+        },
+        writeTemp: fsViaDanglingAbs.writeTemp.bind(fsViaDanglingAbs),
+        renameAtomic: fsViaDanglingAbs.renameAtomic.bind(fsViaDanglingAbs),
+        syncParentDir(relativePath: string) {
+          return fsViaDanglingAbs.syncParentDir !== undefined
+            ? fsViaDanglingAbs.syncParentDir(relativePath)
+            : Promise.resolve(ok(undefined));
+        },
+        readFile: fsViaDanglingAbs.readFile.bind(fsViaDanglingAbs),
+        exists: fsViaDanglingAbs.exists.bind(fsViaDanglingAbs),
+        remove: fsViaDanglingAbs.remove.bind(fsViaDanglingAbs),
+        hasAnyFiles: fsViaDanglingAbs.hasAnyFiles.bind(fsViaDanglingAbs),
+        async promoteExclusive(from: string, to: string) {
+          promoteCalls++;
+          if (promoteCalls === 1) {
+            return fsViaDanglingAbs.promoteExclusive(from, to);
+          }
+          writerPromise = (async () => {
+            const put = await lateStore.putBlob({ chunks: [firstBytes] });
+            expect(put.ok).toBe(true);
+            if (!put.ok) return;
+            expect(
+              (await writerRepo.recordBlob(put.value, 1_700_000_050_000)).ok,
+            ).toBe(true);
+            expect(
+              (
+                await writerRepo.createRecording({
+                  recordingId: "rec-dangling-writer",
+                  title: "Dangling writer recording",
+                  source: "desktop_macos",
+                  durationMs: 1200,
+                  createdAtMs: 1_700_000_050_000,
+                })
+              ).ok,
+            ).toBe(true);
+            expect(
+              (
+                await writerRepo.attachTrack({
+                  recordingId: "rec-dangling-writer",
+                  trackRole: "local_mic",
+                  blobId: put.value.blobId,
+                })
+              ).ok,
+            ).toBe(true);
+          })();
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return err<BlobIoError>({
+            kind: "io-error",
+            path: to,
+            message: "injected second promote error",
+          });
+        },
+      };
+      const restoreStore = createBlobStore({
+        fs: restoreFs,
+        hash: crypto,
+        nextTempName: () => `tmp-dang-r-${++restoreSeq}`,
+      });
+      const restoreRepo = createVaultRepository(restoreSql);
+
+      try {
+        expect((await writerRepo.initialize()).ok).toBe(true);
+        const res = await restoreVault(exported.value, {
+          blobStore: restoreStore,
+          repository: restoreRepo,
+          hash: crypto,
+          restoredAtMs: 1_700_000_060_000,
+        });
+        expect(res.ok).toBe(false);
+        expect(writerPromise).toBeDefined();
+        await writerPromise;
+
+        const loaded = await writerRepo.getRecording("rec-dangling-writer");
+        expect(loaded.ok).toBe(true);
+        if (!loaded.ok) return;
+        expect(loaded.value.tracks.length).toBe(1);
+        expect(await lateStore.getVerifiedBlob(firstEntry.blobId)).toEqual(
           ok(firstBytes),
         );
       } finally {

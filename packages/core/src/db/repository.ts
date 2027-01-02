@@ -315,8 +315,9 @@ const SQL_SCOPE_KEYS = new WeakMap<SqlAdapter, string>();
 let nextSqlScopeId = 1;
 
 function resolveSqlLockScopeKey(sql: SqlAdapter): string {
-  if (sql.lockScopeKey !== undefined && sql.lockScopeKey.length > 0) {
-    return `sql:${sql.lockScopeKey}`;
+  const scopeKey = sql.lockScopeKey;
+  if (scopeKey !== undefined && scopeKey.length > 0) {
+    return `sql:${scopeKey}`;
   }
   const existing = SQL_SCOPE_KEYS.get(sql);
   if (existing !== undefined) return existing;
@@ -1244,10 +1245,11 @@ export function createVaultRepository(
   options?: VaultRepositoryOptions,
 ): VaultRepository {
   const hash = options?.hash ?? webCryptoHash;
-  const lockScopeKey = resolveSqlLockScopeKey(sql);
 
   return {
-    lockScopeKey,
+    get lockScopeKey(): string {
+      return resolveSqlLockScopeKey(sql);
+    },
 
     async initialize(): Promise<Result<void, VaultRepositoryError>> {
       const pragmas: string[] = [];

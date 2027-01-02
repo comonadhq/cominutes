@@ -119,7 +119,6 @@ export function createBunBlobFsAdapter(
   const syncDir = options?.syncDir ?? defaultSyncDirectory;
   const openFile = options?.openFile ?? open;
   const unlinkFile = options?.unlinkFile ?? unlink;
-  const lockScopeKey = canonicalScopePath(rootDir);
 
   async function syncDirChecked(
     dirPath: string,
@@ -142,7 +141,9 @@ export function createBunBlobFsAdapter(
   }
 
   return {
-    lockScopeKey,
+    get lockScopeKey(): string {
+      return canonicalScopePath(rootDir);
+    },
 
     async writeTemp(
       tempName: string,
