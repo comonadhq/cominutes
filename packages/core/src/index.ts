@@ -1,51 +1,105 @@
-import { Schema } from "effect";
+export { err, ok, type Result } from "./result";
+export {
+  MAX_WAVEFORM_BUCKETS,
+  blobRelativePath,
+  computeWaveformPeaks,
+  createBlobStore,
+  parseBlobId,
+  parseWaveformPeaks,
+  quarantineRelativePath,
+  serializeWaveformPeaks,
+  transitionBlob,
+  type BlobAbsent,
+  type BlobComplete,
+  type BlobFsAdapter,
+  type BlobId,
+  type BlobIdError,
+  type BlobIoError,
+  type BlobLifecycle,
+  type BlobPartial,
+  type BlobQuarantined,
+  type BlobReferenced,
+  type BlobStore,
+  type BlobStoreDeps,
+  type BlobStoreError,
+  type BlobTransitionError,
+  type BlobTransitionEvent,
+  type BlobVerified,
+  type CryptoHashAdapter,
+  type PutBlobInput,
+  type QuarantineReason,
+  type WaveformError,
+  type WaveformPeaks,
+} from "./blobs/index";
+export {
+  DEFAULT_INFERENCE_POLICY,
+  DEFAULT_MCP_VISIBILITY,
+  DEFAULT_RECORDING_POLICY,
+  InferencePolicySchema,
+  MCP_VISIBILITIES,
+  McpVisibilitySchema,
+  RecordingPolicySchema,
+  STAGE_INFERENCE_POLICIES,
+  StageInferencePolicySchema,
+  canCloudWorkerReceive,
+  canLocalHubMcpServe,
+  canMirrorReceive,
+  canMirrorServePlaintext,
+  canMode1McpServe,
+  evaluateCloudWorkerEligibility,
+  parseRecordingPolicy,
+  recordingInference,
+  recordingVisibility,
+  type InferencePolicy,
+  type InferenceStage,
+  type McpVisibility,
+  type PolicyParseError,
+  type RecordingPolicy,
+  type StageInferencePolicy,
+} from "./policy/index";
+export {
+  createPairedDevice,
+  deriveDeviceId,
+  isDeviceAuthorized,
+  parseDeviceId,
+  parseEd25519PublicKeyHex,
+  revokeDevice,
+  type CreatePairedDeviceInput,
+  type DeviceId,
+  type DeviceRecord,
+  type Ed25519PublicKeyHex,
+  type IdentityError,
+  type PairedDevice,
+  type RevokedDevice,
+} from "./identity/index";
+export {
+  buildFts5Query,
+  normalizeSearchText,
+  type SearchQueryError,
+} from "./search/index";
+export {
+  VAULT_SCHEMA_STATEMENTS,
+  createVaultRepository,
+  type AttachTrackInput,
+  type CreateRecordingInput,
+  type RecordingRecord,
+  type RecordingSource,
+  type RecordingTrack,
+  type SqlAdapter,
+  type SqlError,
+  type SqlExecutor,
+  type SqlParam,
+  type SqlRow,
+  type TrackRole,
+  type TranscriptSearchHit,
+  type TranscriptSegmentInput,
+  type UpdateRecordingPolicyInput,
+  type VaultRepository,
+  type VaultRepositoryError,
+  type VaultRepositoryOptions,
+} from "./db/index";
 
-export const MCP_VISIBILITIES = [
-  "LocalOnly",
-  "HubMcpOnly",
-  "CloudMirrorEncrypted",
-  "CloudMirrorPlaintext",
-] as const;
-
-export type McpVisibility = (typeof MCP_VISIBILITIES)[number];
-
-export const DEFAULT_MCP_VISIBILITY: McpVisibility = "LocalOnly";
-
-export const McpVisibilitySchema = Schema.Literals(MCP_VISIBILITIES);
-
-export type Result<A, E> =
-  | { readonly ok: true; readonly value: A }
-  | { readonly ok: false; readonly error: E };
-
-export function canCloudWorkerReceive(visibility: McpVisibility): boolean {
-  switch (visibility) {
-    case "LocalOnly":
-    case "HubMcpOnly":
-      return false;
-    case "CloudMirrorEncrypted":
-    case "CloudMirrorPlaintext":
-      return true;
-    default: {
-      const exhaustive: never = visibility;
-      return exhaustive;
-    }
-  }
-}
-
-export function canMirrorReceive(visibility: McpVisibility): boolean {
-  switch (visibility) {
-    case "LocalOnly":
-    case "HubMcpOnly":
-      return false;
-    case "CloudMirrorEncrypted":
-    case "CloudMirrorPlaintext":
-      return true;
-    default: {
-      const exhaustive: never = visibility;
-      return exhaustive;
-    }
-  }
-}
+import type { Result } from "./result";
 
 export type FencingCommit<A> = {
   readonly currentToken: number;

@@ -1,0 +1,188 @@
+{
+  "version": 1,
+  "change": "b02-s1-storage",
+  "base": "a01f1197b95841b656118133a21357763111f19e",
+  "scope": [{ "path": "**", "obligation": "POLICY-1" }],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/core/src/policy/index.ts",
+      "symbol": "RecordingPolicy"
+    },
+    "terms": [
+      "InferencePolicy",
+      "McpVisibility",
+      "LocalOnly",
+      "HubMcpOnly",
+      "BlobId",
+      "CapabilityContract"
+    ],
+    "invariants": [
+      {
+        "name": "LocalOnly audio or text never routes to a cloud worker and LocalOnly or HubMcpOnly never mirrors",
+        "modelRef": "LocalOnlyBarrier"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": [
+        "BOUNDARIES-1",
+        "LOCALONLY-1",
+        "POLICY-1",
+        "BLOBS-1",
+        "UI-BOUNDARIES-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "RecordingPolicy",
+        "link": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "RecordingPolicy"
+        }
+      },
+      {
+        "name": "McpVisibility",
+        "link": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "McpVisibility"
+        }
+      },
+      {
+        "name": "MirrorDecision",
+        "link": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "recordingVisibility",
+        "from": "RecordingPolicy",
+        "to": "McpVisibility",
+        "link": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "recordingVisibility"
+        },
+        "effects": []
+      },
+      {
+        "name": "canMirrorReceive",
+        "from": "McpVisibility",
+        "to": "MirrorDecision",
+        "link": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["canMirrorReceive", "recordingVisibility"],
+        "op": "o"
+      }
+    ],
+    "equality": "structural boolean equality across all 32 policy and stage combinations",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:policy-separation"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:policy-separation"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:policy-separation"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "SQLite WAL, FTS5 and filesystem storage adapters behind pure core ports",
+    "callersKnow": [
+      "LocalOnly audio or text never routes to cloud workers regardless of McpVisibility",
+      "Corrupted blobs quarantine physically and cannot remain referenced by recording tracks",
+      "packages/contracts and packages/ui declare zero Effect imports"
+    ],
+    "deletionTest": "each runtime host would duplicate policy guards, SHA-256 verification and FTS5 sanitization",
+    "alternatives": [
+      {
+        "name": "single visibility enum for inference and mirroring",
+        "rejectedBecause": "opting into CloudMirrorEncrypted leaked raw audio to cloud workers"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "evaluateCloudWorkerEligibility"
+        },
+        "modelAction": "SendCloudAudio"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canCloudWorkerReceive"
+        },
+        "modelAction": "SendCloudText"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        },
+        "modelAction": "SendMirror"
+      }
+    ],
+    "omitted": [
+      "asynchronous visibility downgrade tombstones and in-flight worker cancellation, scheduled in B05"
+    ]
+  },
+  "model": {
+    "module": "formal/LocalOnlyBarrier.tla",
+    "config": "formal/LocalOnlyBarrier.cfg",
+    "dependencies": [],
+    "bounds": ["Two stage policies per axis and four visibility values"],
+    "fairness": [],
+    "invariants": ["TypeOK", "LocalOnlyBarrier"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/LocalOnlyBarrier.tla",
+    "action": "SendCloudAudio",
+    "original": "/\\ audioPolicy = \"CloudAllowed\"",
+    "replacement": "/\\ TRUE",
+    "defect": "LocalOnly audio reaches a cloud worker",
+    "expect": {
+      "kind": "invariant",
+      "name": "LocalOnlyBarrier"
+    }
+  },
+  "limits": [
+    "LocalOnlyBarrier models synchronous policy resets; asynchronous downgrade tombstones and worker races land in B05",
+    "SQLite crash durability relies on WAL, synchronous=FULL and directory fsync; SIGKILL process recovery tests land with B04 capture"
+  ]
+}

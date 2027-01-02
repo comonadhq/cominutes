@@ -1,22 +1,43 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_INFERENCE_POLICY,
   DEFAULT_MCP_VISIBILITY,
   canCloudWorkerReceive,
+  canLocalHubMcpServe,
   canMirrorReceive,
+  canMode1McpServe,
   commitWithFencingToken,
   designateHub,
   emptyHubState,
+  evaluateCloudWorkerEligibility,
 } from "../src/index";
 
 describe("core bootstrap invariants", () => {
-  test("default MCP visibility is LocalOnly [control:default-local-only]", () => {
+  test("default MCP visibility and inference policy are LocalOnly [control:default-local-only]", () => {
     expect(DEFAULT_MCP_VISIBILITY).toBe("LocalOnly");
+    expect(DEFAULT_INFERENCE_POLICY).toEqual({
+      audio: "LocalOnly",
+      text: "LocalOnly",
+    });
   });
 
   test("LocalOnly data never reaches a cloud worker or the mirror [control:local-only-barrier]", () => {
-    expect(canCloudWorkerReceive("LocalOnly")).toBe(false);
+    expect(canCloudWorkerReceive(DEFAULT_INFERENCE_POLICY, "audio")).toBe(
+      false,
+    );
+    expect(canCloudWorkerReceive(DEFAULT_INFERENCE_POLICY, "text")).toBe(false);
+    expect(
+      evaluateCloudWorkerEligibility(
+        {
+          inference: DEFAULT_INFERENCE_POLICY,
+          visibility: "CloudMirrorPlaintext",
+        },
+        "audio",
+      ),
+    ).toBe(false);
     expect(canMirrorReceive("LocalOnly")).toBe(false);
-    expect(canCloudWorkerReceive("HubMcpOnly")).toBe(false);
+    expect(canLocalHubMcpServe("HubMcpOnly")).toBe(true);
+    expect(canMode1McpServe("HubMcpOnly")).toBe(true);
     expect(canMirrorReceive("HubMcpOnly")).toBe(false);
     expect(canMirrorReceive("CloudMirrorEncrypted")).toBe(true);
     expect(canMirrorReceive("CloudMirrorPlaintext")).toBe(true);

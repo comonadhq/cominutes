@@ -5,3 +5,10 @@ export const RUNTIME_PACKAGE = "@cominutes/runtime" as const;
 export type RuntimeHost = "bun" | "electron" | "expo";
 
 export const PackageNameSchema = Schema.String;
+
+export { createBunBlobFsAdapter } from "./bun-fs";
+export {
+  createNodeCryptoAdapter,
+  type Ed25519KeyPair,
+  type NodeCryptoAdapter,
+} from "./crypto";
