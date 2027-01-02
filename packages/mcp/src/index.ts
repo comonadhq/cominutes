@@ -7,3 +7,6 @@ export function mcpDefaultScope(): "vault:read" {
 }
 
 export const PackageNameSchema = Schema.String;
+
+export * from "./client/index";
+export * from "./guard/index";

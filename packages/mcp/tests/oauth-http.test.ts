@@ -1,0 +1,955 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  createAuthorizationRequest,
+  createHttpExternalMcpClient,
+  createInMemoryCredentialStore,
+  createOAuth21Client,
+  discoverAuthorizationServerMetadata,
+  discoverProtectedResourceMetadata,
+  generatePkcePair,
+  parseWwwAuthenticateResourceMetadata,
+  validateExternalMcpUrl,
+} from "../src/index";
+
+function toBase64Url(buf: Uint8Array): string {
+  return Buffer.from(buf)
+    .toString("base64")
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll(/=+$/g, "");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
+  const servers: Array<ReturnType<typeof Bun.serve>> = [];
+
+  afterEach(() => {
+    while (servers.length > 0) {
+      const server = servers.pop();
+      if (server !== undefined) {
+        server.stop(true);
+      }
+    }
+  });
+
+  const oauthInput = {
+    serverId: "calendar",
+    clientId: "desktop",
+    resource: "https://calendar.example.test/mcp",
+    tokenEndpoint: "https://auth.example.test/token",
+  };
+
+  test("resource binding applies to cached tokens, direct refresh and default HTTP clients", async () => {
+    const credentialStore = createInMemoryCredentialStore();
+    const client = createOAuth21Client({ credentialStore });
+    await credentialStore.setToken(oauthInput.serverId, {
+      accessToken: "fixture",
+      tokenType: "Bearer",
+      resource: "https://mail.example.test/mcp",
+    });
+    expect(await client.getValidAccessToken(oauthInput)).toMatchObject({
+      ok: false,
+      error: { kind: "oauth-resource-mismatch" },
+    });
+    expect(
+      await client.refreshAccessToken({
+        ...oauthInput,
+        failedAccessToken: "old",
+      }),
+    ).toMatchObject({ ok: false, error: { kind: "oauth-resource-mismatch" } });
+    let calls = 0;
+    const http = createHttpExternalMcpClient(
+      {
+        serverId: oauthInput.serverId,
+        displayName: "Calendar",
+        transport: "http",
+        endpointUrl: oauthInput.resource,
+        oauth: oauthInput,
+      },
+      {
+        credentialStore,
+        fetchFn: async () => {
+          calls++;
+          return {
+            ok: true,
+            value: { status: 401, headers: {}, bodyText: "" },
+          };
+        },
+      },
+    );
+    expect(await http.connect()).toMatchObject({
+      ok: false,
+      error: { kind: "unauthorized" },
+    });
+    expect(calls).toBe(0);
+    await credentialStore.setToken(oauthInput.serverId, {
+      accessToken: "fixture",
+      tokenType: "Bearer",
+    });
+    expect(await client.getValidAccessToken(oauthInput)).toMatchObject({
+      ok: false,
+      error: { kind: "oauth-resource-mismatch" },
+    });
+  });
+
+  async function exchangeWithLifetime(expiresIn: number) {
+    const request = createAuthorizationRequest({
+      nowMs: 100,
+      ...oauthInput,
+      redirectUri: "http://127.0.0.1:9300/oauth",
+      authorizationEndpoint: "https://auth.example.test/authorize",
+    });
+    if (!request.ok) throw new Error(request.error.kind);
+    const { pendingSession } = request.value;
+    const credentialStore = createInMemoryCredentialStore();
+    const oauthClient = createOAuth21Client({
+      credentialStore,
+      nowMs: () => 100,
+      expirySkewMs: 0,
+      fetchFn: async () => ({
+        ok: true,
+        value: {
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({
+            access_token: "fixture",
+            expires_in: expiresIn,
+          }),
+        },
+      }),
+    });
+    const exchange = await oauthClient.exchangeAuthorizationCode({
+      pendingSession,
+      tokenEndpoint: oauthInput.tokenEndpoint,
+      callback: { state: pendingSession.state, code: "test-code" },
+    });
+    return { exchange, credentialStore, oauthClient };
+  }
+
+  test("zero lifetime expires at exchange and prevents authenticated HTTP requests", async () => {
+    const { exchange, credentialStore, oauthClient } =
+      await exchangeWithLifetime(0);
+    let requests = 0;
+    const http = createHttpExternalMcpClient(
+      {
+        serverId: oauthInput.serverId,
+        displayName: "Calendar",
+        transport: "http",
+        endpointUrl: oauthInput.resource,
+        oauth: oauthInput,
+      },
+      {
+        credentialStore,
+        oauthClient,
+        fetchFn: async () => {
+          requests++;
+          return {
+            ok: true,
+            value: { status: 401, headers: {}, bodyText: "" },
+          };
+        },
+      },
+    );
+    const connection = await http.connect();
+    expect({
+      requests,
+      expiresAtMs: exchange.ok && exchange.value.expiresAtMs,
+    }).toEqual({
+      requests: 0,
+      expiresAtMs: 100,
+    });
+    expect(connection).toMatchObject({
+      ok: false,
+      error: { kind: "unauthorized" },
+    });
+    expect(await oauthClient.getValidAccessToken(oauthInput)).toMatchObject({
+      ok: false,
+      error: { kind: "oauth-token-expired" },
+    });
+  });
+
+  test("negative lifetime fails the exchange before storage", async () => {
+    const { exchange, credentialStore } = await exchangeWithLifetime(-1);
+    expect(exchange).toMatchObject({
+      ok: false,
+      error: { kind: "oauth-token-exchange-failed" },
+    });
+    expect(await credentialStore.getToken(oauthInput.serverId)).toEqual({
+      ok: true,
+      value: undefined,
+    });
+  });
+
+  test("a fractional lifetime rounds down to milliseconds", async () => {
+    const { exchange } = await exchangeWithLifetime(1.2349);
+    expect(exchange).toMatchObject({ ok: true, value: { expiresAtMs: 1334 } });
+  });
+
+  test("resource binding rejects expired tokens at the skew limit even when refresh fails", async () => {
+    const credentialStore = createInMemoryCredentialStore();
+    const client = createOAuth21Client({
+      credentialStore,
+      nowMs: () => 100,
+      expirySkewMs: 20,
+      fetchFn: async () => ({
+        ok: true,
+        value: { status: 400, headers: {}, bodyText: "{}" },
+      }),
+    });
+    for (const refreshToken of [undefined, "refresh"]) {
+      await credentialStore.setToken(oauthInput.serverId, {
+        accessToken: "fixture",
+        tokenType: "Bearer",
+        resource: oauthInput.resource,
+        expiresAtMs: 120,
+        refreshToken,
+      });
+      expect(await client.getValidAccessToken(oauthInput)).toMatchObject({
+        ok: false,
+        error: { kind: "oauth-token-expired" },
+      });
+    }
+  });
+
+  test.each([
+    { suffix: "/", methods: ["S256"], kind: "oauth-issuer-mismatch" },
+    { suffix: "", methods: undefined, kind: "oauth-pkce-unsupported" },
+    { suffix: "", methods: [], kind: "oauth-pkce-unsupported" },
+  ])(
+    "strict discovery requires exact issuer and explicit S256 %j",
+    async ({ suffix, methods, kind }) => {
+      const issuer = "https://auth.example.test";
+      const result = await discoverAuthorizationServerMetadata(issuer, {
+        fetchFn: async () => ({
+          ok: true,
+          value: {
+            status: 200,
+            headers: {},
+            bodyText: JSON.stringify({
+              issuer: issuer + suffix,
+              authorization_endpoint: issuer + "/authorize",
+              token_endpoint: issuer + "/token",
+              code_challenge_methods_supported: methods,
+            }),
+          },
+        }),
+      });
+      expect(result).toMatchObject({ ok: false, error: { kind } });
+    },
+  );
+
+  test.each(["denial", "replay"])(
+    "denial callbacks validate and consume state before %s",
+    async (mode) => {
+      const request = createAuthorizationRequest({
+        ...oauthInput,
+        redirectUri: "http://127.0.0.1:9300/oauth",
+        authorizationEndpoint: "https://auth.example.test/authorize",
+      });
+      if (!request.ok) throw new Error(request.error.kind);
+      const { pendingSession } = request.value;
+      const { state } = pendingSession;
+      let exchanges = 0;
+      const client = createOAuth21Client({
+        credentialStore: createInMemoryCredentialStore(),
+        fetchFn: async () => {
+          exchanges++;
+          return {
+            ok: true,
+            value: {
+              status: 200,
+              headers: {},
+              bodyText: JSON.stringify({ access_token: "fixture" }),
+            },
+          };
+        },
+      });
+      const input = { pendingSession, tokenEndpoint: oauthInput.tokenEndpoint };
+      if (mode === "denial") {
+        expect(
+          await client.exchangeAuthorizationCode({
+            ...input,
+            callback: { state: "unknown", error: "access_denied" },
+          }),
+        ).toEqual({ ok: false, error: { kind: "oauth-state-mismatch" } });
+      }
+      const denied = client.exchangeAuthorizationCode({
+        ...input,
+        callback: { state, error: "access_denied" },
+      });
+      const replay = client.exchangeAuthorizationCode({
+        ...input,
+        callback: { state, code: "test-code" },
+      });
+      expect(await denied).toMatchObject({
+        ok: false,
+        error: { kind: "oauth-authorization-denied" },
+      });
+      expect(await replay).toEqual({
+        ok: false,
+        error: { kind: "oauth-state-mismatch" },
+      });
+      expect(exchanges).toBe(0);
+    },
+  );
+
+  test.each([64, 256, 2048])(
+    "open SSE stream resolves a split response under a %i byte limit",
+    async (maxResponseBytes) => {
+      const encoder = new TextEncoder();
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const rpc: unknown = await req.json();
+          if (!isRecord(rpc) || rpc["id"] === undefined)
+            return new Response(null, { status: 202 });
+          const notification =
+            'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n';
+          const unrelated =
+            'data: {"jsonrpc":"2.0","id":77,"result":{}}\r\n\r\n';
+          const result = {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            serverInfo: {
+              name: "Météo",
+              version: "1.0.0-fixture-streaming-response",
+            },
+          };
+          const bytes = encoder.encode(
+            (maxResponseBytes === 64 ? "" : notification + unrelated) +
+              "data: " +
+              JSON.stringify({ jsonrpc: "2.0", id: rpc["id"], result }) +
+              "\r\n\r\n",
+          );
+          const split = maxResponseBytes === 64 ? 32 : bytes.indexOf(0xc3) + 1;
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(bytes.slice(0, split));
+                await Bun.sleep(10);
+                controller.enqueue(bytes.slice(split));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream; charset=utf-8" } },
+          );
+        },
+      });
+      servers.push(server);
+      const client = createHttpExternalMcpClient(
+        {
+          transport: "http",
+          serverId: "weather",
+          displayName: "Weather",
+          endpointUrl: "http://127.0.0.1:" + server.port + "/mcp",
+          timeoutMs: 250,
+          maxResponseBytes,
+        },
+        { credentialStore: createInMemoryCredentialStore() },
+      );
+      const result = await client.connect();
+      await client.close();
+      if (maxResponseBytes <= 256)
+        expect(result).toMatchObject({
+          ok: false,
+          error: { kind: "response-too-large" },
+        });
+      else
+        expect(result).toMatchObject({
+          ok: true,
+          value: { serverInfo: { name: "Météo" } },
+        });
+    },
+  );
+
+  test("validateExternalMcpUrl allows HTTPS and loopback HTTP only and rejects non-HTTPS remote or embedded credentials", () => {
+    expect(validateExternalMcpUrl("https://mcp.example.test/v1/mcp").ok).toBe(
+      true,
+    );
+    expect(validateExternalMcpUrl("http://127.0.0.1:4321/mcp").ok).toBe(true);
+    expect(validateExternalMcpUrl("http://localhost:8080/mcp").ok).toBe(true);
+    expect(validateExternalMcpUrl("http://[::1]:8080/mcp").ok).toBe(true);
+
+    expect(validateExternalMcpUrl("http://mcp.example.test/mcp")).toEqual({
+      ok: false,
+      error: {
+        kind: "invalid-endpoint",
+        reason: "insecure-remote-protocol",
+      },
+    });
+    expect(validateExternalMcpUrl("http://localhost.evil.test/mcp").ok).toBe(
+      false,
+    );
+    const credUrl = ["https://user:pass", "mcp.example.test/mcp"].join("@");
+    expect(validateExternalMcpUrl(credUrl)).toEqual({
+      ok: false,
+      error: {
+        kind: "invalid-endpoint",
+        reason: "embedded-credentials",
+      },
+    });
+    expect(validateExternalMcpUrl("https://mcp.example.test/mcp#frag").ok).toBe(
+      false,
+    );
+    expect(validateExternalMcpUrl("file:///etc/passwd").ok).toBe(false);
+  });
+
+  test("live loopback OAuth 2.1 PKCE discovery, RFC 8707 resource binding, CSRF state verification and Streamable HTTP JSON/SSE", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "cominutes-mcp-oauth-"));
+    try {
+      let currentAccessToken = "at_initial_token_001";
+      let currentRefreshToken = "rt_initial_token_001";
+      let issuedCode = "";
+      let expectedChallenge = "";
+      let expectedResource = "";
+      let expectedRedirectUri = "";
+      let refreshCalls = 0;
+      let forceRejectAllTokens = false;
+      const seenSessionIds: Array<string | null> = [];
+      let baseUrl = "";
+
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url);
+
+          if (url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+            return Response.json({
+              resource: `${baseUrl}/mcp`,
+              authorization_servers: [baseUrl],
+              scopes_supported: ["calendar:read", "mail:write"],
+            });
+          }
+
+          if (url.pathname === "/.well-known/oauth-authorization-server") {
+            return Response.json({
+              issuer: baseUrl,
+              authorization_endpoint: `${baseUrl}/oauth/authorize`,
+              token_endpoint: `${baseUrl}/oauth/token`,
+              code_challenge_methods_supported: ["S256"],
+            });
+          }
+
+          if (url.pathname === "/oauth/token" && req.method === "POST") {
+            const form = new URLSearchParams(await req.text());
+            const grantType = form.get("grant_type");
+            if (grantType === "authorization_code") {
+              const code = form.get("code") ?? "";
+              const verifier = form.get("code_verifier") ?? "";
+              const resource = form.get("resource") ?? "";
+              const redirectUri = form.get("redirect_uri") ?? "";
+              const computedChallenge = toBase64Url(
+                createHash("sha256").update(verifier, "ascii").digest(),
+              );
+              if (
+                code !== issuedCode ||
+                computedChallenge !== expectedChallenge ||
+                resource !== expectedResource ||
+                redirectUri !== expectedRedirectUri
+              ) {
+                return Response.json(
+                  { error: "invalid_grant" },
+                  { status: 400 },
+                );
+              }
+              return Response.json({
+                access_token: currentAccessToken,
+                token_type: "Bearer",
+                refresh_token: currentRefreshToken,
+                expires_in: 3600,
+                scope: "calendar:read mail:write",
+              });
+            }
+
+            if (grantType === "refresh_token") {
+              refreshCalls += 1;
+              await Bun.sleep(25);
+              const refresh = form.get("refresh_token");
+              const resource = form.get("resource");
+              if (
+                refresh !== currentRefreshToken ||
+                resource !== expectedResource
+              ) {
+                return Response.json(
+                  { error: "invalid_grant" },
+                  { status: 400 },
+                );
+              }
+              currentAccessToken = `at_refreshed_token_${refreshCalls}`;
+              currentRefreshToken = `rt_refreshed_token_${refreshCalls}`;
+              return Response.json({
+                access_token: currentAccessToken,
+                token_type: "Bearer",
+                refresh_token: currentRefreshToken,
+                expires_in: 3600,
+              });
+            }
+            return Response.json(
+              { error: "unsupported_grant_type" },
+              { status: 400 },
+            );
+          }
+
+          if (url.pathname === "/mcp" && req.method === "POST") {
+            const auth = req.headers.get("authorization");
+            if (
+              forceRejectAllTokens ||
+              auth !== `Bearer ${currentAccessToken}`
+            ) {
+              return new Response(JSON.stringify({ error: "unauthorized" }), {
+                status: 401,
+                headers: {
+                  "content-type": "application/json",
+                  "www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`,
+                },
+              });
+            }
+
+            const bodyUnknown: unknown = await req.json();
+            if (!isRecord(bodyUnknown)) {
+              return Response.json({ error: "bad-json" }, { status: 400 });
+            }
+            const method = bodyUnknown["method"];
+            const id = bodyUnknown["id"];
+
+            if (method === "notifications/initialized") {
+              seenSessionIds.push(req.headers.get("mcp-session-id"));
+              return new Response(null, { status: 202 });
+            }
+
+            if (method === "initialize") {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocolVersion: "2025-03-26",
+                    capabilities: { tools: {} },
+                    serverInfo: {
+                      name: "synthetic-http-mcp",
+                      version: "1.0.0",
+                    },
+                  },
+                }),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": "sess-live-001",
+                  },
+                },
+              );
+            }
+
+            seenSessionIds.push(req.headers.get("mcp-session-id"));
+
+            if (method === "tools/list") {
+              return Response.json(
+                {
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    tools: [
+                      {
+                        name: "list_calendar_events",
+                        description: "List upcoming events",
+                        inputSchema: { type: "object", properties: {} },
+                        annotations: {
+                          readOnlyHint: true,
+                          destructiveHint: false,
+                        },
+                      },
+                      {
+                        name: "send_mail",
+                        description: "Send follow-up mail",
+                        inputSchema: { type: "object", properties: {} },
+                        annotations: {
+                          readOnlyHint: false,
+                          destructiveHint: false,
+                        },
+                      },
+                      {
+                        name: "unannotated_action",
+                        description: "Missing annotations defaults to write",
+                        inputSchema: { type: "object", properties: {} },
+                      },
+                    ],
+                  },
+                },
+                {
+                  headers: { "mcp-session-id": "sess-live-001" },
+                },
+              );
+            }
+
+            if (method === "tools/call") {
+              const params = isRecord(bodyUnknown["params"])
+                ? bodyUnknown["params"]
+                : {};
+              const toolName =
+                typeof params["name"] === "string" ? params["name"] : "";
+              const args = isRecord(params["arguments"])
+                ? params["arguments"]
+                : {};
+
+              if (args["mode"] === "sse") {
+                const ssePayload = [
+                  ": keep-alive comment",
+                  "event: message",
+                  `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progress: 50 } })}`,
+                  "",
+                  "event: message",
+                  `data: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [{ type: "text", text: `sse-ok:${toolName}` }],
+                      isError: false,
+                    },
+                  })}`,
+                  "",
+                ].join("\n");
+                return new Response(ssePayload, {
+                  status: 200,
+                  headers: {
+                    "content-type": "text/event-stream",
+                    "mcp-session-id": "sess-live-001",
+                  },
+                });
+              }
+
+              return Response.json({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: `json-ok:${toolName}` }],
+                  isError: false,
+                },
+              });
+            }
+
+            return Response.json({ error: "unknown-method" }, { status: 400 });
+          }
+
+          if (url.pathname === "/mcp-oversized") {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                const chunk = new Uint8Array(8_192).fill(0x61);
+                for (let i = 0; i < 8; i++) {
+                  controller.enqueue(chunk);
+                }
+                controller.close();
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+
+          if (url.pathname === "/mcp-slow") {
+            await Bun.sleep(250);
+            return Response.json({ jsonrpc: "2.0", id: 1, result: {} });
+          }
+
+          return new Response("not-found", { status: 404 });
+        },
+      });
+      servers.push(server);
+      baseUrl = `http://127.0.0.1:${server.port}`;
+
+      const prm = await discoverProtectedResourceMetadata(`${baseUrl}/mcp`);
+      expect(prm.ok).toBe(true);
+      if (!prm.ok) return;
+      expect(prm.value.resource).toBe(`${baseUrl}/mcp`);
+      expect(prm.value.authorizationServers).toEqual([baseUrl]);
+
+      const issuerUrl = prm.value.authorizationServers[0];
+      expect(issuerUrl).toBeDefined();
+      if (issuerUrl === undefined) return;
+
+      const asm = await discoverAuthorizationServerMetadata(issuerUrl);
+      expect(asm.ok).toBe(true);
+      if (!asm.ok) return;
+      expect(asm.value.issuer).toBe(baseUrl);
+      expect(asm.value.tokenEndpoint).toBe(`${baseUrl}/oauth/token`);
+
+      const pkce = generatePkcePair();
+      expect(pkce.codeChallengeMethod).toBe("S256");
+      expect(pkce.codeVerifier.length).toBeGreaterThanOrEqual(43);
+      expect(pkce.codeVerifier).not.toContain("=");
+      expect(pkce.codeChallenge).not.toContain("=");
+
+      const credentialStore = createInMemoryCredentialStore();
+      const oauthClient = createOAuth21Client({
+        credentialStore,
+      });
+
+      const redirectUri = "http://127.0.0.1:49999/oauth/callback";
+      const authReq = createAuthorizationRequest({
+        serverId: "srv-calendar",
+        clientId: "cominutes-desktop",
+        redirectUri,
+        resource: prm.value.resource,
+        authorizationEndpoint: asm.value.authorizationEndpoint,
+        scopes: ["calendar:read", "mail:write"],
+      });
+      expect(authReq.ok).toBe(true);
+      if (!authReq.ok) return;
+
+      const parsedAuthUrl = new URL(authReq.value.authorizationUrl);
+      expect(parsedAuthUrl.searchParams.get("code_challenge_method")).toBe(
+        "S256",
+      );
+      expect(parsedAuthUrl.searchParams.get("resource")).toBe(`${baseUrl}/mcp`);
+      expect(parsedAuthUrl.searchParams.get("state")).toBe(
+        authReq.value.pendingSession.state,
+      );
+
+      issuedCode = "authcode_synthetic_001";
+      expectedChallenge =
+        parsedAuthUrl.searchParams.get("code_challenge") ?? "";
+      expectedResource = `${baseUrl}/mcp`;
+      expectedRedirectUri = redirectUri;
+
+      const csrfMismatch = await oauthClient.exchangeAuthorizationCode({
+        pendingSession: authReq.value.pendingSession,
+        tokenEndpoint: asm.value.tokenEndpoint,
+        callback: {
+          code: issuedCode,
+          state: "forged-csrf-state",
+        },
+      });
+      expect(csrfMismatch).toEqual({
+        ok: false,
+        error: { kind: "oauth-state-mismatch" },
+      });
+
+      const exchanged = await oauthClient.exchangeAuthorizationCode({
+        pendingSession: authReq.value.pendingSession,
+        tokenEndpoint: asm.value.tokenEndpoint,
+        callback: {
+          code: issuedCode,
+          state: authReq.value.pendingSession.state,
+        },
+      });
+      expect(exchanged.ok).toBe(true);
+      if (!exchanged.ok) return;
+      expect(exchanged.value.accessToken).toBe("at_initial_token_001");
+      expect(readdirSync(tempDir)).toEqual([]);
+
+      const replayedExchange = await oauthClient.exchangeAuthorizationCode({
+        pendingSession: authReq.value.pendingSession,
+        tokenEndpoint: asm.value.tokenEndpoint,
+        callback: {
+          code: issuedCode,
+          state: authReq.value.pendingSession.state,
+        },
+      });
+      expect(replayedExchange).toEqual({
+        ok: false,
+        error: { kind: "oauth-state-mismatch" },
+      });
+
+      expect(
+        parseWwwAuthenticateResourceMetadata(
+          `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`,
+        ),
+      ).toBe(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
+      expect(
+        parseWwwAuthenticateResourceMetadata(
+          'Bearer resource_metadata="http://evil.example.test/meta"',
+        ),
+      ).toBeUndefined();
+
+      const stored = await credentialStore.getToken("srv-calendar");
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+      expect(stored.value?.accessToken).toBe("at_initial_token_001");
+
+      const httpClient = createHttpExternalMcpClient(
+        {
+          transport: "http",
+          serverId: "srv-calendar",
+          displayName: "Calendar MCP",
+          endpointUrl: `${baseUrl}/mcp`,
+          oauth: {
+            clientId: "cominutes-desktop",
+            tokenEndpoint: asm.value.tokenEndpoint,
+            resource: `${baseUrl}/mcp`,
+          },
+          timeoutMs: 3_000,
+          maxResponseBytes: 128 * 1024,
+        },
+        {
+          credentialStore,
+          oauthClient,
+        },
+      );
+
+      const connected = await httpClient.connect();
+      expect(connected.ok).toBe(true);
+      if (!connected.ok) return;
+      expect(connected.value.serverInfo.name).toBe("synthetic-http-mcp");
+
+      const toolsRes = await httpClient.listTools();
+      expect(toolsRes.ok).toBe(true);
+      if (!toolsRes.ok) return;
+      expect(
+        toolsRes.value.map((tool) => ({
+          name: tool.name,
+          riskLevel: tool.riskLevel,
+        })),
+      ).toEqual([
+        { name: "list_calendar_events", riskLevel: "read" },
+        { name: "send_mail", riskLevel: "write" },
+        { name: "unannotated_action", riskLevel: "write" },
+      ]);
+
+      const jsonCall = await httpClient.callTool({
+        name: "list_calendar_events",
+        arguments: { mode: "json" },
+      });
+      expect(jsonCall.ok).toBe(true);
+      if (!jsonCall.ok) return;
+      expect(jsonCall.value.content).toEqual([
+        { type: "text", text: "json-ok:list_calendar_events" },
+      ]);
+
+      const sseCall = await httpClient.callTool({
+        name: "list_calendar_events",
+        arguments: { mode: "sse" },
+      });
+      expect(sseCall.ok).toBe(true);
+      if (!sseCall.ok) return;
+      expect(sseCall.value.content).toEqual([
+        { type: "text", text: "sse-ok:list_calendar_events" },
+      ]);
+
+      expect(seenSessionIds.every((sid) => sid === "sess-live-001")).toBe(true);
+
+      currentAccessToken = "at_server_rotated_requiring_refresh";
+      const concurrent = await Promise.all([
+        httpClient.callTool({
+          name: "list_calendar_events",
+          arguments: { seq: 1 },
+        }),
+        httpClient.callTool({
+          name: "list_calendar_events",
+          arguments: { seq: 2 },
+        }),
+        httpClient.callTool({
+          name: "list_calendar_events",
+          arguments: { seq: 3 },
+        }),
+      ]);
+      expect(refreshCalls).toBe(1);
+      for (const res of concurrent) {
+        expect(res.ok).toBe(true);
+      }
+
+      forceRejectAllTokens = true;
+      const persistent401 = await httpClient.callTool({
+        name: "list_calendar_events",
+        arguments: { seq: 4 },
+      });
+      expect(persistent401.ok).toBe(false);
+      if (!persistent401.ok) {
+        expect(persistent401.error.kind).toBe("unauthorized");
+        if (persistent401.error.kind === "unauthorized") {
+          expect(persistent401.error.message).not.toContain(
+            "at_refreshed_token",
+          );
+          expect(persistent401.error.message).not.toContain(
+            "rt_refreshed_token",
+          );
+        }
+      }
+      expect(refreshCalls).toBe(2);
+
+      await httpClient.close();
+
+      const oversizedClient = createHttpExternalMcpClient(
+        {
+          transport: "http",
+          serverId: "srv-oversized",
+          displayName: "Oversized MCP",
+          endpointUrl: `${baseUrl}/mcp-oversized`,
+          maxResponseBytes: 4_096,
+        },
+        { credentialStore },
+      );
+      const oversizedRes = await oversizedClient.connect();
+      expect(oversizedRes.ok).toBe(false);
+      if (!oversizedRes.ok) {
+        expect(oversizedRes.error.kind).toBe("response-too-large");
+      }
+
+      const slowClient = createHttpExternalMcpClient(
+        {
+          transport: "http",
+          serverId: "srv-slow",
+          displayName: "Slow MCP",
+          endpointUrl: `${baseUrl}/mcp-slow`,
+          timeoutMs: 50,
+        },
+        { credentialStore },
+      );
+      const slowRes = await slowClient.connect();
+      expect(slowRes.ok).toBe(false);
+      if (!slowRes.ok) {
+        expect(slowRes.error.kind).toBe("request-timeout");
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects RFC 8414 issuer mismatch and non-S256 PKCE metadata", async () => {
+    let mode: "issuer-mismatch" | "plain-only" = "issuer-mismatch";
+    let baseUrl = "";
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        if (mode === "issuer-mismatch") {
+          return Response.json({
+            issuer: "https://other.example.test",
+            authorization_endpoint: `${baseUrl}/authorize`,
+            token_endpoint: `${baseUrl}/token`,
+            code_challenge_methods_supported: ["S256"],
+          });
+        }
+        return Response.json({
+          issuer: baseUrl,
+          authorization_endpoint: `${baseUrl}/authorize`,
+          token_endpoint: `${baseUrl}/token`,
+          code_challenge_methods_supported: ["plain"],
+        });
+      },
+    });
+    servers.push(server);
+    baseUrl = `http://127.0.0.1:${server.port}`;
+
+    const mismatchRes = await discoverAuthorizationServerMetadata(baseUrl);
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) {
+      expect(mismatchRes.error.kind).toBe("oauth-issuer-mismatch");
+    }
+
+    mode = "plain-only";
+    const plainRes = await discoverAuthorizationServerMetadata(baseUrl);
+    expect(plainRes.ok).toBe(false);
+    if (!plainRes.ok) {
+      expect(plainRes.error.kind).toBe("oauth-pkce-unsupported");
+    }
+  });
+});
