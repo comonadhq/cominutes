@@ -1080,6 +1080,27 @@ export function createDesktopCaptureSupervisor(
     let stopTask:
       Promise<Result<SealedCaptureOutcome, CaptureSupervisorError>> | undefined;
 
+    const clearStopOwnership = (): void => {
+      if (sessionToken !== undefined && activeSessionToken === sessionToken) {
+        activeSessionToken = undefined;
+      }
+      if (activeHandle === handle) {
+        activeHandle = undefined;
+      }
+      if (stoppingHandle === handle) {
+        stoppingHandle = undefined;
+      }
+      if (sessionToken !== undefined && stoppingSessionToken === sessionToken) {
+        stoppingSessionId = undefined;
+        stoppingSessionToken = undefined;
+      }
+      releaseLiveSession(recordingSnapshot.sessionId, sessionToken);
+      stopSettled = true;
+      if (inFlightStop === stopTask) {
+        inFlightStop = undefined;
+      }
+    };
+
     stopTask = (async (): Promise<
       Result<SealedCaptureOutcome, CaptureSupervisorError>
     > => {
@@ -1171,49 +1192,34 @@ export function createDesktopCaptureSupervisor(
           });
         }
 
-        if (
-          postIngestState.status === "Recording" &&
-          postIngestState.sessionId === recordingSnapshot.sessionId
-        ) {
-          const nextState = transitionCaptureState(postIngestState, {
-            kind: "seal",
-            recordingId: ingested.value.recordingId,
-            sealedAtMs: nowMs(),
-            durationMs: ingested.value.durationMs,
-            tracks: ingested.value.tracks,
+        try {
+          await rm(recordingSnapshot.sessionDir, {
+            recursive: true,
+            force: true,
           });
-          if (nextState.ok) {
-            state = nextState.value;
+        } finally {
+          const postCleanupState = currentState();
+          if (
+            isStateOwnedByThisStop() &&
+            postCleanupState.status === "Recording" &&
+            postCleanupState.sessionId === recordingSnapshot.sessionId
+          ) {
+            const nextState = transitionCaptureState(postCleanupState, {
+              kind: "seal",
+              recordingId: ingested.value.recordingId,
+              sealedAtMs: nowMs(),
+              durationMs: ingested.value.durationMs,
+              tracks: ingested.value.tracks,
+            });
+            if (nextState.ok) {
+              state = nextState.value;
+            }
           }
+          clearStopOwnership();
         }
-
-        await rm(recordingSnapshot.sessionDir, {
-          recursive: true,
-          force: true,
-        });
         return ok(ingested.value);
       } finally {
-        if (sessionToken !== undefined && activeSessionToken === sessionToken) {
-          activeSessionToken = undefined;
-        }
-        if (activeHandle === handle) {
-          activeHandle = undefined;
-        }
-        if (stoppingHandle === handle) {
-          stoppingHandle = undefined;
-        }
-        if (
-          sessionToken !== undefined &&
-          stoppingSessionToken === sessionToken
-        ) {
-          stoppingSessionId = undefined;
-          stoppingSessionToken = undefined;
-        }
-        releaseLiveSession(recordingSnapshot.sessionId, sessionToken);
-        stopSettled = true;
-        if (inFlightStop === stopTask) {
-          inFlightStop = undefined;
-        }
+        clearStopOwnership();
       }
     })();
 

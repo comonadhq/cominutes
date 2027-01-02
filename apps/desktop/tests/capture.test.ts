@@ -5290,4 +5290,138 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("does not expose Sealed before stopRecording removes stagingDir and clears stop ownership so a follow-up session starts immediately", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-seal-race-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    let clock = 1_760_490_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const session1Id = "sess-seal-race-1";
+    const session2Id = "sess-seal-race-2";
+    const session1Dir = join(stagingDir, session1Id);
+    let stopFinished = false;
+
+    type StartResult = Awaited<
+      ReturnType<
+        ReturnType<typeof createDesktopCaptureSupervisor>["startRecording"]
+      >
+    >;
+    type SealObservation = {
+      readonly observedSealed: boolean;
+      readonly activeOrPendingAtSealed: boolean;
+      readonly sessionDirExistsAtSealed: boolean;
+      readonly nextStartResult: StartResult | undefined;
+    };
+
+    let observerPromise: Promise<SealObservation> | undefined;
+
+    const supervisor = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: createSyntheticTestCaptureRunner(tick),
+      nowMs: tick,
+      onReadyForTranscription(recordingId) {
+        if (
+          recordingId === `capture:${session1Id}` &&
+          observerPromise === undefined
+        ) {
+          const captureWhenSealed = async (): Promise<
+            SealObservation | undefined
+          > => {
+            if (supervisor.getState().status !== "Sealed") {
+              return undefined;
+            }
+            const activeOrPendingAtSealed =
+              supervisor.hasActiveOrPendingCapture();
+            const sessionDirExistsAtSealed = existsSync(session1Dir);
+            const nextStartResult = await supervisor.startRecording({
+              sessionId: session2Id,
+              title: "Follow-up Session After Sealed",
+              flushIntervalMs: 500,
+            });
+            return {
+              observedSealed: true,
+              activeOrPendingAtSealed,
+              sessionDirExistsAtSealed,
+              nextStartResult,
+            };
+          };
+
+          observerPromise = (async (): Promise<SealObservation> => {
+            for (let microtask = 0; microtask < 16; microtask++) {
+              await Promise.resolve();
+              const hit = await captureWhenSealed();
+              if (hit !== undefined) return hit;
+            }
+            for (let attempt = 0; attempt < 200; attempt++) {
+              const hit = await captureWhenSealed();
+              if (hit !== undefined) return hit;
+              if (stopFinished) break;
+              await new Promise<void>((resolve) => setTimeout(resolve, 1));
+            }
+            return {
+              observedSealed: false,
+              activeOrPendingAtSealed: supervisor.hasActiveOrPendingCapture(),
+              sessionDirExistsAtSealed: existsSync(session1Dir),
+              nextStartResult: undefined,
+            };
+          })();
+        }
+        return ok(undefined);
+      },
+    });
+
+    try {
+      const started1 = await supervisor.startRecording({
+        sessionId: session1Id,
+        title: "First Session Before Sealed Race",
+        flushIntervalMs: 500,
+      });
+      expect(started1.ok).toBe(true);
+      expect(existsSync(session1Dir)).toBe(true);
+
+      const stop1Res = await supervisor.stopRecording();
+      stopFinished = true;
+      expect(stop1Res.ok).toBe(true);
+      expect(observerPromise).toBeDefined();
+
+      const observed = await observerPromise;
+      expect(observed?.observedSealed).toBe(true);
+      expect(observed?.nextStartResult).toMatchObject({ ok: true });
+      expect(observed?.activeOrPendingAtSealed).toBe(false);
+      expect(observed?.sessionDirExistsAtSealed).toBe(false);
+
+      const stateAfterStart2 = supervisor.getState();
+      expect(stateAfterStart2.status).toBe("Recording");
+      if (stateAfterStart2.status === "Recording") {
+        expect(stateAfterStart2.sessionId).toBe(session2Id);
+      }
+
+      const stop2Res = await supervisor.stopRecording();
+      expect(stop2Res.ok).toBe(true);
+      if (!stop2Res.ok) return;
+      expect(stop2Res.value.recordingId).toBe(`capture:${session2Id}`);
+      expect(supervisor.getState().status).toBe("Sealed");
+      expect(supervisor.hasActiveOrPendingCapture()).toBe(false);
+      expect(existsSync(join(stagingDir, session2Id))).toBe(false);
+
+      const rec1 = await fixture.vault.getRecording(`capture:${session1Id}`);
+      const rec2 = await fixture.vault.getRecording(`capture:${session2Id}`);
+      expect(rec1.ok).toBe(true);
+      expect(rec2.ok).toBe(true);
+    } finally {
+      if (supervisor.getState().status === "Recording") {
+        await supervisor.simulateCrashForTest();
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });
