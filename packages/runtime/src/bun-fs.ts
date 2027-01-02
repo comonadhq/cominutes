@@ -116,6 +116,7 @@ export function createBunBlobFsAdapter(
   rootDir: string,
   options?: BunBlobFsOptions,
 ): BlobFsAdapter {
+  const normalizedRoot = resolve(rootDir);
   const syncDir = options?.syncDir ?? defaultSyncDirectory;
   const openFile = options?.openFile ?? open;
   const unlinkFile = options?.unlinkFile ?? unlink;
@@ -142,7 +143,7 @@ export function createBunBlobFsAdapter(
 
   return {
     get lockScopeKey(): string {
-      return canonicalScopePath(rootDir);
+      return canonicalScopePath(normalizedRoot);
     },
 
     async writeTemp(
@@ -150,7 +151,7 @@ export function createBunBlobFsAdapter(
       chunks: readonly Uint8Array[],
     ): Promise<Result<string, BlobIoError>> {
       const tempRel = `.tmp/${tempName}`;
-      const absRes = await resolveSafePath(rootDir, tempRel);
+      const absRes = await resolveSafePath(normalizedRoot, tempRel);
       if (!absRes.ok) return absRes;
       try {
         await mkdir(dirname(absRes.value), { recursive: true, mode: 0o700 });
@@ -218,9 +219,9 @@ export function createBunBlobFsAdapter(
       from: string,
       to: string,
     ): Promise<Result<void, BlobIoError>> {
-      const fromAbs = await resolveSafePath(rootDir, from);
+      const fromAbs = await resolveSafePath(normalizedRoot, from);
       if (!fromAbs.ok) return fromAbs;
-      const toAbs = await resolveSafePath(rootDir, to);
+      const toAbs = await resolveSafePath(normalizedRoot, to);
       if (!toAbs.ok) return toAbs;
       try {
         const destDir = dirname(toAbs.value);
@@ -240,9 +241,9 @@ export function createBunBlobFsAdapter(
       from: string,
       to: string,
     ): Promise<Result<void, BlobIoError>> {
-      const fromAbs = await resolveSafePath(rootDir, from);
+      const fromAbs = await resolveSafePath(normalizedRoot, from);
       if (!fromAbs.ok) return fromAbs;
-      const toAbs = await resolveSafePath(rootDir, to);
+      const toAbs = await resolveSafePath(normalizedRoot, to);
       if (!toAbs.ok) return toAbs;
       try {
         const destDir = dirname(toAbs.value);
@@ -288,7 +289,7 @@ export function createBunBlobFsAdapter(
     async syncParentDir(
       relativePath: string,
     ): Promise<Result<void, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       return syncDirChecked(dirname(absRes.value), relativePath);
     },
@@ -296,7 +297,7 @@ export function createBunBlobFsAdapter(
     async readFile(
       relativePath: string,
     ): Promise<Result<Uint8Array, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       try {
         const buffer = await readFile(absRes.value);
@@ -314,7 +315,7 @@ export function createBunBlobFsAdapter(
     },
 
     async exists(relativePath: string): Promise<Result<boolean, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       try {
         await access(absRes.value);
@@ -325,7 +326,7 @@ export function createBunBlobFsAdapter(
     },
 
     async remove(relativePath: string): Promise<Result<void, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       try {
         await unlinkFile(absRes.value);
@@ -343,7 +344,7 @@ export function createBunBlobFsAdapter(
     },
 
     async hasAnyFiles(prefix: string): Promise<Result<boolean, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, prefix);
+      const absRes = await resolveSafePath(normalizedRoot, prefix);
       if (!absRes.ok) return absRes;
       const dirs: string[] = [absRes.value];
       while (dirs.length > 0) {

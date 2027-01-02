@@ -2378,4 +2378,53 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       rmSync(backingDir, { recursive: true, force: true });
     }
   });
+
+  test("aligns BunBlobFsAdapter lockScopeKey with resolve(rootDir) when rootDir contains a symlink followed by parent traversal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-root-align-"));
+    try {
+      const otherChild = join(dir, "other", "child");
+      const vaultDir = join(dir, "vault");
+      mkdirSync(otherChild, { recursive: true });
+      mkdirSync(vaultDir, { recursive: true });
+      symlinkSync(otherChild, join(dir, "alias"));
+
+      const viaAliasParent = `${dir}/alias/../vault`;
+      const crypto = createNodeCryptoAdapter();
+      const fsViaAliasParent = createBunBlobFsAdapter(viaAliasParent);
+      const fsDirect = createBunBlobFsAdapter(vaultDir);
+
+      expect(fsViaAliasParent.lockScopeKey).toBe(fsDirect.lockScopeKey);
+
+      let seq1 = 0;
+      let seq2 = 0;
+      const store1 = createBlobStore({
+        fs: fsViaAliasParent,
+        hash: crypto,
+        nextTempName: () => `tmp-align-1-${++seq1}`,
+      });
+      const store2 = createBlobStore({
+        fs: fsDirect,
+        hash: crypto,
+        nextTempName: () => `tmp-align-2-${++seq2}`,
+      });
+
+      const exclusive = await store1.acquireExclusiveRestore();
+      let secondDone = false;
+      const secondPut = store2
+        .putBlob({ chunks: [new TextEncoder().encode("OggS-root-align")] })
+        .then((res) => {
+          secondDone = true;
+          return res;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(secondDone).toBe(false);
+      exclusive.release();
+      const putRes = await secondPut;
+      expect(putRes.ok).toBe(true);
+      if (!putRes.ok) return;
+      expect(await store1.hasBlob(putRes.value.blobId)).toEqual(ok(true));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
