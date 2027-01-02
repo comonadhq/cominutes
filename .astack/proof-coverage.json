@@ -7,7 +7,8 @@
     "docs/b05-spec.md",
     "docs/b08-spec.md",
     "docs/b04-s1-spec.md",
-    "docs/b04-s2-spec.md"
+    "docs/b04-s2-spec.md",
+    "docs/b03-s1-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -40,7 +41,9 @@
     "apps/desktop/tests/plaud-export.test.ts",
     "apps/desktop/tests/workspace.test.ts",
     "tooling/release-workflow.test.ts",
-    "tooling/release-artifacts.test.ts"
+    "tooling/release-artifacts.test.ts",
+    "tests/b03-s1.test.ts",
+    "packages/hub/tests/hub-server.test.ts"
   ],
   "links": [
     {
@@ -164,6 +167,22 @@
     {
       "criterion": "DESKTOP-E2E-1",
       "controls": ["desktop-e2e-agent-bridge"]
+    },
+    {
+      "criterion": "HUB-DAEMON-1",
+      "controls": ["hub-daemon-owner"]
+    },
+    {
+      "criterion": "HUB-PAIRING-1",
+      "controls": ["hub-pairing-qr", "hub-daemon-owner"]
+    },
+    {
+      "criterion": "HUB-REVOCATION-1",
+      "controls": ["hub-daemon-owner"]
+    },
+    {
+      "criterion": "HUB-MODEL-1",
+      "controls": ["hub-model-id"]
     }
   ],
   "exemptions": [
