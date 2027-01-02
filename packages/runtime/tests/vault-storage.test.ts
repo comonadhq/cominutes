@@ -111,6 +111,23 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
       );
       expect(directQuarantine.ok).toBe(false);
 
+      const replaceQuarantine = await sql1.run(
+        `INSERT OR REPLACE INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
+         VALUES (?, 'Quarantined', 23, 'quarantine/x', 'ogg_opus_48k', 1)`,
+        [micStored.value.blobId],
+      );
+      expect(replaceQuarantine.ok).toBe(false);
+
+      // Quarantine event row persists even when canonical blob conflict is returned
+      const qEvents = await sql1.all(
+        `SELECT actual_blob_id FROM blob_quarantine_events WHERE actual_blob_id = ?`,
+        [micStored.value.blobId],
+      );
+      expect(qEvents.ok).toBe(true);
+      if (qEvents.ok) {
+        expect(qEvents.value.length).toBe(1);
+      }
+
       const badDigest = parseBlobId("f".repeat(64));
       expect(badDigest.ok).toBe(true);
       if (!badDigest.ok) return;
@@ -403,10 +420,193 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
       expect(bundleText).toBeDefined();
       expect(bundleText?.includes("bun:sqlite")).toBe(false);
 
+      // Repository rejects mismatched DeviceId/publicKeyHex even if forged
+      const forged = await repo.registerDevice({
+        ...dev2Res.value,
+        deviceId: dev1Res.value.deviceId,
+      });
+      expect(forged.ok).toBe(false);
+
+      // Directory fsync EIO propagates as IO error
+      const eioFs = createBunBlobFsAdapter(dir, {
+        async syncDir(): Promise<void> {
+          const error = Object.assign(new Error("disk I/O error"), {
+            code: "EIO",
+          });
+          throw error;
+        },
+      });
+      const written = await eioFs.writeTemp("eio-src", [
+        new TextEncoder().encode("payload"),
+      ]);
+      expect(written.ok).toBe(true);
+      if (written.ok) {
+        const renamed = await eioFs.renameAtomic(written.value, "blobs/dest");
+        expect(renamed.ok).toBe(false);
+      }
+
+      // Close failure still unlinks temporary file
+      let unlinkedPaths: string[] = [];
+      const closeFailFs = createBunBlobFsAdapter(dir, {
+        openFile: async (path, flags, mode) => {
+          const { open } = await import("node:fs/promises");
+          const realHandle = await open(path, flags, mode);
+          return Object.assign(realHandle, {
+            close: async () => {
+              await realHandle.close();
+              throw new Error("close EIO");
+            },
+          });
+        },
+        unlinkFile: async (path) => {
+          unlinkedPaths.push(String(path));
+          const { unlink } = await import("node:fs/promises");
+          await unlink(path);
+        },
+      });
+      const failedClose = await closeFailFs.writeTemp("close-fail", [
+        new TextEncoder().encode("payload"),
+      ]);
+      expect(failedClose.ok).toBe(false);
+      expect(unlinkedPaths.length).toBe(1);
+
       sql.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test("demotes unreferenced blobs on deleteRecording, invalidates corrupt blobs and reads consistent snapshots", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-snapshot-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const crypto = createNodeCryptoAdapter();
+      const fsAdapter = createBunBlobFsAdapter(dir);
+      let tempSeq = 0;
+      const blobStore = createBlobStore({
+        fs: fsAdapter,
+        hash: crypto,
+        nextTempName: () => `tmp-${++tempSeq}`,
+      });
+      const sql = createBunSqliteAdapter(dbPath);
+      const repo = createVaultRepository(sql, { hash: crypto });
+      expect((await repo.initialize()).ok).toBe(true);
+
+      const blobA = await blobStore.putBlob({
+        chunks: [new TextEncoder().encode("OggS-blob-A")],
+      });
+      const blobB = await blobStore.putBlob({
+        chunks: [new TextEncoder().encode("OggS-blob-B")],
+      });
+      expect(blobA.ok && blobB.ok).toBe(true);
+      if (!blobA.ok || !blobB.ok) return;
+
+      expect((await repo.recordBlob(blobA.value, 1_700_000_000_000)).ok).toBe(
+        true,
+      );
+      expect((await repo.recordBlob(blobB.value, 1_700_000_000_000)).ok).toBe(
+        true,
+      );
+
+      const cloudPolicy: RecordingPolicy = {
+        inference: { audio: "CloudAllowed", text: "CloudAllowed" },
+        visibility: "CloudMirrorPlaintext",
+      };
+      expect(
+        (
+          await repo.createRecording({
+            recordingId: "rec-snap",
+            title: "Snapshot test",
+            source: "desktop_macos",
+            policy: cloudPolicy,
+            durationMs: 10_000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+
+      // Concurrent getRecording, policy downgrade and attachTrack never return CloudAllowed + track
+      const [snap, down, attached] = await Promise.all([
+        repo.getRecording("rec-snap"),
+        repo.updateRecordingPolicy("rec-snap", DEFAULT_RECORDING_POLICY, {
+          expectedPolicyVersion: 1,
+          updatedAtMs: 1_700_000_001_000,
+        }),
+        repo.attachTrack({
+          recordingId: "rec-snap",
+          trackRole: "local_mic",
+          blobId: blobA.value.blobId,
+        }),
+      ]);
+      expect(snap.ok && down.ok && attached.ok).toBe(true);
+      if (snap.ok) {
+        const illegalMix =
+          snap.value.policy.inference.audio === "CloudAllowed" &&
+          snap.value.tracks.length > 0;
+        expect(illegalMix).toBe(false);
+      }
+
+      // Track replacement demotes replaced blobA back to Verified
+      expect(
+        (
+          await repo.attachTrack({
+            recordingId: "rec-snap",
+            trackRole: "local_mic",
+            blobId: blobB.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      const blobARow = await sql.get(
+        `SELECT status FROM blobs WHERE blob_id = ?`,
+        [blobA.value.blobId],
+      );
+      expect(blobARow).toEqual({ ok: true, value: { status: "Verified" } });
+
+      // invalidateCorruptBlob detaches tracks and marks expected canonical digest Quarantined
+      const inv = await repo.invalidateCorruptBlob(
+        {
+          status: "Quarantined",
+          expectedBlobId: blobB.value.blobId,
+          actualBlobId: blobA.value.blobId,
+          quarantinePath: `quarantine/sha256/00/${blobA.value.blobId}`,
+          reason: "digest-mismatch",
+        },
+        11,
+        1_700_000_002_000,
+      );
+      expect(inv).toEqual({ ok: true, value: { detachedTracks: 1 } });
+
+      const reattachQuarantined = await repo.attachTrack({
+        recordingId: "rec-snap",
+        trackRole: "local_mic",
+        blobId: blobB.value.blobId,
+      });
+      expect(reattachQuarantined.ok).toBe(false);
+
+      // Re-attach blobA then deleteRecording demotes blobA back to Verified
+      expect(
+        (
+          await repo.attachTrack({
+            recordingId: "rec-snap",
+            trackRole: "local_mic",
+            blobId: blobA.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect((await repo.deleteRecording("rec-snap")).ok).toBe(true);
+      const blobAAfterDelete = await sql.get(
+        `SELECT status FROM blobs WHERE blob_id = ?`,
+        [blobA.value.blobId],
+      );
+      expect(blobAAfterDelete).toEqual({
+        ok: true,
+        value: { status: "Verified" },
+      });
+
+      sql.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

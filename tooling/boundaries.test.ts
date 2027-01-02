@@ -59,19 +59,32 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
     ).toEqual(["wrangler/unstable"]);
   });
 
-  test("rejects side-effect Electron and Bun imports", () => {
+  test("rejects side-effect Electron and Bun imports even before subsequent imports", () => {
     expect(findForbiddenImports('import "electron";')).toEqual(["electron"]);
     expect(findForbiddenImports('import "bun:sqlite";')).toEqual([
       "bun:sqlite",
     ]);
-  });
-
-  test("allows Effect and relative imports", () => {
     expect(
       findForbiddenImports(
-        'import { Effect } from "effect";\nimport { BlobId } from "./blobs";\n',
+        'import "bun:sqlite";\nimport { Schema } from "effect";\n',
+      ),
+    ).toEqual(["bun:sqlite"]);
+  });
+
+  test("allows Effect and relative imports and ignores comments or strings", () => {
+    expect(
+      findForbiddenImports(
+        'import { Effect } from "effect";\nimport { BlobId } from "./blobs";\n// import "bun:sqlite";\nconst msg = \'import "electron"\';\nconst rx = /["\']/;\n',
       ),
     ).toEqual([]);
+  });
+
+  test("catches type imports, re-exports, dynamic imports and require calls", () => {
+    expect(
+      findForbiddenImports(
+        'import type { Database } from "bun:sqlite";\nexport * from "electron";\nconst mod = require("expo-av");\nconst dyn = import("cloudflare:workers");\n',
+      ),
+    ).toEqual(["bun:sqlite", "electron", "expo-av", "cloudflare:workers"]);
   });
 });
 
@@ -136,7 +149,7 @@ describe("zero-Effect and UI SDK seam boundaries [control:ui-boundaries]", () =>
       join(uiDir, "package.json"),
       JSON.stringify({
         name: "@cominutes/ui",
-        dependencies: { effect: "4.2.0" },
+        optionalDependencies: { effect: "4.2.0" },
       }),
     );
     writeFileSync(

@@ -19,4 +19,5 @@ export {
   type UpdateRecordingPolicyInput,
   type VaultRepository,
   type VaultRepositoryError,
+  type VaultRepositoryOptions,
 } from "./repository";

@@ -96,6 +96,7 @@ export {
   type UpdateRecordingPolicyInput,
   type VaultRepository,
   type VaultRepositoryError,
+  type VaultRepositoryOptions,
 } from "./db/index";
 
 import type { Result } from "./result";

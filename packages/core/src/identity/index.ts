@@ -84,24 +84,34 @@ export async function createPairedDevice(
   input: CreatePairedDeviceInput,
 ): Promise<Result<PairedDevice, IdentityError>> {
   const label = input.label.trim();
+  const publicKeyHex = input.publicKeyHex;
+  const createdAtMs = input.createdAtMs;
+  const requestedDeviceId = input.deviceId;
+  const hash = input.hash;
+
   if (label.length === 0) {
     return err({ kind: "invalid-device-label" });
   }
-  if (!Number.isInteger(input.createdAtMs) || input.createdAtMs < 0) {
+  if (!Number.isInteger(createdAtMs) || createdAtMs < 0) {
     return err({ kind: "invalid-timestamp" });
   }
-  const derived = await deriveDeviceId(input.publicKeyHex, input.hash);
+  const keyRes = parseEd25519PublicKeyHex(publicKeyHex);
+  if (!keyRes.ok) return keyRes;
+
+  const derived = await deriveDeviceId(keyRes.value, hash);
   if (!derived.ok) return derived;
-  if (input.deviceId !== undefined && input.deviceId !== derived.value) {
+  if (requestedDeviceId !== undefined && requestedDeviceId !== derived.value) {
     return err({ kind: "device-id-mismatch", expected: derived.value });
   }
-  return ok({
-    status: "Paired",
-    deviceId: derived.value,
-    label,
-    publicKeyHex: input.publicKeyHex,
-    createdAtMs: input.createdAtMs,
-  });
+  return ok(
+    Object.freeze({
+      status: "Paired",
+      deviceId: derived.value,
+      label,
+      publicKeyHex: keyRes.value,
+      createdAtMs,
+    }),
+  );
 }
 
 export function revokeDevice(
@@ -113,7 +123,7 @@ export function revokeDevice(
     case "Revoked":
       return device;
     case "Paired":
-      return {
+      return Object.freeze({
         status: "Revoked",
         deviceId: device.deviceId,
         label: device.label,
@@ -121,7 +131,7 @@ export function revokeDevice(
         createdAtMs: device.createdAtMs,
         revokedAtMs,
         revokedReason: reason.trim().length > 0 ? reason.trim() : "revoked",
-      };
+      });
     default: {
       const exhaustive: never = device;
       return exhaustive;

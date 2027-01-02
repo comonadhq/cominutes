@@ -145,6 +145,13 @@
       {
         "concrete": {
           "path": "packages/core/src/policy/index.ts",
+          "symbol": "canCloudWorkerReceive"
+        },
+        "modelAction": "SendCloudText"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
           "symbol": "canMirrorReceive"
         },
         "modelAction": "SendMirror"

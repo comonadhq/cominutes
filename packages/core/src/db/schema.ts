@@ -99,6 +99,26 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     BEGIN
       SELECT RAISE(ABORT, 'cannot quarantine referenced blob');
     END;`,
+  `CREATE TRIGGER IF NOT EXISTS forbid_quarantine_referenced_blob_insert
+    BEFORE INSERT ON blobs
+    WHEN NEW.status = 'Quarantined'
+      AND EXISTS (SELECT 1 FROM recording_tracks WHERE blob_id = NEW.blob_id)
+    BEGIN
+      SELECT RAISE(ABORT, 'cannot quarantine referenced blob');
+    END;`,
+  `CREATE TRIGGER IF NOT EXISTS demote_unreferenced_blob_after_track_delete
+    AFTER DELETE ON recording_tracks
+    WHEN NOT EXISTS (SELECT 1 FROM recording_tracks WHERE blob_id = OLD.blob_id)
+    BEGIN
+      UPDATE blobs SET status = 'Verified' WHERE blob_id = OLD.blob_id AND status = 'Referenced';
+    END;`,
+  `CREATE TRIGGER IF NOT EXISTS demote_unreferenced_blob_after_track_update
+    AFTER UPDATE OF blob_id ON recording_tracks
+    WHEN OLD.blob_id != NEW.blob_id
+      AND NOT EXISTS (SELECT 1 FROM recording_tracks WHERE blob_id = OLD.blob_id)
+    BEGIN
+      UPDATE blobs SET status = 'Verified' WHERE blob_id = OLD.blob_id AND status = 'Referenced';
+    END;`,
   `CREATE TABLE IF NOT EXISTS blob_quarantine_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
     expected_blob_id TEXT,

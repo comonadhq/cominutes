@@ -78,6 +78,25 @@ async function cleanupTemp(
 }
 
 export function createBlobStore(deps: BlobStoreDeps): BlobStore {
+  const blobLocks = new Map<string, Promise<void>>();
+
+  function withBlobLock<T>(blobId: BlobId, work: () => Promise<T>): Promise<T> {
+    const key = String(blobId);
+    const prev = blobLocks.get(key) ?? Promise.resolve();
+    const run = prev.then(work, work);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    blobLocks.set(key, tail);
+    void tail.finally(() => {
+      if (blobLocks.get(key) === tail) {
+        blobLocks.delete(key);
+      }
+    });
+    return run;
+  }
+
   return {
     async putBlob(
       input: PutBlobInput,
@@ -147,112 +166,119 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
         });
       }
 
-      const relativePath = blobRelativePath(actualBlobId);
-      const alreadyExists = await deps.fs.exists(relativePath);
-      if (!alreadyExists.ok) {
-        return err(
-          await cleanupTemp(deps.fs, tempPath, {
-            kind: "io",
-            error: alreadyExists.error,
-          }),
-        );
-      }
-
-      if (alreadyExists.value) {
-        const existingBytesRes = await deps.fs.readFile(relativePath);
-        if (!existingBytesRes.ok) {
+      return withBlobLock(actualBlobId, async () => {
+        const relativePath = blobRelativePath(actualBlobId);
+        const alreadyExists = await deps.fs.exists(relativePath);
+        if (!alreadyExists.ok) {
           return err(
             await cleanupTemp(deps.fs, tempPath, {
               kind: "io",
-              error: existingBytesRes.error,
+              error: alreadyExists.error,
             }),
           );
         }
-        const existingDigestRes = await safeHash(deps.hash, [
-          existingBytesRes.value,
-        ]);
-        if (!existingDigestRes.ok) {
-          return err(
-            await cleanupTemp(deps.fs, tempPath, existingDigestRes.error),
-          );
-        }
-        if (existingDigestRes.value === actualBlobId) {
-          const cleaned = await deps.fs.remove(tempPath);
-          if (!cleaned.ok) {
-            return err({ kind: "io", error: cleaned.error });
+
+        if (alreadyExists.value) {
+          const existingBytesRes = await deps.fs.readFile(relativePath);
+          if (!existingBytesRes.ok) {
+            return err(
+              await cleanupTemp(deps.fs, tempPath, {
+                kind: "io",
+                error: existingBytesRes.error,
+              }),
+            );
           }
-          return ok({
-            status: "Verified",
-            blobId: actualBlobId,
-            byteLength: persistedBytes.byteLength,
+          const existingDigestRes = await safeHash(deps.hash, [
+            existingBytesRes.value,
+          ]);
+          if (!existingDigestRes.ok) {
+            return err(
+              await cleanupTemp(deps.fs, tempPath, existingDigestRes.error),
+            );
+          }
+          if (existingDigestRes.value === actualBlobId) {
+            const cleaned = await deps.fs.remove(tempPath);
+            if (!cleaned.ok) {
+              return err({ kind: "io", error: cleaned.error });
+            }
+            return ok({
+              status: "Verified",
+              blobId: actualBlobId,
+              byteLength: persistedBytes.byteLength,
+              relativePath,
+            });
+          }
+          const corruptQuarantinePath = quarantineRelativePath(
+            existingDigestRes.value,
+          );
+          const quarantinedCorrupt = await deps.fs.renameAtomic(
             relativePath,
-          });
+            corruptQuarantinePath,
+          );
+          if (!quarantinedCorrupt.ok) {
+            return err(
+              await cleanupTemp(deps.fs, tempPath, {
+                kind: "io",
+                error: quarantinedCorrupt.error,
+              }),
+            );
+          }
         }
-        const corruptQuarantinePath = quarantineRelativePath(
-          existingDigestRes.value,
-        );
-        const quarantinedCorrupt = await deps.fs.renameAtomic(
-          relativePath,
-          corruptQuarantinePath,
-        );
-        if (!quarantinedCorrupt.ok) {
+
+        const renamed = await deps.fs.renameAtomic(tempPath, relativePath);
+        if (!renamed.ok) {
           return err(
             await cleanupTemp(deps.fs, tempPath, {
               kind: "io",
-              error: quarantinedCorrupt.error,
+              error: renamed.error,
             }),
           );
         }
-      }
 
-      const renamed = await deps.fs.renameAtomic(tempPath, relativePath);
-      if (!renamed.ok) {
-        return err(
-          await cleanupTemp(deps.fs, tempPath, {
-            kind: "io",
-            error: renamed.error,
-          }),
-        );
-      }
-
-      return ok({
-        status: "Verified",
-        blobId: actualBlobId,
-        byteLength: persistedBytes.byteLength,
-        relativePath,
+        return ok({
+          status: "Verified",
+          blobId: actualBlobId,
+          byteLength: persistedBytes.byteLength,
+          relativePath,
+        });
       });
     },
 
-    async getVerifiedBlob(
+    getVerifiedBlob(
       blobId: BlobId,
     ): Promise<Result<Uint8Array, BlobStoreError>> {
-      const relativePath = blobRelativePath(blobId);
-      const read = await deps.fs.readFile(relativePath);
-      if (!read.ok) {
-        return err({ kind: "io", error: read.error });
-      }
-      const actualRes = await safeHash(deps.hash, [read.value]);
-      if (!actualRes.ok) {
-        return actualRes;
-      }
-      if (actualRes.value !== blobId) {
-        const quarantinePath = quarantineRelativePath(actualRes.value);
-        const moved = await deps.fs.renameAtomic(relativePath, quarantinePath);
-        if (!moved.ok) {
-          return err({ kind: "io", error: moved.error });
+      return withBlobLock(blobId, async () => {
+        const relativePath = blobRelativePath(blobId);
+        const read = await deps.fs.readFile(relativePath);
+        if (!read.ok) {
+          return err({ kind: "io", error: read.error });
         }
-        return err({
-          kind: "quarantined",
-          state: {
-            status: "Quarantined",
-            expectedBlobId: blobId,
-            actualBlobId: actualRes.value,
+        const actualRes = await safeHash(deps.hash, [read.value]);
+        if (!actualRes.ok) {
+          return actualRes;
+        }
+        if (actualRes.value !== blobId) {
+          const quarantinePath = quarantineRelativePath(actualRes.value);
+          const moved = await deps.fs.renameAtomic(
+            relativePath,
             quarantinePath,
-            reason: "digest-mismatch",
-          },
-        });
-      }
-      return ok(read.value);
+          );
+          if (!moved.ok) {
+            return err({ kind: "io", error: moved.error });
+          }
+          return err({
+            kind: "quarantined",
+            state: {
+              status: "Quarantined",
+              expectedBlobId: blobId,
+              actualBlobId: actualRes.value,
+              quarantinePath,
+              reason: "digest-mismatch",
+            },
+          });
+        }
+        return ok(read.value);
+      });
     },
   };
 }

@@ -82,4 +82,31 @@ describe("Ed25519 DeviceId identity and revocation", () => {
     );
     expect(revokedAgain).toEqual(revoked);
   });
+
+  test("createPairedDevice snapshots caller input before awaiting hash derivation", async () => {
+    const key1Res = parseEd25519PublicKeyHex("c3".repeat(32));
+    const key2Res = parseEd25519PublicKeyHex("d4".repeat(32));
+    expect(key1Res.ok).toBe(true);
+    expect(key2Res.ok).toBe(true);
+    if (!key1Res.ok || !key2Res.ok) return;
+
+    const mutableInput = {
+      label: "Mutable Device",
+      publicKeyHex: key1Res.value,
+      createdAtMs: 1_700_000_000_000,
+      hash: {
+        async sha256Hex(chunks: readonly Uint8Array[]): Promise<string> {
+          mutableInput.publicKeyHex = key2Res.value;
+          return nodeSha256.sha256Hex(chunks);
+        },
+      },
+    };
+
+    const paired = await createPairedDevice(mutableInput);
+    expect(paired.ok).toBe(true);
+    if (!paired.ok) return;
+    expect(paired.value.publicKeyHex).toBe(key1Res.value);
+    const expectedId = await deriveDeviceId(key1Res.value, nodeSha256);
+    expect(expectedId).toEqual({ ok: true, value: paired.value.deviceId });
+  });
 });

@@ -223,6 +223,68 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     expect(readGood.ok).toBe(true);
   });
 
+  test("serializes concurrent getVerifiedBlob and putBlob repair for the same BlobId", async () => {
+    const mem = createMemoryFs();
+    const original = new TextEncoder().encode("OggS-good-canonical-bytes");
+    const goodDigest = await nodeSha256.sha256Hex([original]);
+    const goodBlobIdRes = parseBlobId(goodDigest);
+    expect(goodBlobIdRes.ok).toBe(true);
+    if (!goodBlobIdRes.ok) return;
+
+    let releasePausedHash: (() => void) | undefined;
+    let hashStartedResolve: (() => void) | undefined;
+    const hashStarted = new Promise<void>((resolve) => {
+      hashStartedResolve = resolve;
+    });
+    let pauseNextCorruptHash = true;
+
+    const controlledHash: CryptoHashAdapter = {
+      async sha256Hex(chunks: readonly Uint8Array[]): Promise<string> {
+        const digest = await nodeSha256.sha256Hex(chunks);
+        if (pauseNextCorruptHash && digest !== goodDigest) {
+          pauseNextCorruptHash = false;
+          hashStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            releasePausedHash = resolve;
+          });
+        }
+        return digest;
+      },
+    };
+
+    let counter = 0;
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: controlledHash,
+      nextTempName: () => `tmp-race-${++counter}`,
+    });
+
+    const canonicalPath = blobRelativePath(goodBlobIdRes.value);
+    mem.files.set(
+      canonicalPath,
+      new TextEncoder().encode("OggS-corrupted-now"),
+    );
+
+    const verifyPromise = store.getVerifiedBlob(goodBlobIdRes.value);
+    await hashStarted;
+    const repairPromise = store.putBlob({ chunks: [original] });
+    releasePausedHash?.();
+
+    const [verifyRes, repairRes] = await Promise.all([
+      verifyPromise,
+      repairPromise,
+    ]);
+    expect(verifyRes.ok).toBe(false);
+    expect(repairRes.ok).toBe(true);
+
+    const finalRead = await store.getVerifiedBlob(goodBlobIdRes.value);
+    expect(finalRead.ok).toBe(true);
+    if (!finalRead.ok) return;
+    expect(new TextDecoder().decode(finalRead.value)).toBe(
+      "OggS-good-canonical-bytes",
+    );
+  });
+
   test("corrupted chunks quarantine the blob and clean up temp files on rename or hash failure", async () => {
     const mem = createMemoryFs();
     const store = createBlobStore({

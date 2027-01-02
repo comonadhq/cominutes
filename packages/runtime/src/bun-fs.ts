@@ -17,6 +17,15 @@ import {
   type Result,
 } from "@cominutes/core";
 
+const UNSUPPORTED_DIR_SYNC_CODES = new Set([
+  "EINVAL",
+  "EROFS",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "EBADF",
+  "EPERM",
+]);
+
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return (
@@ -80,24 +89,41 @@ async function resolveSafePath(
   return ok(resolve(realRoot, ...trailingSegments.reverse()));
 }
 
-async function syncDirectory(dirPath: string): Promise<void> {
-  try {
-    const dirHandle = await open(dirPath, "r");
-    try {
-      await dirHandle.sync();
-    } finally {
-      await dirHandle.close();
-    }
-  } catch {
-    // Directory fsync is unsupported on some platforms
+function errorCode(cause: unknown): string | undefined {
+  if (typeof cause === "object" && cause !== null && "code" in cause) {
+    const code = Reflect.get(cause, "code");
+    return typeof code === "string" ? code : undefined;
   }
+  return undefined;
 }
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
+async function defaultSyncDirectory(dirPath: string): Promise<void> {
+  const dirHandle = await open(dirPath, "r");
+  try {
+    await dirHandle.sync();
+  } finally {
+    await dirHandle.close();
+  }
+}
+
+export type BunBlobFsOptions = {
+  readonly syncDir?: (dirPath: string) => Promise<void>;
+  readonly openFile?: typeof open;
+  readonly unlinkFile?: typeof unlink;
+};
+
+export function createBunBlobFsAdapter(
+  rootDir: string,
+  options?: BunBlobFsOptions,
+): BlobFsAdapter {
+  const syncDir = options?.syncDir ?? defaultSyncDirectory;
+  const openFile = options?.openFile ?? open;
+  const unlinkFile = options?.unlinkFile ?? unlink;
+
   return {
     async writeTemp(
       tempName: string,
@@ -108,7 +134,8 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
       if (!absRes.ok) return absRes;
       try {
         await mkdir(dirname(absRes.value), { recursive: true, mode: 0o700 });
-        const handle = await open(absRes.value, "wx", 0o600);
+        const handle = await openFile(absRes.value, "wx", 0o600);
+        let primaryErr: unknown;
         try {
           for (const chunk of chunks) {
             let offset = 0;
@@ -125,12 +152,38 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
             }
           }
           await handle.sync();
-        } catch (writeErr) {
-          await handle.close();
-          await unlink(absRes.value).catch(() => undefined);
-          throw writeErr;
+        } catch (errWrite) {
+          primaryErr = errWrite;
         }
-        await handle.close();
+        let closeErr: unknown;
+        try {
+          await handle.close();
+        } catch (errClose) {
+          closeErr = errClose;
+        }
+        if (primaryErr !== undefined || closeErr !== undefined) {
+          const baseMessage =
+            primaryErr !== undefined
+              ? errorMessage(primaryErr)
+              : errorMessage(closeErr);
+          try {
+            await unlinkFile(absRes.value);
+          } catch (unlinkErr) {
+            return err({
+              kind: "io-error",
+              path: tempRel,
+              message: `${baseMessage}; cleanup failed: ${errorMessage(unlinkErr)}`,
+            });
+          }
+          return err({
+            kind: "io-error",
+            path: tempRel,
+            message:
+              primaryErr !== undefined && closeErr !== undefined
+                ? `${baseMessage}; close failed: ${errorMessage(closeErr)}`
+                : baseMessage,
+          });
+        }
         return ok(tempRel);
       } catch (cause) {
         return err({
@@ -153,7 +206,18 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
         const destDir = dirname(toAbs.value);
         await mkdir(destDir, { recursive: true, mode: 0o700 });
         await rename(fromAbs.value, toAbs.value);
-        await syncDirectory(destDir);
+        try {
+          await syncDir(destDir);
+        } catch (syncErr) {
+          const code = errorCode(syncErr);
+          if (code === undefined || !UNSUPPORTED_DIR_SYNC_CODES.has(code)) {
+            return err({
+              kind: "io-error",
+              path: to,
+              message: `Directory fsync failed: ${errorMessage(syncErr)}`,
+            });
+          }
+        }
         return ok(undefined);
       } catch (cause) {
         return err({
@@ -173,11 +237,7 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
         const buffer = await readFile(absRes.value);
         return ok(new Uint8Array(buffer));
       } catch (cause) {
-        if (
-          cause instanceof Error &&
-          "code" in cause &&
-          cause.code === "ENOENT"
-        ) {
+        if (errorCode(cause) === "ENOENT") {
           return err({ kind: "not-found", path: relativePath });
         }
         return err({
@@ -203,14 +263,10 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
       const absRes = await resolveSafePath(rootDir, relativePath);
       if (!absRes.ok) return absRes;
       try {
-        await unlink(absRes.value);
+        await unlinkFile(absRes.value);
         return ok(undefined);
       } catch (cause) {
-        if (
-          cause instanceof Error &&
-          "code" in cause &&
-          cause.code === "ENOENT"
-        ) {
+        if (errorCode(cause) === "ENOENT") {
           return ok(undefined);
         }
         return err({
