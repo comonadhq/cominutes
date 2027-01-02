@@ -408,7 +408,14 @@ export async function bootDesktopApp(
   const toggleMiniRecorder = (): void => {
     if (isQuitting()) return;
     if (miniWindow === undefined || miniWindow.isDestroyed()) {
-      if (deps.createMiniRecorderWindow === undefined) return;
+      if (deps.createMiniRecorderWindow === undefined) {
+        void showWorkspace().catch((cause: unknown) => {
+          logError(
+            `[cominutes:desktop] workspace window restore failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+          );
+        });
+        return;
+      }
       const recreated = deps.createMiniRecorderWindow();
       bindMiniRecorderWindow(recreated);
       miniWindow = recreated;

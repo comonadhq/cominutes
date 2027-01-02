@@ -3144,4 +3144,175 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("bootDesktopApp restores and focuses workspace window on tray click in tray-only mode without Mini-Recorder", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-tray-only-"));
+    const userDataDir = join(workDir, "user-data");
+    const rendererHtmlPath = join(workDir, "index.html");
+    await writeFile(
+      rendererHtmlPath,
+      "<!doctype html><title>CoMinutes</title>",
+    );
+
+    const beforeQuitListeners: Array<
+      (event: { preventDefault(): void }) => void
+    > = [];
+    let trayClick: (() => void) | undefined;
+
+    const makeWindow = (initialVisible: boolean) => {
+      let visible = initialVisible;
+      let destroyed = false;
+      let focusCalls = 0;
+      let hideCalls = 0;
+      const loaded: string[] = [];
+      const closeListeners: Array<(event: { preventDefault(): void }) => void> =
+        [];
+
+      const win: MiniRecorderWindowLike = {
+        isDestroyed: () => destroyed,
+        isMinimized: () => false,
+        restore() {},
+        focus() {
+          focusCalls += 1;
+        },
+        show() {
+          visible = true;
+        },
+        hide() {
+          hideCalls += 1;
+          visible = false;
+        },
+        isVisible: () => visible,
+        on(event, listener) {
+          if (event === "close") {
+            closeListeners.push(listener);
+          }
+        },
+        async loadFile(filePath) {
+          loaded.push(filePath);
+        },
+        async loadURL(url) {
+          loaded.push(url);
+        },
+        webContents: {
+          isDestroyed: () => destroyed,
+          send() {},
+          on() {},
+        },
+      };
+
+      return {
+        win,
+        isVisible: () => visible,
+        isDestroyed: () => destroyed,
+        getFocusCalls: () => focusCalls,
+        getHideCalls: () => hideCalls,
+        loaded,
+        emitClose(): { readonly prevented: boolean } {
+          let prevented = false;
+          const ev = {
+            preventDefault() {
+              prevented = true;
+            },
+          };
+          for (const listener of closeListeners) {
+            listener(ev);
+          }
+          if (!prevented) {
+            destroyed = true;
+            visible = false;
+          }
+          return { prevented };
+        },
+        forceDestroy(): void {
+          destroyed = true;
+          visible = false;
+        },
+      };
+    };
+
+    const createdMainWindows: Array<ReturnType<typeof makeWindow>> = [];
+
+    try {
+      const booted = await bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {},
+          async whenReady() {},
+          getPath: () => userDataDir,
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              beforeQuitListeners.push(listener);
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => {
+          const next = makeWindow(true);
+          createdMainWindows.push(next);
+          return next.win;
+        },
+        createTrayController: ({ onToggleMiniRecorder }) => {
+          trayClick = onToggleMiniRecorder;
+          return {
+            setVariant() {},
+            getVariant: () => "idle",
+            handleTelemetry() {},
+            dispose() {},
+          };
+        },
+        createServices(options) {
+          return createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+            captureRunner: createSyntheticTestCaptureRunner(() => 95_000),
+          });
+        },
+      });
+
+      expect(booted.status).toBe("started");
+      if (booted.status !== "started") return;
+      expect(booted.miniWindow).toBeUndefined();
+      const firstMain = createdMainWindows[0];
+      expect(firstMain).toBeDefined();
+      if (firstMain === undefined) return;
+
+      const closedWhileRunning = firstMain.emitClose();
+      expect(closedWhileRunning.prevented).toBe(true);
+      expect(firstMain.isDestroyed()).toBe(false);
+      expect(firstMain.isVisible()).toBe(false);
+      expect(firstMain.getHideCalls()).toBe(1);
+
+      trayClick?.();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(firstMain.isVisible()).toBe(true);
+      expect(firstMain.getFocusCalls()).toBe(1);
+
+      firstMain.forceDestroy();
+      trayClick?.();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      expect(createdMainWindows).toHaveLength(2);
+      const recreatedMain = createdMainWindows[1];
+      expect(recreatedMain).toBeDefined();
+      if (recreatedMain === undefined) return;
+      expect(recreatedMain.isVisible()).toBe(true);
+      expect(recreatedMain.getFocusCalls()).toBe(1);
+      expect(recreatedMain.loaded).toEqual([rendererHtmlPath]);
+
+      for (const listener of beforeQuitListeners) {
+        listener({ preventDefault() {} });
+      }
+      expect(recreatedMain.emitClose().prevented).toBe(false);
+      expect(recreatedMain.isDestroyed()).toBe(true);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });
