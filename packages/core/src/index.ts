@@ -426,3 +426,5 @@ export {
   type ToolCallEvent,
   type ToolCallState,
 } from "./assistant/index";
+export * from "./people";
+export * from "./voiceprints";
