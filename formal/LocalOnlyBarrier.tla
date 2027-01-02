@@ -1,47 +1,73 @@
 ---- MODULE LocalOnlyBarrier ----
 EXTENDS FiniteSets
 
-CONSTANTS Visibilities
+CONSTANTS StagePolicies, Visibilities
 
-VARIABLES cloudHas, mirrorHas, visibility
+VARIABLES audioPolicy, textPolicy, visibility, cloudHasAudio, cloudHasText, mirrorHas
 
-vars == <<cloudHas, mirrorHas, visibility>>
+vars == <<audioPolicy, textPolicy, visibility, cloudHasAudio, cloudHasText, mirrorHas>>
 
-Local == {"LocalOnly", "HubMcpOnly"}
-CloudOk == {"CloudMirrorEncrypted", "CloudMirrorPlaintext"}
+LocalVis == {"LocalOnly", "HubMcpOnly"}
+CloudMirrorOk == {"CloudMirrorEncrypted", "CloudMirrorPlaintext"}
 
 Init ==
+  /\ audioPolicy = "LocalOnly"
+  /\ textPolicy = "LocalOnly"
   /\ visibility = "LocalOnly"
-  /\ cloudHas = FALSE
+  /\ cloudHasAudio = FALSE
+  /\ cloudHasText = FALSE
   /\ mirrorHas = FALSE
+
+SetAudioPolicy(p) ==
+  /\ audioPolicy' = p
+  /\ cloudHasAudio' = FALSE
+  /\ UNCHANGED <<textPolicy, visibility, cloudHasText, mirrorHas>>
+
+SetTextPolicy(p) ==
+  /\ textPolicy' = p
+  /\ cloudHasText' = FALSE
+  /\ UNCHANGED <<audioPolicy, visibility, cloudHasAudio, mirrorHas>>
 
 SetVisibility(v) ==
   /\ visibility' = v
-  /\ cloudHas' = FALSE
   /\ mirrorHas' = FALSE
+  /\ UNCHANGED <<audioPolicy, textPolicy, cloudHasAudio, cloudHasText>>
 
-SendCloud ==
-  /\ visibility \in CloudOk
-  /\ cloudHas' = TRUE
-  /\ UNCHANGED <<mirrorHas, visibility>>
+SendCloudAudio ==
+  /\ audioPolicy = "CloudAllowed"
+  /\ cloudHasAudio' = TRUE
+  /\ UNCHANGED <<audioPolicy, textPolicy, visibility, cloudHasText, mirrorHas>>
+
+SendCloudText ==
+  /\ textPolicy = "CloudAllowed"
+  /\ cloudHasText' = TRUE
+  /\ UNCHANGED <<audioPolicy, textPolicy, visibility, cloudHasAudio, mirrorHas>>
 
 SendMirror ==
-  /\ visibility \in CloudOk
+  /\ visibility \in CloudMirrorOk
   /\ mirrorHas' = TRUE
-  /\ UNCHANGED <<cloudHas, visibility>>
+  /\ UNCHANGED <<audioPolicy, textPolicy, visibility, cloudHasAudio, cloudHasText>>
 
 Next ==
+  \/ \E p \in StagePolicies: SetAudioPolicy(p)
+  \/ \E p \in StagePolicies: SetTextPolicy(p)
   \/ \E v \in Visibilities: SetVisibility(v)
-  \/ SendCloud
+  \/ SendCloudAudio
+  \/ SendCloudText
   \/ SendMirror
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
+  /\ audioPolicy \in StagePolicies
+  /\ textPolicy \in StagePolicies
   /\ visibility \in Visibilities
-  /\ cloudHas \in BOOLEAN
+  /\ cloudHasAudio \in BOOLEAN
+  /\ cloudHasText \in BOOLEAN
   /\ mirrorHas \in BOOLEAN
 
 LocalOnlyBarrier ==
-  visibility \in Local => (~cloudHas /\ ~mirrorHas)
+  /\ (audioPolicy = "LocalOnly" => ~cloudHasAudio)
+  /\ (textPolicy = "LocalOnly" => ~cloudHasText)
+  /\ (visibility \in LocalVis => ~mirrorHas)
 ====

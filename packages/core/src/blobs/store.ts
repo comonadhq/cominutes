@@ -20,6 +20,7 @@ export type BlobStoreError =
   | { readonly kind: "empty-payload" }
   | { readonly kind: "invalid-digest"; readonly rawDigest: string }
   | { readonly kind: "quarantined"; readonly state: BlobQuarantined }
+  | { readonly kind: "hash-error"; readonly message: string }
   | { readonly kind: "io"; readonly error: BlobIoError };
 
 export type BlobStore = {
@@ -37,16 +38,55 @@ export type BlobStoreDeps = {
   readonly nextTempName: () => string;
 };
 
+async function safeHash(
+  hash: CryptoHashAdapter,
+  chunks: readonly Uint8Array[],
+): Promise<Result<BlobId, BlobStoreError>> {
+  let rawDigest: string;
+  try {
+    rawDigest = await hash.sha256Hex(chunks);
+  } catch (cause) {
+    return err({
+      kind: "hash-error",
+      message: cause instanceof Error ? cause.message : String(cause),
+    });
+  }
+  const parsed = parseBlobId(rawDigest);
+  if (!parsed.ok) {
+    return err({ kind: "invalid-digest", rawDigest });
+  }
+  return ok(parsed.value);
+}
+
+async function cleanupTemp(
+  fs: BlobFsAdapter,
+  tempPath: string,
+  primary: BlobStoreError,
+): Promise<BlobStoreError> {
+  const removed = await fs.remove(tempPath);
+  if (!removed.ok) {
+    return {
+      kind: "io",
+      error: {
+        kind: "io-error",
+        path: tempPath,
+        message: `cleanup failed after ${primary.kind}: ${removed.error.kind}`,
+      },
+    };
+  }
+  return primary;
+}
+
 export function createBlobStore(deps: BlobStoreDeps): BlobStore {
   return {
     async putBlob(
       input: PutBlobInput,
     ): Promise<Result<BlobVerified, BlobStoreError>> {
-      const totalBytes = input.chunks.reduce(
+      const declaredBytes = input.chunks.reduce(
         (sum, chunk) => sum + chunk.byteLength,
         0,
       );
-      if (totalBytes === 0) {
+      if (declaredBytes === 0) {
         return err({ kind: "empty-payload" });
       }
 
@@ -59,13 +99,27 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
       }
       const tempPath = tempResult.value;
 
-      const rawDigest = await deps.hash.sha256Hex(input.chunks);
-      const parsedDigest = parseBlobId(rawDigest);
-      if (!parsedDigest.ok) {
-        await deps.fs.remove(tempPath);
-        return err({ kind: "invalid-digest", rawDigest });
+      const persistedRes = await deps.fs.readFile(tempPath);
+      if (!persistedRes.ok) {
+        return err(
+          await cleanupTemp(deps.fs, tempPath, {
+            kind: "io",
+            error: persistedRes.error,
+          }),
+        );
       }
-      const actualBlobId = parsedDigest.value;
+      const persistedBytes = persistedRes.value;
+      if (persistedBytes.byteLength === 0) {
+        return err(
+          await cleanupTemp(deps.fs, tempPath, { kind: "empty-payload" }),
+        );
+      }
+
+      const digestRes = await safeHash(deps.hash, [persistedBytes]);
+      if (!digestRes.ok) {
+        return err(await cleanupTemp(deps.fs, tempPath, digestRes.error));
+      }
+      const actualBlobId = digestRes.value;
 
       if (
         input.expectedBlobId !== undefined &&
@@ -74,7 +128,12 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
         const quarantinePath = quarantineRelativePath(actualBlobId);
         const moved = await deps.fs.renameAtomic(tempPath, quarantinePath);
         if (!moved.ok) {
-          return err({ kind: "io", error: moved.error });
+          return err(
+            await cleanupTemp(deps.fs, tempPath, {
+              kind: "io",
+              error: moved.error,
+            }),
+          );
         }
         return err({
           kind: "quarantined",
@@ -91,23 +150,75 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
       const relativePath = blobRelativePath(actualBlobId);
       const alreadyExists = await deps.fs.exists(relativePath);
       if (!alreadyExists.ok) {
-        await deps.fs.remove(tempPath);
-        return err({ kind: "io", error: alreadyExists.error });
+        return err(
+          await cleanupTemp(deps.fs, tempPath, {
+            kind: "io",
+            error: alreadyExists.error,
+          }),
+        );
       }
 
       if (alreadyExists.value) {
-        await deps.fs.remove(tempPath);
-      } else {
-        const renamed = await deps.fs.renameAtomic(tempPath, relativePath);
-        if (!renamed.ok) {
-          return err({ kind: "io", error: renamed.error });
+        const existingBytesRes = await deps.fs.readFile(relativePath);
+        if (!existingBytesRes.ok) {
+          return err(
+            await cleanupTemp(deps.fs, tempPath, {
+              kind: "io",
+              error: existingBytesRes.error,
+            }),
+          );
         }
+        const existingDigestRes = await safeHash(deps.hash, [
+          existingBytesRes.value,
+        ]);
+        if (!existingDigestRes.ok) {
+          return err(
+            await cleanupTemp(deps.fs, tempPath, existingDigestRes.error),
+          );
+        }
+        if (existingDigestRes.value === actualBlobId) {
+          const cleaned = await deps.fs.remove(tempPath);
+          if (!cleaned.ok) {
+            return err({ kind: "io", error: cleaned.error });
+          }
+          return ok({
+            status: "Verified",
+            blobId: actualBlobId,
+            byteLength: persistedBytes.byteLength,
+            relativePath,
+          });
+        }
+        const corruptQuarantinePath = quarantineRelativePath(
+          existingDigestRes.value,
+        );
+        const quarantinedCorrupt = await deps.fs.renameAtomic(
+          relativePath,
+          corruptQuarantinePath,
+        );
+        if (!quarantinedCorrupt.ok) {
+          return err(
+            await cleanupTemp(deps.fs, tempPath, {
+              kind: "io",
+              error: quarantinedCorrupt.error,
+            }),
+          );
+        }
+      }
+
+      const renamed = await deps.fs.renameAtomic(tempPath, relativePath);
+      if (!renamed.ok) {
+        return err(
+          await cleanupTemp(deps.fs, tempPath, {
+            kind: "io",
+            error: renamed.error,
+          }),
+        );
       }
 
       return ok({
         status: "Verified",
         blobId: actualBlobId,
-        byteLength: totalBytes,
+        byteLength: persistedBytes.byteLength,
         relativePath,
       });
     },
@@ -120,19 +231,23 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
       if (!read.ok) {
         return err({ kind: "io", error: read.error });
       }
-      const actualHex = await deps.hash.sha256Hex([read.value]);
-      const parsedActual = parseBlobId(actualHex);
-      if (!parsedActual.ok) {
-        return err({ kind: "invalid-digest", rawDigest: actualHex });
+      const actualRes = await safeHash(deps.hash, [read.value]);
+      if (!actualRes.ok) {
+        return actualRes;
       }
-      if (parsedActual.value !== blobId) {
+      if (actualRes.value !== blobId) {
+        const quarantinePath = quarantineRelativePath(actualRes.value);
+        const moved = await deps.fs.renameAtomic(relativePath, quarantinePath);
+        if (!moved.ok) {
+          return err({ kind: "io", error: moved.error });
+        }
         return err({
           kind: "quarantined",
           state: {
             status: "Quarantined",
             expectedBlobId: blobId,
-            actualBlobId: parsedActual.value,
-            quarantinePath: quarantineRelativePath(parsedActual.value),
+            actualBlobId: actualRes.value,
+            quarantinePath,
             reason: "digest-mismatch",
           },
         });

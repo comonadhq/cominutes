@@ -39,20 +39,29 @@ describe("Ed25519 DeviceId identity and revocation", () => {
     expect(parseDeviceId("bad-id").ok).toBe(false);
   });
 
-  test("revocation is idempotent and immediately de-authorizes a device", async () => {
+  test("createPairedDevice derives DeviceId from public key and rejects mismatched DeviceId", async () => {
     const keyRes = parseEd25519PublicKeyHex("b2".repeat(32));
+    const wrongIdRes = parseDeviceId(`dev_${"0".repeat(32)}`);
     expect(keyRes.ok).toBe(true);
-    if (!keyRes.ok) return;
+    expect(wrongIdRes.ok).toBe(true);
+    if (!keyRes.ok || !wrongIdRes.ok) return;
 
-    const idRes = await deriveDeviceId(keyRes.value, nodeSha256);
-    expect(idRes.ok).toBe(true);
-    if (!idRes.ok) return;
-
-    const paired = createPairedDevice({
-      deviceId: idRes.value,
+    const mismatch = await createPairedDevice({
+      deviceId: wrongIdRes.value,
       label: "MacBook Pro",
       publicKeyHex: keyRes.value,
       createdAtMs: 1_700_000_000_000,
+      hash: nodeSha256,
+    });
+    expect(mismatch.ok).toBe(false);
+    if (mismatch.ok) return;
+    expect(mismatch.error.kind).toBe("device-id-mismatch");
+
+    const paired = await createPairedDevice({
+      label: "MacBook Pro",
+      publicKeyHex: keyRes.value,
+      createdAtMs: 1_700_000_000_000,
+      hash: nodeSha256,
     });
     expect(paired.ok).toBe(true);
     if (!paired.ok) return;

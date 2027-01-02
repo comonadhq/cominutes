@@ -99,15 +99,21 @@ describe("zero-Effect and UI SDK seam boundaries [control:ui-boundaries]", () =>
     ]);
   });
 
-  test("rejects raw @ui-sdk imports outside packages/ui", () => {
+  test("rejects raw @ui-sdk imports outside packages/ui including root app entry points", () => {
     const root = mkdtempSync(join(tmpdir(), "cominutes-uisdk-seam-"));
     const appSrc = join(root, "apps", "desktop", "src");
+    const mobileDir = join(root, "apps", "mobile");
     const uiSrc = join(root, "packages", "ui", "src");
     mkdirSync(appSrc, { recursive: true });
+    mkdirSync(mobileDir, { recursive: true });
     mkdirSync(uiSrc, { recursive: true });
     writeFileSync(
       join(appSrc, "bad.tsx"),
       'import { createPopup } from "@ui-sdk/react";\n',
+    );
+    writeFileSync(
+      join(mobileDir, "App.tsx"),
+      'import { createCommand } from "@ui-sdk/core";\n',
     );
     writeFileSync(
       join(uiSrc, "allowed.tsx"),
@@ -116,6 +122,34 @@ describe("zero-Effect and UI SDK seam boundaries [control:ui-boundaries]", () =>
     const findings = scanUiSdkSeam(root);
     expect(findings).toEqual([
       { file: "apps/desktop/src/bad.tsx", specifier: "@ui-sdk/react" },
+      { file: "apps/mobile/App.tsx", specifier: "@ui-sdk/core" },
+    ]);
+  });
+
+  test("rejects Effect dependency declarations and contracts runtime imports", () => {
+    const root = mkdtempSync(join(tmpdir(), "cominutes-manifest-boundary-"));
+    const uiDir = join(root, "packages", "ui");
+    const contractsSrc = join(root, "packages", "contracts", "src");
+    mkdirSync(uiDir, { recursive: true });
+    mkdirSync(contractsSrc, { recursive: true });
+    writeFileSync(
+      join(uiDir, "package.json"),
+      JSON.stringify({
+        name: "@cominutes/ui",
+        dependencies: { effect: "4.2.0" },
+      }),
+    );
+    writeFileSync(
+      join(contractsSrc, "bad.ts"),
+      'import { createNodeCryptoAdapter } from "@cominutes/runtime";\n',
+    );
+    const findings = scanZeroEffect(root);
+    expect(findings).toEqual([
+      {
+        file: "packages/contracts/src/bad.ts",
+        specifier: "@cominutes/runtime",
+      },
+      { file: "packages/ui/package.json", specifier: "effect" },
     ]);
   });
 });

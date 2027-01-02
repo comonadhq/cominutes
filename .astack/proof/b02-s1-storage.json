@@ -20,7 +20,7 @@
     ],
     "invariants": [
       {
-        "name": "LocalOnly audio or text never routes to a cloud worker",
+        "name": "LocalOnly audio or text never routes to a cloud worker and LocalOnly or HubMcpOnly never mirrors",
         "modelRef": "LocalOnlyBarrier"
       }
     ],
@@ -63,33 +63,30 @@
           "path": "packages/core/src/policy/index.ts",
           "symbol": "McpVisibility"
         }
+      },
+      {
+        "name": "MirrorDecision",
+        "link": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        }
       }
     ],
     "arrows": [
       {
-        "name": "evaluateCloudWorkerEligibility",
+        "name": "recordingVisibility",
         "from": "RecordingPolicy",
-        "to": "RecordingPolicy",
+        "to": "McpVisibility",
         "link": {
           "path": "packages/core/src/policy/index.ts",
-          "symbol": "evaluateCloudWorkerEligibility"
-        },
-        "effects": []
-      },
-      {
-        "name": "scanWorkspaceBoundaries",
-        "from": "RecordingPolicy",
-        "to": "RecordingPolicy",
-        "link": {
-          "path": "tooling/boundaries.ts",
-          "symbol": "scanWorkspaceBoundaries"
+          "symbol": "recordingVisibility"
         },
         "effects": []
       },
       {
         "name": "canMirrorReceive",
         "from": "McpVisibility",
-        "to": "McpVisibility",
+        "to": "MirrorDecision",
         "link": {
           "path": "packages/core/src/policy/index.ts",
           "symbol": "canMirrorReceive"
@@ -99,11 +96,11 @@
     ],
     "composites": [
       {
-        "arrows": ["evaluateCloudWorkerEligibility", "scanWorkspaceBoundaries"],
+        "arrows": ["canMirrorReceive", "recordingVisibility"],
         "op": "o"
       }
     ],
-    "equality": "structural equality of pure policy outputs",
+    "equality": "structural boolean equality across all 32 policy and stage combinations",
     "laws": [
       {
         "law": "id-left",
@@ -127,7 +124,7 @@
     "hides": "SQLite WAL, FTS5 and filesystem storage adapters behind pure core ports",
     "callersKnow": [
       "LocalOnly audio or text never routes to cloud workers regardless of McpVisibility",
-      "Corrupted blobs quarantine and cannot be attached to recording tracks",
+      "Corrupted blobs quarantine physically and cannot remain referenced by recording tracks",
       "packages/contracts and packages/ui declare zero Effect imports"
     ],
     "deletionTest": "each runtime host would duplicate policy guards, SHA-256 verification and FTS5 sanitization",
@@ -143,34 +140,42 @@
           "path": "packages/core/src/policy/index.ts",
           "symbol": "evaluateCloudWorkerEligibility"
         },
-        "modelAction": "SendCloud"
+        "modelAction": "SendCloudAudio"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        },
+        "modelAction": "SendMirror"
       }
     ],
     "omitted": [
-      "network hub sync and async downgrade tombstones, scheduled in B03 and B05"
+      "asynchronous visibility downgrade tombstones and in-flight worker cancellation, scheduled in B05"
     ]
   },
   "model": {
     "module": "formal/LocalOnlyBarrier.tla",
     "config": "formal/LocalOnlyBarrier.cfg",
     "dependencies": [],
-    "bounds": ["Four visibility values"],
+    "bounds": ["Two stage policies per axis and four visibility values"],
     "fairness": [],
     "invariants": ["TypeOK", "LocalOnlyBarrier"],
     "properties": []
   },
   "negative": {
     "file": "formal/LocalOnlyBarrier.tla",
-    "action": "SendCloud",
-    "original": "/\\ visibility \\in CloudOk",
+    "action": "SendCloudAudio",
+    "original": "/\\ audioPolicy = \"CloudAllowed\"",
     "replacement": "/\\ TRUE",
-    "defect": "LocalOnly data reaches a cloud worker",
+    "defect": "LocalOnly audio reaches a cloud worker",
     "expect": {
       "kind": "invariant",
       "name": "LocalOnlyBarrier"
     }
   },
   "limits": [
-    "Bootstrap LocalOnlyBarrier models synchronous downgrade; async tombstones and worker races land in B05"
+    "LocalOnlyBarrier models synchronous policy resets; asynchronous downgrade tombstones and worker races land in B05",
+    "SQLite crash durability relies on WAL, synchronous=FULL and directory fsync; SIGKILL process recovery tests land with B04 capture"
   ]
 }

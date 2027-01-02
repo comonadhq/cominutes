@@ -7,7 +7,6 @@ export type RuntimeHost = "bun" | "electron" | "expo";
 export const PackageNameSchema = Schema.String;
 
 export { createBunBlobFsAdapter } from "./bun-fs";
-export { createBunSqliteAdapter } from "./bun-sqlite";
 export {
   createNodeCryptoAdapter,
   type Ed25519KeyPair,

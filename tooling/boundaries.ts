@@ -13,12 +13,22 @@ const FORBIDDEN_EFFECT = /^(?:effect(?:\/|$)|@effect\/)/;
 
 const FORBIDDEN_RAW_UI_SDK = /^@ui-sdk(?:\/|$)/;
 
+const FORBIDDEN_CONTRACT_DEPS =
+  /^(?:@cominutes\/(?:core|runtime|hub|worker|mcp|db|supabase)(?:\/|$))/;
+
 const IMPORT_RE =
-  /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']([^"']+)["']/g;
+  /(?:(?:import|export)\s+(?:type\s+)?[\s\S]*?\s+from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']([^"']+)["']/g;
+
+function stripComments(source: string): string {
+  return source
+    .replaceAll(/\/\*[\s\S]*?\*\//g, "")
+    .replaceAll(/(^|[^:])\/\/.*$/gm, "$1");
+}
 
 function matchSpecifiers(source: string, pattern: RegExp): string[] {
+  const cleaned = stripComments(source);
   const found: string[] = [];
-  for (const match of source.matchAll(IMPORT_RE)) {
+  for (const match of cleaned.matchAll(IMPORT_RE)) {
     const specifier = match[1];
     if (specifier !== undefined && pattern.test(specifier)) {
       found.push(specifier);
@@ -31,7 +41,17 @@ export function findForbiddenImports(source: string): string[] {
   return matchSpecifiers(source, FORBIDDEN_RUNTIME);
 }
 
-function walk(dir: string, files: string[]): void {
+const SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "tests",
+  "__tests__",
+  ".turbo",
+  "release",
+  "pack-stage",
+]);
+
+function walkWorkspaceSources(dir: string, files: string[]): void {
   let entries: string[];
   try {
     entries = readdirSync(dir);
@@ -39,24 +59,29 @@ function walk(dir: string, files: string[]): void {
     return;
   }
   for (const entry of entries.sort()) {
+    if (SKIP_DIRS.has(entry)) continue;
     const path = join(dir, entry);
     const stat = statSync(path);
     if (stat.isDirectory()) {
-      if (entry === "node_modules" || entry === "dist") continue;
-      walk(path, files);
+      walkWorkspaceSources(path, files);
       continue;
     }
-    if (/\.(?:ts|tsx|mts|cts|js|jsx)$/.test(entry)) files.push(path);
+    if (
+      /\.(?:ts|tsx|mts|cts|js|jsx)$/.test(entry) &&
+      !/\.test\.[a-z]+$/.test(entry)
+    ) {
+      files.push(path);
+    }
   }
 }
 
-function scanDir(
+function scanPackageSources(
   root: string,
-  targetDir: string,
+  packageDir: string,
   patterns: readonly RegExp[],
 ): BoundaryFinding[] {
   const files: string[] = [];
-  walk(targetDir, files);
+  walkWorkspaceSources(packageDir, files);
   const findings: BoundaryFinding[] = [];
   for (const file of files) {
     const source = readFileSync(file, "utf8");
@@ -69,17 +94,70 @@ function scanDir(
   return findings;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function scanPackageManifest(
+  root: string,
+  packageDir: string,
+  patterns: readonly RegExp[],
+): BoundaryFinding[] {
+  const manifestPath = join(packageDir, "package.json");
+  let raw: string;
+  try {
+    raw = readFileSync(manifestPath, "utf8");
+  } catch {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!isRecord(parsed)) return [];
+  const findings: BoundaryFinding[] = [];
+  const sections = ["dependencies", "devDependencies", "peerDependencies"];
+  for (const section of sections) {
+    const deps = parsed[section];
+    if (!isRecord(deps)) continue;
+    for (const depName of Object.keys(deps).sort()) {
+      for (const pattern of patterns) {
+        if (pattern.test(depName)) {
+          findings.push({
+            file: relative(root, manifestPath),
+            specifier: depName,
+          });
+        }
+      }
+    }
+  }
+  return findings;
+}
+
 export function scanCore(root: string): BoundaryFinding[] {
-  return scanDir(root, join(root, "packages", "core", "src"), [
-    FORBIDDEN_RUNTIME,
-  ]);
+  const coreDir = join(root, "packages", "core");
+  return [
+    ...scanPackageSources(root, coreDir, [FORBIDDEN_RUNTIME]),
+    ...scanPackageManifest(root, coreDir, [FORBIDDEN_RUNTIME]),
+  ];
 }
 
 export function scanZeroEffect(root: string): BoundaryFinding[] {
-  const patterns = [FORBIDDEN_EFFECT, FORBIDDEN_RUNTIME];
+  const contractsDir = join(root, "packages", "contracts");
+  const uiDir = join(root, "packages", "ui");
+  const contractsPatterns = [
+    FORBIDDEN_EFFECT,
+    FORBIDDEN_RUNTIME,
+    FORBIDDEN_CONTRACT_DEPS,
+  ];
+  const uiPatterns = [FORBIDDEN_EFFECT, FORBIDDEN_RUNTIME];
   return [
-    ...scanDir(root, join(root, "packages", "contracts", "src"), patterns),
-    ...scanDir(root, join(root, "packages", "ui", "src"), patterns),
+    ...scanPackageSources(root, contractsDir, contractsPatterns),
+    ...scanPackageManifest(root, contractsDir, contractsPatterns),
+    ...scanPackageSources(root, uiDir, uiPatterns),
+    ...scanPackageManifest(root, uiDir, uiPatterns),
   ];
 }
 
@@ -95,8 +173,11 @@ export function scanUiSdkSeam(root: string): BoundaryFinding[] {
     }
     for (const entry of entries.sort()) {
       if (group === "packages" && entry === "ui") continue;
-      const srcDir = join(groupDir, entry, "src");
-      findings.push(...scanDir(root, srcDir, [FORBIDDEN_RAW_UI_SDK]));
+      const pkgDir = join(groupDir, entry);
+      findings.push(
+        ...scanPackageSources(root, pkgDir, [FORBIDDEN_RAW_UI_SDK]),
+        ...scanPackageManifest(root, pkgDir, [FORBIDDEN_RAW_UI_SDK]),
+      );
     }
   }
   return findings;

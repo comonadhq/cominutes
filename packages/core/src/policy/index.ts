@@ -3,14 +3,20 @@ import { err, ok, type Result } from "../result";
 
 export const STAGE_INFERENCE_POLICIES = ["LocalOnly", "CloudAllowed"] as const;
 
-export type StageInferencePolicy = (typeof STAGE_INFERENCE_POLICIES)[number];
+export const StageInferencePolicySchema = Schema.Literals(
+  STAGE_INFERENCE_POLICIES,
+);
+
+export type StageInferencePolicy = typeof StageInferencePolicySchema.Type;
 
 export type InferenceStage = "audio" | "text";
 
-export type InferencePolicy = {
-  readonly audio: StageInferencePolicy;
-  readonly text: StageInferencePolicy;
-};
+export const InferencePolicySchema = Schema.Struct({
+  audio: StageInferencePolicySchema,
+  text: StageInferencePolicySchema,
+});
+
+export type InferencePolicy = typeof InferencePolicySchema.Type;
 
 export const DEFAULT_INFERENCE_POLICY: InferencePolicy = {
   audio: "LocalOnly",
@@ -24,35 +30,23 @@ export const MCP_VISIBILITIES = [
   "CloudMirrorPlaintext",
 ] as const;
 
-export type McpVisibility = (typeof MCP_VISIBILITIES)[number];
+export const McpVisibilitySchema = Schema.Literals(MCP_VISIBILITIES);
+
+export type McpVisibility = typeof McpVisibilitySchema.Type;
 
 export const DEFAULT_MCP_VISIBILITY: McpVisibility = "LocalOnly";
-
-export type RecordingPolicy = {
-  readonly inference: InferencePolicy;
-  readonly visibility: McpVisibility;
-};
-
-export const DEFAULT_RECORDING_POLICY: RecordingPolicy = {
-  inference: DEFAULT_INFERENCE_POLICY,
-  visibility: DEFAULT_MCP_VISIBILITY,
-};
-
-export const StageInferencePolicySchema = Schema.Literals(
-  STAGE_INFERENCE_POLICIES,
-);
-
-export const InferencePolicySchema = Schema.Struct({
-  audio: StageInferencePolicySchema,
-  text: StageInferencePolicySchema,
-});
-
-export const McpVisibilitySchema = Schema.Literals(MCP_VISIBILITIES);
 
 export const RecordingPolicySchema = Schema.Struct({
   inference: InferencePolicySchema,
   visibility: McpVisibilitySchema,
 });
+
+export type RecordingPolicy = typeof RecordingPolicySchema.Type;
+
+export const DEFAULT_RECORDING_POLICY: RecordingPolicy = {
+  inference: DEFAULT_INFERENCE_POLICY,
+  visibility: DEFAULT_MCP_VISIBILITY,
+};
 
 export function canCloudWorkerReceive(
   policy: InferencePolicy,
@@ -71,11 +65,19 @@ export function canCloudWorkerReceive(
   }
 }
 
+export function recordingInference(policy: RecordingPolicy): InferencePolicy {
+  return policy.inference;
+}
+
+export function recordingVisibility(policy: RecordingPolicy): McpVisibility {
+  return policy.visibility;
+}
+
 export function evaluateCloudWorkerEligibility(
   policy: RecordingPolicy,
   stage: InferenceStage,
 ): boolean {
-  return canCloudWorkerReceive(policy.inference, stage);
+  return canCloudWorkerReceive(recordingInference(policy), stage);
 }
 
 export function canLocalHubMcpServe(visibility: McpVisibility): boolean {

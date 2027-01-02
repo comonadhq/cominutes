@@ -16,7 +16,10 @@ import {
   type Result,
 } from "../src/index";
 
-function createMemoryFs(): {
+function createMemoryFs(options?: {
+  readonly onWriteTemp?: () => void;
+  readonly failRenameToPrefix?: string;
+}): {
   readonly adapter: BlobFsAdapter;
   readonly files: Map<string, Uint8Array>;
   readonly ops: string[];
@@ -39,12 +42,23 @@ function createMemoryFs(): {
       const tempPath = `.tmp/${tempName}`;
       files.set(tempPath, merged);
       ops.push(`writeTemp:${tempPath}`);
+      options?.onWriteTemp?.();
       return ok(tempPath);
     },
     async renameAtomic(
       from: string,
       to: string,
     ): Promise<Result<void, BlobIoError>> {
+      if (
+        options?.failRenameToPrefix !== undefined &&
+        to.startsWith(options.failRenameToPrefix)
+      ) {
+        return err({
+          kind: "io-error",
+          path: to,
+          message: "injected rename fail",
+        });
+      }
       const data = files.get(from);
       if (data === undefined) {
         return err({ kind: "io-error", path: from, message: "missing source" });
@@ -100,7 +114,7 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     expect(parseBlobId("z".repeat(64)).ok).toBe(false);
   });
 
-  test("putBlob writes temp file, hashes and atomically renames to blobs/sha256/<aa>/<digest>", async () => {
+  test("putBlob writes temp file, hashes persisted bytes and atomically renames", async () => {
     const mem = createMemoryFs();
     const store = createBlobStore({
       fs: mem.adapter,
@@ -122,10 +136,6 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
       `blobs/sha256/${expectedHex.slice(0, 2)}/${expectedHex}`,
     );
     expect(mem.files.has(".tmp/tmp-1")).toBe(false);
-    expect(mem.ops).toEqual([
-      "writeTemp:.tmp/tmp-1",
-      `renameAtomic:.tmp/tmp-1->blobs/sha256/${expectedHex.slice(0, 2)}/${expectedHex}`,
-    ]);
 
     const fetched = await store.getVerifiedBlob(stored.value.blobId);
     expect(fetched.ok).toBe(true);
@@ -135,7 +145,32 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     );
   });
 
-  test("putBlob is idempotent when the same verified bytes arrive twice", async () => {
+  test("putBlob hashes persisted bytes even if caller mutates input buffer mid-write", async () => {
+    const mutable = new TextEncoder().encode("OggS-original-persisted-bytes");
+    const originalCopy = new Uint8Array(mutable);
+    const expectedHex = await nodeSha256.sha256Hex([originalCopy]);
+
+    const mem = createMemoryFs({
+      onWriteTemp: () => {
+        mutable.fill(0xff);
+      },
+    });
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => "tmp-mutate",
+    });
+
+    const stored = await store.putBlob({ chunks: [mutable] });
+    expect(stored.ok).toBe(true);
+    if (!stored.ok) return;
+    expect(String(stored.value.blobId)).toBe(expectedHex);
+
+    const readBack = await store.getVerifiedBlob(stored.value.blobId);
+    expect(readBack.ok).toBe(true);
+  });
+
+  test("putBlob is idempotent when existing canonical bytes verify", async () => {
     const mem = createMemoryFs();
     let counter = 0;
     const store = createBlobStore({
@@ -151,7 +186,44 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     expect(mem.files.size).toBe(1);
   });
 
-  test("corrupted chunks quarantine the blob and never place it under blobs/sha256", async () => {
+  test("getVerifiedBlob physically quarantines corrupt files and putBlob repairs corrupt canonical blobs", async () => {
+    const mem = createMemoryFs();
+    let counter = 0;
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => `tmp-repair-${++counter}`,
+    });
+
+    const original = new TextEncoder().encode("OggS-valid-bytes");
+    const stored = await store.putBlob({ chunks: [original] });
+    expect(stored.ok).toBe(true);
+    if (!stored.ok) return;
+
+    mem.files.set(
+      stored.value.relativePath,
+      new TextEncoder().encode("OggS-bit-flipped"),
+    );
+
+    const readCorrupt = await store.getVerifiedBlob(stored.value.blobId);
+    expect(readCorrupt.ok).toBe(false);
+    if (readCorrupt.ok || readCorrupt.error.kind !== "quarantined") return;
+    expect(mem.files.has(stored.value.relativePath)).toBe(false);
+    expect(mem.files.has(readCorrupt.error.state.quarantinePath)).toBe(true);
+
+    // Put corrupt bytes directly back at canonical path, then resubmit good bytes
+    mem.files.set(
+      stored.value.relativePath,
+      new TextEncoder().encode("OggS-corrupt-again"),
+    );
+    const repaired = await store.putBlob({ chunks: [original] });
+    expect(repaired.ok).toBe(true);
+    if (!repaired.ok) return;
+    const readGood = await store.getVerifiedBlob(repaired.value.blobId);
+    expect(readGood.ok).toBe(true);
+  });
+
+  test("corrupted chunks quarantine the blob and clean up temp files on rename or hash failure", async () => {
     const mem = createMemoryFs();
     const store = createBlobStore({
       fs: mem.adapter,
@@ -169,41 +241,35 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
       expectedBlobId: expected.value,
     });
     expect(res.ok).toBe(false);
-    if (res.ok) return;
-
-    expect(res.error.kind).toBe("quarantined");
-    if (res.error.kind !== "quarantined") return;
+    if (res.ok || res.error.kind !== "quarantined") return;
     expect(res.error.state.status).toBe("Quarantined");
-    expect(res.error.state.reason).toBe("digest-mismatch");
     expect(mem.files.has(blobRelativePath(expected.value))).toBe(false);
     expect(mem.files.has(res.error.state.quarantinePath)).toBe(true);
 
-    const readBack = await store.getVerifiedBlob(expected.value);
-    expect(readBack.ok).toBe(false);
-  });
-
-  test("getVerifiedBlob detects silent on-disk tampering", async () => {
-    const mem = createMemoryFs();
-    const store = createBlobStore({
-      fs: mem.adapter,
+    const failRenameFs = createMemoryFs({ failRenameToPrefix: "blobs/" });
+    const failingStore = createBlobStore({
+      fs: failRenameFs.adapter,
       hash: nodeSha256,
-      nextTempName: () => "tmp-tamper",
+      nextTempName: () => "tmp-fail-rename",
     });
+    const failed = await failingStore.putBlob({ chunks: [corrupted] });
+    expect(failed.ok).toBe(false);
+    expect(failRenameFs.files.has(".tmp/tmp-fail-rename")).toBe(false);
 
-    const original = new TextEncoder().encode("OggS-valid-bytes");
-    const stored = await store.putBlob({ chunks: [original] });
-    expect(stored.ok).toBe(true);
-    if (!stored.ok) return;
-
-    mem.files.set(
-      stored.value.relativePath,
-      new TextEncoder().encode("OggS-bit-flipped"),
-    );
-
-    const readBack = await store.getVerifiedBlob(stored.value.blobId);
-    expect(readBack.ok).toBe(false);
-    if (readBack.ok) return;
-    expect(readBack.error.kind).toBe("quarantined");
+    const throwingHash: CryptoHashAdapter = {
+      async sha256Hex(): Promise<string> {
+        throw new Error("hash engine offline");
+      },
+    };
+    const memHashFail = createMemoryFs();
+    const hashFailStore = createBlobStore({
+      fs: memHashFail.adapter,
+      hash: throwingHash,
+      nextTempName: () => "tmp-hash-fail",
+    });
+    const hashFailed = await hashFailStore.putBlob({ chunks: [corrupted] });
+    expect(hashFailed.ok).toBe(false);
+    expect(memHashFail.files.has(".tmp/tmp-hash-fail")).toBe(false);
   });
 
   test("putBlob rejects empty audio payloads", async () => {

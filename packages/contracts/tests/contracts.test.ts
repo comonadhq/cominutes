@@ -49,14 +49,19 @@ describe("@cominutes/contracts CapabilityContract", () => {
     expect(parseWireRecordingPolicy({ visibility: "Unknown" }).ok).toBe(false);
   });
 
-  test("parseSearchQuery normalizes whitespace and enforces bounds", () => {
+  test("parseSearchQuery normalizes whitespace, NFC Unicode and rejects punctuation-only text", () => {
     expect(
       parseSearchQuery({ text: "  quarterly   roadmap ", limit: 25 }),
     ).toEqual({
       ok: true,
       value: { text: "quarterly roadmap", limit: 25 },
     });
+    expect(parseSearchQuery({ text: "se\u0301paration" })).toEqual({
+      ok: true,
+      value: { text: "séparation", limit: 20 },
+    });
     expect(parseSearchQuery({ text: "   " }).ok).toBe(false);
+    expect(parseSearchQuery({ text: '"" --- !!!' }).ok).toBe(false);
     expect(parseSearchQuery({ text: "roadmap", limit: 0 }).ok).toBe(false);
     expect(parseSearchQuery({ text: "roadmap", limit: 500 }).ok).toBe(false);
   });

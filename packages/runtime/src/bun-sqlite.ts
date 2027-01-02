@@ -5,6 +5,7 @@ import {
   type Result,
   type SqlAdapter,
   type SqlError,
+  type SqlExecutor,
   type SqlParam,
   type SqlRow,
 } from "@cominutes/core";
@@ -22,8 +23,18 @@ function toSqlError(cause: unknown): SqlError {
 
 export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
   const db = new Database(dbPath, { create: true });
+  let tail: Promise<void> = Promise.resolve();
 
-  return {
+  function serialize<T>(work: () => Promise<T>): Promise<T> {
+    const run = tail.then(work, work);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  const rawExecutor: SqlExecutor = {
     async exec(sql: string): Promise<Result<void, SqlError>> {
       try {
         db.exec(sql);
@@ -96,31 +107,60 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
         return err(toSqlError(cause));
       }
     },
+  };
 
-    async transaction<A, E>(
-      fn: () => Promise<Result<A, E>>,
+  return {
+    exec(sql: string): Promise<Result<void, SqlError>> {
+      return serialize(() => rawExecutor.exec(sql));
+    },
+
+    run(
+      sql: string,
+      params?: readonly SqlParam[],
+    ): Promise<Result<{ readonly changes: number }, SqlError>> {
+      return serialize(() => rawExecutor.run(sql, params));
+    },
+
+    get(
+      sql: string,
+      params?: readonly SqlParam[],
+    ): Promise<Result<SqlRow | undefined, SqlError>> {
+      return serialize(() => rawExecutor.get(sql, params));
+    },
+
+    all(
+      sql: string,
+      params?: readonly SqlParam[],
+    ): Promise<Result<readonly SqlRow[], SqlError>> {
+      return serialize(() => rawExecutor.all(sql, params));
+    },
+
+    transaction<A, E>(
+      fn: (tx: SqlExecutor) => Promise<Result<A, E>>,
     ): Promise<Result<A, E | SqlError>> {
-      try {
-        db.exec("BEGIN IMMEDIATE");
-      } catch (cause) {
-        return err(toSqlError(cause));
-      }
-      try {
-        const result = await fn();
-        if (result.ok) {
-          db.exec("COMMIT");
-          return result;
-        }
-        db.exec("ROLLBACK");
-        return result;
-      } catch (cause) {
+      return serialize(async () => {
         try {
-          db.exec("ROLLBACK");
-        } catch {
+          db.exec("BEGIN IMMEDIATE");
+        } catch (cause) {
           return err(toSqlError(cause));
         }
-        return err(toSqlError(cause));
-      }
+        try {
+          const result = await fn(rawExecutor);
+          if (result.ok) {
+            db.exec("COMMIT");
+            return result;
+          }
+          db.exec("ROLLBACK");
+          return result;
+        } catch (cause) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            return err(toSqlError(cause));
+          }
+          return err(toSqlError(cause));
+        }
+      });
     },
 
     journalMode(): string {

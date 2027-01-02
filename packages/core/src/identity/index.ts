@@ -23,6 +23,7 @@ function isEd25519PublicKeyHex(value: string): value is Ed25519PublicKeyHex {
 export type IdentityError =
   | { readonly kind: "invalid-device-id"; readonly value: unknown }
   | { readonly kind: "invalid-public-key"; readonly value: unknown }
+  | { readonly kind: "device-id-mismatch"; readonly expected: DeviceId }
   | { readonly kind: "invalid-device-label" }
   | { readonly kind: "invalid-timestamp" };
 
@@ -72,15 +73,16 @@ export type RevokedDevice = {
 export type DeviceRecord = PairedDevice | RevokedDevice;
 
 export type CreatePairedDeviceInput = {
-  readonly deviceId: DeviceId;
   readonly label: string;
   readonly publicKeyHex: Ed25519PublicKeyHex;
   readonly createdAtMs: number;
+  readonly hash: CryptoHashAdapter;
+  readonly deviceId?: DeviceId;
 };
 
-export function createPairedDevice(
+export async function createPairedDevice(
   input: CreatePairedDeviceInput,
-): Result<PairedDevice, IdentityError> {
+): Promise<Result<PairedDevice, IdentityError>> {
   const label = input.label.trim();
   if (label.length === 0) {
     return err({ kind: "invalid-device-label" });
@@ -88,9 +90,14 @@ export function createPairedDevice(
   if (!Number.isInteger(input.createdAtMs) || input.createdAtMs < 0) {
     return err({ kind: "invalid-timestamp" });
   }
+  const derived = await deriveDeviceId(input.publicKeyHex, input.hash);
+  if (!derived.ok) return derived;
+  if (input.deviceId !== undefined && input.deviceId !== derived.value) {
+    return err({ kind: "device-id-mismatch", expected: derived.value });
+  }
   return ok({
     status: "Paired",
-    deviceId: input.deviceId,
+    deviceId: derived.value,
     label,
     publicKeyHex: input.publicKeyHex,
     createdAtMs: input.createdAtMs,

@@ -48,6 +48,8 @@ export {
   canMode1McpServe,
   evaluateCloudWorkerEligibility,
   parseRecordingPolicy,
+  recordingInference,
+  recordingVisibility,
   type InferencePolicy,
   type InferenceStage,
   type McpVisibility,
@@ -70,7 +72,11 @@ export {
   type PairedDevice,
   type RevokedDevice,
 } from "./identity/index";
-export { buildFts5Query, type SearchQueryError } from "./search/index";
+export {
+  buildFts5Query,
+  normalizeSearchText,
+  type SearchQueryError,
+} from "./search/index";
 export {
   VAULT_SCHEMA_STATEMENTS,
   createVaultRepository,
@@ -81,11 +87,13 @@ export {
   type RecordingTrack,
   type SqlAdapter,
   type SqlError,
+  type SqlExecutor,
   type SqlParam,
   type SqlRow,
   type TrackRole,
   type TranscriptSearchHit,
   type TranscriptSegmentInput,
+  type UpdateRecordingPolicyInput,
   type VaultRepository,
   type VaultRepositoryError,
 } from "./db/index";

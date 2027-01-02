@@ -40,7 +40,7 @@ None. This decision sets UI, provider registry, search, bidirectional MCP and Pl
 
 ## Consequences
 
-M1 ships a daily-driver Mac recorder and `Minutes` workspace fast. Later milestones plug sync, OAuth 2.1 MCP and the `ExternalMcp` assistant into the same contract and `ProviderRegistry`.
+M1 ships a daily-driver Mac recorder and `Minutes` workspace fast. Later milestones plug sync, OAuth 2.1 MCP and the `ExternalMcp` assistant into the same contract and `ProviderRegistry`. Later hosted endpoints use the owner-registered `cominutes.com` domain once production deployment is approved.
 
 ## Alternatives considered
 

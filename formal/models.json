@@ -62,24 +62,28 @@
         "module": "formal/LocalOnlyBarrier.tla",
         "config": "formal/LocalOnlyBarrier.cfg",
         "dependencies": [],
-        "bounds": ["Four visibility values"],
+        "bounds": ["Two stage policies per axis and four visibility values"],
         "fairness": [],
         "invariants": ["TypeOK", "LocalOnlyBarrier"],
         "properties": []
       },
       "negative": {
         "file": "formal/LocalOnlyBarrier.tla",
-        "action": "SendCloud",
-        "original": "/\\ visibility \\in CloudOk",
+        "action": "SendCloudAudio",
+        "original": "/\\ audioPolicy = \"CloudAllowed\"",
         "replacement": "/\\ TRUE",
-        "defect": "LocalOnly data can reach a cloud worker.",
+        "defect": "LocalOnly audio reaches a cloud worker.",
         "expect": {
           "kind": "invariant",
           "name": "LocalOnlyBarrier"
         }
       },
       "records": ["formal/bootstrap.md"],
-      "covers": ["packages/core/src/index.ts", "formal/LocalOnlyBarrier.tla"],
+      "covers": [
+        "packages/core/src/index.ts",
+        "packages/core/src/policy/index.ts",
+        "formal/LocalOnlyBarrier.tla"
+      ],
       "text": ["formal/bootstrap.md"]
     }
   ],

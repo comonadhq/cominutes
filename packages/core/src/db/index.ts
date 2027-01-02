@@ -2,6 +2,7 @@ export {
   VAULT_SCHEMA_STATEMENTS,
   type SqlAdapter,
   type SqlError,
+  type SqlExecutor,
   type SqlParam,
   type SqlRow,
 } from "./schema";
@@ -15,6 +16,7 @@ export {
   type TrackRole,
   type TranscriptSearchHit,
   type TranscriptSegmentInput,
+  type UpdateRecordingPolicyInput,
   type VaultRepository,
   type VaultRepositoryError,
 } from "./repository";

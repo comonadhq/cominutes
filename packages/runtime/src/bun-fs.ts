@@ -1,12 +1,14 @@
 import {
   access,
+  lstat,
   mkdir,
   open,
   readFile,
+  realpath,
   rename,
   unlink,
 } from "node:fs/promises";
-import { dirname, relative, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import {
   err,
   ok,
@@ -15,21 +17,80 @@ import {
   type Result,
 } from "@cominutes/core";
 
-function resolveInsideRoot(
+function isWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return (
+    rel !== "" &&
+    rel !== "." &&
+    !rel.startsWith(`..${sep}`) &&
+    rel !== ".." &&
+    resolve(rel) !== rel
+  );
+}
+
+async function resolveSafePath(
   rootDir: string,
   relativePath: string,
-): Result<string, BlobIoError> {
+): Promise<Result<string, BlobIoError>> {
   const rootAbs = resolve(rootDir);
   const targetAbs = resolve(rootAbs, relativePath);
-  const rel = relative(rootAbs, targetAbs);
-  if (rel === "" || rel.startsWith("..") || resolve(rel) === rel) {
+  if (!isWithin(rootAbs, targetAbs)) {
     return err({
       kind: "io-error",
       path: relativePath,
       message: "Path escapes vault root",
     });
   }
-  return ok(targetAbs);
+
+  let realRoot: string;
+  try {
+    realRoot = await realpath(rootAbs);
+  } catch {
+    realRoot = rootAbs;
+  }
+
+  let cursor = targetAbs;
+  const trailingSegments: string[] = [];
+  while (cursor !== rootAbs) {
+    try {
+      const stat = await lstat(cursor);
+      if (stat.isSymbolicLink()) {
+        return err({
+          kind: "io-error",
+          path: relativePath,
+          message: "Symlink traversal inside vault root is forbidden",
+        });
+      }
+      const realCursor = await realpath(cursor);
+      if (realCursor !== realRoot && !isWithin(realRoot, realCursor)) {
+        return err({
+          kind: "io-error",
+          path: relativePath,
+          message: "Resolved path escapes vault root",
+        });
+      }
+      return ok(resolve(realCursor, ...trailingSegments.reverse()));
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) break;
+      trailingSegments.push(cursor.slice(parent.length + 1));
+      cursor = parent;
+    }
+  }
+  return ok(resolve(realRoot, ...trailingSegments.reverse()));
+}
+
+async function syncDirectory(dirPath: string): Promise<void> {
+  try {
+    const dirHandle = await open(dirPath, "r");
+    try {
+      await dirHandle.sync();
+    } finally {
+      await dirHandle.close();
+    }
+  } catch {
+    // Directory fsync is unsupported on some platforms
+  }
 }
 
 function errorMessage(cause: unknown): string {
@@ -43,19 +104,33 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
       chunks: readonly Uint8Array[],
     ): Promise<Result<string, BlobIoError>> {
       const tempRel = `.tmp/${tempName}`;
-      const absRes = resolveInsideRoot(rootDir, tempRel);
+      const absRes = await resolveSafePath(rootDir, tempRel);
       if (!absRes.ok) return absRes;
       try {
-        await mkdir(dirname(absRes.value), { recursive: true });
-        const handle = await open(absRes.value, "w");
+        await mkdir(dirname(absRes.value), { recursive: true, mode: 0o700 });
+        const handle = await open(absRes.value, "wx", 0o600);
         try {
           for (const chunk of chunks) {
-            await handle.write(chunk);
+            let offset = 0;
+            while (offset < chunk.byteLength) {
+              const { bytesWritten } = await handle.write(
+                chunk,
+                offset,
+                chunk.byteLength - offset,
+              );
+              if (bytesWritten <= 0) {
+                throw new Error("Short write to temporary blob file");
+              }
+              offset += bytesWritten;
+            }
           }
           await handle.sync();
-        } finally {
+        } catch (writeErr) {
           await handle.close();
+          await unlink(absRes.value).catch(() => undefined);
+          throw writeErr;
         }
+        await handle.close();
         return ok(tempRel);
       } catch (cause) {
         return err({
@@ -70,13 +145,15 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
       from: string,
       to: string,
     ): Promise<Result<void, BlobIoError>> {
-      const fromAbs = resolveInsideRoot(rootDir, from);
+      const fromAbs = await resolveSafePath(rootDir, from);
       if (!fromAbs.ok) return fromAbs;
-      const toAbs = resolveInsideRoot(rootDir, to);
+      const toAbs = await resolveSafePath(rootDir, to);
       if (!toAbs.ok) return toAbs;
       try {
-        await mkdir(dirname(toAbs.value), { recursive: true });
+        const destDir = dirname(toAbs.value);
+        await mkdir(destDir, { recursive: true, mode: 0o700 });
         await rename(fromAbs.value, toAbs.value);
+        await syncDirectory(destDir);
         return ok(undefined);
       } catch (cause) {
         return err({
@@ -90,7 +167,7 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
     async readFile(
       relativePath: string,
     ): Promise<Result<Uint8Array, BlobIoError>> {
-      const absRes = resolveInsideRoot(rootDir, relativePath);
+      const absRes = await resolveSafePath(rootDir, relativePath);
       if (!absRes.ok) return absRes;
       try {
         const buffer = await readFile(absRes.value);
@@ -112,7 +189,7 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
     },
 
     async exists(relativePath: string): Promise<Result<boolean, BlobIoError>> {
-      const absRes = resolveInsideRoot(rootDir, relativePath);
+      const absRes = await resolveSafePath(rootDir, relativePath);
       if (!absRes.ok) return absRes;
       try {
         await access(absRes.value);
@@ -123,7 +200,7 @@ export function createBunBlobFsAdapter(rootDir: string): BlobFsAdapter {
     },
 
     async remove(relativePath: string): Promise<Result<void, BlobIoError>> {
-      const absRes = resolveInsideRoot(rootDir, relativePath);
+      const absRes = await resolveSafePath(rootDir, relativePath);
       if (!absRes.ok) return absRes;
       try {
         await unlink(absRes.value);

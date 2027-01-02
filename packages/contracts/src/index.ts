@@ -270,6 +270,7 @@ export function parseWireRecordingPolicy(
 
 const MAX_SEARCH_LIMIT = 100;
 const DEFAULT_SEARCH_LIMIT = 20;
+const SEARCH_TOKEN_RE = /[\p{L}\p{N}\p{M}]+/u;
 
 export function parseSearchQuery(
   input: unknown,
@@ -295,14 +296,14 @@ export function parseSearchQuery(
       },
     };
   }
-  const normalized = rawText.trim().replaceAll(/\s+/g, " ");
-  if (normalized.length === 0) {
+  const normalized = rawText.normalize("NFC").trim().replaceAll(/\s+/g, " ");
+  if (normalized.length === 0 || !SEARCH_TOKEN_RE.test(normalized)) {
     return {
       ok: false,
       error: {
         code: "invalid_input",
         field: "text",
-        message: "Search text must not be empty",
+        message: "Search text must contain searchable terms",
       },
     };
   }
