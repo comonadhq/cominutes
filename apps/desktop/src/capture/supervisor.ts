@@ -352,11 +352,15 @@ export function createDesktopCaptureSupervisor(
       }
 
       const sessionId = input.sessionId.trim();
-      if (!SAFE_SESSION_ID_RE.test(sessionId)) {
+      if (
+        !SAFE_SESSION_ID_RE.test(sessionId) ||
+        sessionId === "." ||
+        sessionId === ".."
+      ) {
         return err({
           kind: "invalid-input",
           message:
-            "sessionId must be 1-128 alphanumeric, dot, underscore, or dash characters",
+            "sessionId must be 1-128 alphanumeric, dot, underscore, or dash characters and must not be '.' or '..'",
         });
       }
       const title = input.title.trim();

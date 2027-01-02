@@ -2111,6 +2111,63 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("rejects dot-segment sessionIds '.' and '..' with invalid-input before touching the filesystem", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-dot-id-"));
+    const stagingDir = join(workDir, "uncreated-staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    try {
+      const innerRunner = createSyntheticTestCaptureRunner(() => 7_000);
+      let startCalls = 0;
+      const countingRunner: CaptureProcessRunner = {
+        async start(req) {
+          startCalls += 1;
+          return innerRunner.start(req);
+        },
+        async recover(sessionDir) {
+          return innerRunner.recover(sessionDir);
+        },
+      };
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: countingRunner,
+        nowMs: () => 7_000,
+      });
+
+      for (const candidate of [".", "..", " . ", " .. "]) {
+        const res = await supervisor.startRecording({
+          sessionId: candidate,
+          title: "Dot Segment Rejection",
+          flushIntervalMs: 100,
+        });
+        expect(res.ok).toBe(false);
+        if (!res.ok) {
+          expect(res.error.kind).toBe("invalid-input");
+        }
+      }
+
+      expect(startCalls).toBe(0);
+      expect(supervisor.getState()).toEqual({ status: "Idle" });
+      expect(existsSync(stagingDir)).toBe(false);
+
+      const validDotted = await supervisor.startRecording({
+        sessionId: "sess.v1",
+        title: "Valid Dotted Session",
+        flushIntervalMs: 100,
+      });
+      expect(validDotted.ok).toBe(true);
+      const sealed = await supervisor.stopRecording();
+      expect(sealed.ok).toBe(true);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 
