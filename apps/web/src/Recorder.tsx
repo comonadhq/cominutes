@@ -1,5 +1,11 @@
 import { DesignTokens, formatAudioOffsetMs } from "@cominutes/ui";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 import { Icon } from "./Icon";
 
 const tools = ["Pen", "Arrow", "Highlight", "Rectangle"] as const;
@@ -60,6 +66,20 @@ function point(e: PointerEvent<HTMLCanvasElement>) {
     y: ((e.clientY - box.top) * 540) / box.height,
   };
 }
+const center = { x: 50, y: 50 };
+function annotation(tool: Tool, target: Point): Stroke {
+  const x = (target.x * 960) / 100;
+  const y = (target.y * 540) / 100;
+  const rise = tool === "Rectangle" || tool === "Arrow" ? 36 : 0;
+  return {
+    tool,
+    points: [
+      { x: x - 72, y: y + rise },
+      { x: x + 72, y: y - rise },
+    ],
+  };
+}
+
 function Slide({
   strokes,
   draw,
@@ -68,6 +88,35 @@ function Slide({
   draw?: { tool: Tool; save: (s: Stroke) => void } | undefined;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const [target, aim] = useState(center);
+  const drawing = draw !== undefined;
+  useEffect(() => {
+    if (drawing) canvas.current?.focus();
+  }, [drawing]);
+  function drawWithKeys(e: KeyboardEvent<HTMLCanvasElement>) {
+    if (draw === undefined) return;
+    switch (e.key) {
+      case "ArrowLeft":
+        aim({ ...target, x: Math.max(10, target.x - 5) });
+        break;
+      case "ArrowRight":
+        aim({ ...target, x: Math.min(90, target.x + 5) });
+        break;
+      case "ArrowUp":
+        aim({ ...target, y: Math.max(10, target.y - 5) });
+        break;
+      case "ArrowDown":
+        aim({ ...target, y: Math.min(90, target.y + 5) });
+        break;
+      case "Enter":
+      case " ":
+        if (e.repeat === false) draw.save(annotation(draw.tool, target));
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  }
   const [draft, preview] = useState<Stroke | null>(null);
   useEffect(() => {
     const ctx = canvas.current?.getContext("2d");
@@ -135,7 +184,15 @@ function Slide({
           width="960"
           height="540"
           ref={canvas}
-          aria-label="Draw over the slide"
+          tabIndex={draw ? 0 : undefined}
+          role={draw ? "application" : "img"}
+          aria-label={
+            draw
+              ? "Draw over the slide with " + draw.tool
+              : "Annotations: " + strokes.map((s) => s.tool).join(", ")
+          }
+          aria-describedby={draw ? "drawing-keys" : undefined}
+          onKeyDown={drawWithKeys}
           onPointerDown={(e) => {
             if (draw && e.isPrimary) {
               e.currentTarget.setPointerCapture(e.pointerId);
@@ -154,6 +211,18 @@ function Slide({
             }
           }}
         />
+      )}
+      {draw && (
+        <>
+          <span
+            className="reticle"
+            aria-hidden="true"
+            style={{ left: target.x + "%", top: target.y + "%" }}
+          />
+          <span className="sr-only" role="status">
+            {target.x}% across, {target.y}% down. Annotations: {strokes.length}
+          </span>
+        </>
       )}
     </div>
   );
@@ -181,15 +250,16 @@ export function Recorder() {
     open("idle");
   }
   const drawing = panel === "draw";
+  function addStroke(stroke: Stroke) {
+    edit((items) => [...items, stroke]);
+  }
   return (
     <div className="recorder card">
       <div className="stage">
         <div className="relative">
           <Slide
             strokes={strokes}
-            draw={
-              drawing ? { tool, save: (s) => edit([...strokes, s]) } : undefined
-            }
+            draw={drawing ? { tool, save: addStroke } : undefined}
           />
           <div className={drawing ? "hud parked" : "hud"}>
             <time>
@@ -256,6 +326,9 @@ export function Recorder() {
                 {t}
               </button>
             ))}
+            <button onClick={() => addStroke(annotation(tool, center))}>
+              Add sample annotation
+            </button>
             <button
               disabled={!strokes.length}
               onClick={() => edit(strokes.slice(0, -1))}
@@ -274,6 +347,10 @@ export function Recorder() {
             >
               Save to Transcript
             </button>
+            <p id="drawing-keys" className="hint w-full">
+              On the slide, move with the arrow keys. Press Enter or Space to
+              draw with the selected tool.
+            </p>
           </div>
         ) : panel === "bookmark" ? (
           <div className="controls">

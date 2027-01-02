@@ -636,6 +636,23 @@ mark {
   touch-action: none;
   cursor: crosshair;
 }
+.stage canvas:focus-visible {
+  outline-offset: -3px;
+}
+.reticle {
+  display: none;
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  border: 2px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px #101017;
+}
+canvas:focus-visible + .reticle {
+  display: block;
+}
 .hud {
   position: absolute;
   bottom: 4%;
