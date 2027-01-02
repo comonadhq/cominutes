@@ -1,14 +1,16 @@
 import {
   access,
+  link,
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   realpath,
   rename,
   unlink,
 } from "node:fs/promises";
-import { dirname, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   err,
   ok,
@@ -16,6 +18,7 @@ import {
   type BlobIoError,
   type Result,
 } from "@cominutes/core";
+import { canonicalScopePath } from "./scope-path";
 
 const UNSUPPORTED_DIR_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
 
@@ -113,10 +116,10 @@ export function createBunBlobFsAdapter(
   rootDir: string,
   options?: BunBlobFsOptions,
 ): BlobFsAdapter {
+  const normalizedRoot = resolve(rootDir);
   const syncDir = options?.syncDir ?? defaultSyncDirectory;
   const openFile = options?.openFile ?? open;
   const unlinkFile = options?.unlinkFile ?? unlink;
-  const lockScopeKey = resolve(rootDir);
 
   async function syncDirChecked(
     dirPath: string,
@@ -139,14 +142,16 @@ export function createBunBlobFsAdapter(
   }
 
   return {
-    lockScopeKey,
+    get lockScopeKey(): string {
+      return canonicalScopePath(normalizedRoot);
+    },
 
     async writeTemp(
       tempName: string,
       chunks: readonly Uint8Array[],
     ): Promise<Result<string, BlobIoError>> {
       const tempRel = `.tmp/${tempName}`;
-      const absRes = await resolveSafePath(rootDir, tempRel);
+      const absRes = await resolveSafePath(normalizedRoot, tempRel);
       if (!absRes.ok) return absRes;
       try {
         await mkdir(dirname(absRes.value), { recursive: true, mode: 0o700 });
@@ -214,9 +219,9 @@ export function createBunBlobFsAdapter(
       from: string,
       to: string,
     ): Promise<Result<void, BlobIoError>> {
-      const fromAbs = await resolveSafePath(rootDir, from);
+      const fromAbs = await resolveSafePath(normalizedRoot, from);
       if (!fromAbs.ok) return fromAbs;
-      const toAbs = await resolveSafePath(rootDir, to);
+      const toAbs = await resolveSafePath(normalizedRoot, to);
       if (!toAbs.ok) return toAbs;
       try {
         const destDir = dirname(toAbs.value);
@@ -232,10 +237,59 @@ export function createBunBlobFsAdapter(
       }
     },
 
+    async promoteExclusive(
+      from: string,
+      to: string,
+    ): Promise<Result<void, BlobIoError>> {
+      const fromAbs = await resolveSafePath(normalizedRoot, from);
+      if (!fromAbs.ok) return fromAbs;
+      const toAbs = await resolveSafePath(normalizedRoot, to);
+      if (!toAbs.ok) return toAbs;
+      try {
+        const destDir = dirname(toAbs.value);
+        await mkdir(destDir, { recursive: true, mode: 0o700 });
+        await link(fromAbs.value, toAbs.value);
+        const synced = await syncDirChecked(destDir, to);
+        if (!synced.ok) {
+          try {
+            await unlinkFile(toAbs.value);
+          } catch (unlinkErr) {
+            if (errorCode(unlinkErr) !== "ENOENT") {
+              const primaryMessage =
+                synced.error.kind === "io-error"
+                  ? synced.error.message
+                  : synced.error.kind;
+              return err({
+                kind: "io-error",
+                path: to,
+                message: `${primaryMessage}; cleanup failed: ${errorMessage(unlinkErr)}`,
+              });
+            }
+          }
+          return synced;
+        }
+        try {
+          await unlinkFile(fromAbs.value);
+        } catch {
+          return ok(undefined);
+        }
+        return ok(undefined);
+      } catch (cause) {
+        if (errorCode(cause) === "EEXIST") {
+          return err({ kind: "already-exists", path: to });
+        }
+        return err({
+          kind: "io-error",
+          path: to,
+          message: errorMessage(cause),
+        });
+      }
+    },
+
     async syncParentDir(
       relativePath: string,
     ): Promise<Result<void, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       return syncDirChecked(dirname(absRes.value), relativePath);
     },
@@ -243,7 +297,7 @@ export function createBunBlobFsAdapter(
     async readFile(
       relativePath: string,
     ): Promise<Result<Uint8Array, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       try {
         const buffer = await readFile(absRes.value);
@@ -261,7 +315,7 @@ export function createBunBlobFsAdapter(
     },
 
     async exists(relativePath: string): Promise<Result<boolean, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       try {
         await access(absRes.value);
@@ -272,7 +326,7 @@ export function createBunBlobFsAdapter(
     },
 
     async remove(relativePath: string): Promise<Result<void, BlobIoError>> {
-      const absRes = await resolveSafePath(rootDir, relativePath);
+      const absRes = await resolveSafePath(normalizedRoot, relativePath);
       if (!absRes.ok) return absRes;
       try {
         await unlinkFile(absRes.value);
@@ -287,6 +341,36 @@ export function createBunBlobFsAdapter(
           message: errorMessage(cause),
         });
       }
+    },
+
+    async hasAnyFiles(prefix: string): Promise<Result<boolean, BlobIoError>> {
+      const absRes = await resolveSafePath(normalizedRoot, prefix);
+      if (!absRes.ok) return absRes;
+      const dirs: string[] = [absRes.value];
+      while (dirs.length > 0) {
+        const current = dirs.pop();
+        if (current === undefined) break;
+        try {
+          const entries = await readdir(current, { withFileTypes: true });
+          for (const entry of entries) {
+            if (entry.isDirectory()) {
+              dirs.push(join(current, entry.name));
+            } else {
+              return ok(true);
+            }
+          }
+        } catch (cause) {
+          if (errorCode(cause) === "ENOENT") {
+            continue;
+          }
+          return err({
+            kind: "io-error",
+            path: prefix,
+            message: errorMessage(cause),
+          });
+        }
+      }
+      return ok(false);
     },
   };
 }

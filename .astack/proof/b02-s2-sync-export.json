@@ -1,0 +1,266 @@
+{
+  "version": 1,
+  "change": "b02-s2-sync-export",
+  "base": "2826c240b40c504c79f3cb96b0de75ef7eb82493",
+  "scope": [
+    { "path": "packages/core/src/sync/**", "obligation": "SYNC-1" },
+    { "path": "packages/core/tests/sync.test.ts", "obligation": "SYNC-1" },
+    { "path": "packages/core/src/export/**", "obligation": "EXPORT-1" },
+    { "path": "packages/core/tests/export.test.ts", "obligation": "EXPORT-1" },
+    {
+      "path": "packages/runtime/tests/export-restore.test.ts",
+      "obligation": "EXPORT-1"
+    },
+    { "path": "**", "obligation": "BLOBS-1" }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/core/src/sync/log.ts",
+      "symbol": "SyncLogState"
+    },
+    "terms": [
+      "HLC",
+      "OpId",
+      "BlobId",
+      "LocalOnly",
+      "InferencePolicy",
+      "McpVisibility",
+      "Vault Hub"
+    ],
+    "invariants": [
+      {
+        "name": "Vault handover and offline archive restore require verified SHA-256 blobs with hostedServicesEnabled set to false",
+        "modelRef": "HandoverRequiresVerified"
+      },
+      {
+        "name": "Causal CRDT sync log convergence preserves single-hub authority across shuffled, duplicated and out-of-order deliveries",
+        "modelRef": "SingleHub"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-storage-sync-and-hub-topology.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": ["SYNC-1", "EXPORT-1", "BLOBS-1", "POLICY-1", "BOUNDARIES-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "SyncLogState",
+        "link": {
+          "path": "packages/core/src/sync/log.ts",
+          "symbol": "SyncLogState"
+        }
+      },
+      {
+        "name": "MaterializedVaultState",
+        "link": {
+          "path": "packages/core/src/sync/log.ts",
+          "symbol": "MaterializedVaultState"
+        }
+      },
+      {
+        "name": "SyncOp",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "SyncOp"
+        }
+      },
+      {
+        "name": "SyncOpJson",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "serializeSyncOp"
+        }
+      },
+      {
+        "name": "SyncOpResult",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "parseSyncOpJson"
+        }
+      },
+      {
+        "name": "VaultArchive",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "VaultArchive"
+        }
+      },
+      {
+        "name": "VaultArchiveJson",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "serializeVaultArchive"
+        }
+      },
+      {
+        "name": "VaultArchiveResult",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "parseVaultArchive"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "materializeVaultState",
+        "from": "SyncLogState",
+        "to": "MaterializedVaultState",
+        "link": {
+          "path": "packages/core/src/sync/log.ts",
+          "symbol": "materializeVaultState"
+        },
+        "effects": []
+      },
+      {
+        "name": "serializeSyncOp",
+        "from": "SyncOp",
+        "to": "SyncOpJson",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "serializeSyncOp"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseSyncOpJson",
+        "from": "SyncOpJson",
+        "to": "SyncOpResult",
+        "link": {
+          "path": "packages/core/src/sync/op.ts",
+          "symbol": "parseSyncOpJson"
+        },
+        "effects": []
+      },
+      {
+        "name": "serializeVaultArchive",
+        "from": "VaultArchive",
+        "to": "VaultArchiveJson",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "serializeVaultArchive"
+        },
+        "effects": []
+      },
+      {
+        "name": "parseVaultArchive",
+        "from": "VaultArchiveJson",
+        "to": "VaultArchiveResult",
+        "link": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "parseVaultArchive"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["parseSyncOpJson", "serializeSyncOp"],
+        "op": "o"
+      },
+      {
+        "arrows": ["parseVaultArchive", "serializeVaultArchive"],
+        "op": "o"
+      }
+    ],
+    "equality": "structural equality of MaterializedVaultState across 60 shuffled, duplicated and chunked permutations in packages/core/tests/sync.test.ts, plus canonical archive JSON round-trip and re-export equality in packages/core/tests/export.test.ts and packages/runtime/tests/export-restore.test.ts",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:sync-convergence"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:sync-convergence"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:vault-export-restore"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "SQLite sync_ops storage, external-content FTS5 rebuilds and filesystem atomic promotion behind pure CRDT and archive boundaries",
+    "callersKnow": [
+      "SyncLogSemilattice satisfies associativity, commutativity and idempotence with deterministic HLC and OpId tie-breaking",
+      "Full vault export and restore preserves verified blobs, policies, policyVersion, search index, devices and sync log identically with hostedServicesEnabled false",
+      "Tampered archive blobs quarantine physically and fail restore without polluting SQLite or canonical blob storage"
+    ],
+    "deletionTest": "every sync peer and export target would diverge on concurrent edits, out-of-order delivery or partial restore failures",
+    "alternatives": [
+      {
+        "name": "mutable last-write table snapshot without causal op log",
+        "rejectedBecause": "offline concurrent edits and tag adds or deletes would silently overwrite or lose history on merge"
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "restoreVault"
+        },
+        "modelAction": "Verify"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/export/archive.ts",
+          "symbol": "exportVault"
+        },
+        "modelAction": "Handover"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/index.ts",
+          "symbol": "designateHub"
+        },
+        "modelAction": "Activate"
+      }
+    ],
+    "omitted": [
+      "network transport, peer discovery and live hub handover election, scheduled in B03"
+    ]
+  },
+  "model": {
+    "module": "formal/HubHandover.tla",
+    "config": "formal/HubHandover.cfg",
+    "dependencies": [],
+    "bounds": ["Two devices", "One hubs set"],
+    "fairness": [],
+    "invariants": ["TypeOK", "SingleHub", "HandoverRequiresVerified"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/HubHandover.tla",
+    "action": "Handover",
+    "original": "/\\ to \\in verified",
+    "replacement": "/\\ TRUE",
+    "defect": "Handover completes before the target device holds verified blobs",
+    "expect": {
+      "kind": "invariant",
+      "name": "HandoverRequiresVerified"
+    }
+  },
+  "limits": [
+    "HubHandover models abstract verified-state transfer before handover; multi-device live network replication and lease fencing land in B03 and B05",
+    "Archive restore atomicity covers SQLite transactions plus exclusive hard-link promotion and rollback cleanup; cross-process SIGKILL crash tests land in B04"
+  ]
+}

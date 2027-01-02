@@ -1,11 +1,17 @@
 {
   "version": 1,
-  "specs": ["docs/bootstrap-spec.md", "docs/b02-s1-spec.md"],
+  "specs": [
+    "docs/bootstrap-spec.md",
+    "docs/b02-s1-spec.md",
+    "docs/b02-s2-spec.md"
+  ],
   "tests": [
     "tooling/boundaries.test.ts",
     "packages/core/tests/invariants.test.ts",
     "packages/core/tests/policy.test.ts",
     "packages/core/tests/blobs.test.ts",
+    "packages/core/tests/sync.test.ts",
+    "packages/core/tests/export.test.ts",
     "apps/desktop/tests/security.test.ts",
     "apps/desktop/tests/bundle.test.ts",
     "tooling/release-workflow.test.ts",
@@ -39,6 +45,14 @@
     {
       "criterion": "UI-BOUNDARIES-1",
       "controls": ["ui-boundaries"]
+    },
+    {
+      "criterion": "SYNC-1",
+      "controls": ["sync-convergence"]
+    },
+    {
+      "criterion": "EXPORT-1",
+      "controls": ["vault-export-restore"]
     }
   ],
   "exemptions": [

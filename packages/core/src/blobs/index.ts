@@ -24,11 +24,14 @@ export {
   type BlobStore,
   type BlobStoreDeps,
   type BlobStoreError,
+  type ExclusiveBlobStore,
+  type ExclusiveRestoreHandle,
   type PutBlobInput,
 } from "./store";
 export {
   MAX_WAVEFORM_BUCKETS,
   computeWaveformPeaks,
+  decodeWaveformPeaks,
   parseWaveformPeaks,
   serializeWaveformPeaks,
   type WaveformError,

@@ -17,6 +17,12 @@ export function computeWaveformPeaks(
   samples: Float32Array | readonly number[],
   bucketCount: number,
 ): Result<WaveformPeaks, WaveformError> {
+  if (!(samples instanceof Float32Array) && !Array.isArray(samples)) {
+    return err({
+      kind: "invalid-waveform",
+      message: "Audio samples must be a Float32Array or Array",
+    });
+  }
   if (samples.length === 0) {
     return err({
       kind: "invalid-waveform",
@@ -60,24 +66,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function parseWaveformPeaks(
-  raw: string,
+export function decodeWaveformPeaks(
+  input: unknown,
 ): Result<WaveformPeaks, WaveformError> {
-  let decoded: unknown;
-  try {
-    decoded = JSON.parse(raw);
-  } catch {
-    return err({ kind: "invalid-waveform", message: "Invalid waveform JSON" });
-  }
-  if (!isRecord(decoded) || decoded["version"] !== 1) {
+  if (
+    !isRecord(input) ||
+    !Object.hasOwn(input, "version") ||
+    input["version"] !== 1
+  ) {
     return err({
       kind: "invalid-waveform",
       message: "Waveform version must be 1",
     });
   }
-  const rawPeaks = decoded["peaks"];
+  const rawPeaks = Object.hasOwn(input, "peaks") ? input["peaks"] : undefined;
   if (
     !Array.isArray(rawPeaks) ||
+    Object.getPrototypeOf(rawPeaks) !== Array.prototype ||
     rawPeaks.length === 0 ||
     rawPeaks.length > MAX_WAVEFORM_BUCKETS
   ) {
@@ -87,7 +92,14 @@ export function parseWaveformPeaks(
     });
   }
   const peaks: number[] = [];
-  for (const item of rawPeaks) {
+  for (let i = 0; i < rawPeaks.length; i++) {
+    if (!Object.hasOwn(rawPeaks, i)) {
+      return err({
+        kind: "invalid-waveform",
+        message: "Waveform peaks array must not be sparse",
+      });
+    }
+    const item: unknown = rawPeaks[i];
     if (
       typeof item !== "number" ||
       !Number.isInteger(item) ||
@@ -101,7 +113,9 @@ export function parseWaveformPeaks(
     }
     peaks.push(item);
   }
-  const rawCount = decoded["bucketCount"];
+  const rawCount = Object.hasOwn(input, "bucketCount")
+    ? input["bucketCount"]
+    : undefined;
   if (rawCount !== peaks.length) {
     return err({
       kind: "invalid-waveform",
@@ -109,4 +123,16 @@ export function parseWaveformPeaks(
     });
   }
   return ok({ version: 1, bucketCount: peaks.length, peaks });
+}
+
+export function parseWaveformPeaks(
+  raw: string,
+): Result<WaveformPeaks, WaveformError> {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    return err({ kind: "invalid-waveform", message: "Invalid waveform JSON" });
+  }
+  return decodeWaveformPeaks(decoded);
 }

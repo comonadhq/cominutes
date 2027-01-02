@@ -1,5 +1,53 @@
 import type { Result } from "../result";
 
+export const TRACK_ROLES = [
+  "local_mic",
+  "system_audio",
+  "plaud_mixed",
+] as const;
+
+export type TrackRole = (typeof TRACK_ROLES)[number];
+
+export const RECORDING_SOURCES = [
+  "desktop_macos",
+  "desktop_windows",
+  "desktop_linux",
+  "mobile_ios",
+  "mobile_android",
+  "plaud_note",
+  "import",
+] as const;
+
+export type RecordingSource = (typeof RECORDING_SOURCES)[number];
+
+export function parseTrackRole(value: unknown): TrackRole | undefined {
+  switch (value) {
+    case "local_mic":
+    case "system_audio":
+    case "plaud_mixed":
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+export function parseRecordingSource(
+  value: unknown,
+): RecordingSource | undefined {
+  switch (value) {
+    case "desktop_macos":
+    case "desktop_windows":
+    case "desktop_linux":
+    case "mobile_ios":
+    case "mobile_android":
+    case "plaud_note":
+    case "import":
+      return value;
+    default:
+      return undefined;
+  }
+}
+
 export type SqlParam = string | number | null | Uint8Array;
 
 export type SqlRow = Readonly<Record<string, unknown>>;
@@ -26,6 +74,7 @@ export type SqlExecutor = {
 };
 
 export type SqlAdapter = SqlExecutor & {
+  readonly lockScopeKey?: string;
   readonly transaction: <A, E>(
     fn: (tx: SqlExecutor) => Promise<Result<A, E>>,
   ) => Promise<Result<A, E | SqlError>>;
@@ -41,12 +90,14 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     blob_id TEXT PRIMARY KEY NOT NULL CHECK(length(blob_id) = 64),
     status TEXT NOT NULL CHECK(status IN ('Verified', 'Referenced', 'Quarantined')),
     byte_length INTEGER NOT NULL CHECK(
-      (status = 'Quarantined' AND byte_length >= 0) OR
-      (status != 'Quarantined' AND byte_length > 0)
+      typeof(byte_length) = 'integer' AND byte_length <= 9007199254740991 AND (
+        (status = 'Quarantined' AND byte_length >= 0) OR
+        (status != 'Quarantined' AND byte_length > 0)
+      )
     ),
     relative_path TEXT NOT NULL,
     format TEXT NOT NULL DEFAULT 'ogg_opus_48k' CHECK(format = 'ogg_opus_48k'),
-    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
+    created_at_ms INTEGER NOT NULL CHECK(typeof(created_at_ms) = 'integer' AND created_at_ms >= 0 AND created_at_ms <= 9007199254740991)
   );`,
   `CREATE TABLE IF NOT EXISTS recordings (
     recording_id TEXT PRIMARY KEY NOT NULL CHECK(length(recording_id) > 0),
@@ -71,10 +122,10 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
         'CloudMirrorEncrypted',
         'CloudMirrorPlaintext'
       )),
-    policy_version INTEGER NOT NULL DEFAULT 1 CHECK(policy_version >= 1),
-    duration_ms INTEGER NOT NULL CHECK(duration_ms >= 0),
-    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
-    updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms)
+    policy_version INTEGER NOT NULL DEFAULT 1 CHECK(typeof(policy_version) = 'integer' AND policy_version >= 1 AND policy_version <= 9007199254740991),
+    duration_ms INTEGER NOT NULL CHECK(typeof(duration_ms) = 'integer' AND duration_ms >= 0 AND duration_ms <= 9007199254740991),
+    created_at_ms INTEGER NOT NULL CHECK(typeof(created_at_ms) = 'integer' AND created_at_ms >= 0 AND created_at_ms <= 9007199254740991),
+    updated_at_ms INTEGER NOT NULL CHECK(typeof(updated_at_ms) = 'integer' AND updated_at_ms >= created_at_ms AND updated_at_ms <= 9007199254740991)
   );`,
   `CREATE TABLE IF NOT EXISTS recording_tracks (
     recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
@@ -133,22 +184,22 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     END;`,
   `CREATE TABLE IF NOT EXISTS blob_quarantine_events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    expected_blob_id TEXT,
-    actual_blob_id TEXT NOT NULL CHECK(length(actual_blob_id) = 64),
-    quarantine_path TEXT NOT NULL,
+    expected_blob_id TEXT CHECK(expected_blob_id IS NULL OR (typeof(expected_blob_id) = 'text' AND length(expected_blob_id) = 64)),
+    actual_blob_id TEXT NOT NULL CHECK(typeof(actual_blob_id) = 'text' AND length(actual_blob_id) = 64),
+    quarantine_path TEXT NOT NULL CHECK(typeof(quarantine_path) = 'text' AND length(quarantine_path) > 0),
     reason TEXT NOT NULL CHECK(reason IN ('digest-mismatch', 'corrupt-chunk', 'empty-payload')),
-    byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
-    recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms >= 0)
+    byte_length INTEGER NOT NULL CHECK(typeof(byte_length) = 'integer' AND byte_length >= 0 AND byte_length <= 9007199254740991),
+    recorded_at_ms INTEGER NOT NULL CHECK(typeof(recorded_at_ms) = 'integer' AND recorded_at_ms >= 0 AND recorded_at_ms <= 9007199254740991)
   );`,
   `CREATE TABLE IF NOT EXISTS transcript_segments (
     segment_id TEXT PRIMARY KEY NOT NULL CHECK(length(segment_id) > 0),
     recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
     track_role TEXT NOT NULL CHECK(track_role IN ('local_mic', 'system_audio', 'plaud_mixed')),
     speaker_label TEXT,
-    start_ms INTEGER NOT NULL CHECK(start_ms >= 0),
-    end_ms INTEGER NOT NULL CHECK(end_ms >= start_ms),
+    start_ms INTEGER NOT NULL CHECK(typeof(start_ms) = 'integer' AND start_ms >= 0 AND start_ms <= 9007199254740991),
+    end_ms INTEGER NOT NULL CHECK(typeof(end_ms) = 'integer' AND end_ms >= start_ms AND end_ms <= 9007199254740991),
     text TEXT NOT NULL,
-    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1)
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(typeof(revision) = 'integer' AND revision >= 1 AND revision <= 9007199254740991)
   );`,
   `CREATE INDEX IF NOT EXISTS idx_transcript_segments_recording
     ON transcript_segments(recording_id, start_ms);`,
@@ -188,13 +239,36 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     label TEXT NOT NULL CHECK(length(label) > 0),
     public_key_hex TEXT NOT NULL UNIQUE CHECK(length(public_key_hex) = 64),
     status TEXT NOT NULL CHECK(status IN ('Paired', 'Revoked')),
-    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+    created_at_ms INTEGER NOT NULL CHECK(typeof(created_at_ms) = 'integer' AND created_at_ms >= 0 AND created_at_ms <= 9007199254740991),
     revoked_at_ms INTEGER,
     revoked_reason TEXT,
     CHECK(
       (status = 'Paired' AND revoked_at_ms IS NULL AND revoked_reason IS NULL)
       OR
-      (status = 'Revoked' AND revoked_at_ms IS NOT NULL AND revoked_reason IS NOT NULL)
+      (status = 'Revoked' AND typeof(revoked_at_ms) = 'integer' AND revoked_at_ms >= 0 AND revoked_at_ms <= 9007199254740991 AND revoked_reason IS NOT NULL)
     )
   );`,
+  `CREATE TABLE IF NOT EXISTS sync_ops (
+    device_id TEXT NOT NULL CHECK(typeof(device_id) = 'text' AND length(device_id) = 36),
+    seq INTEGER NOT NULL CHECK(typeof(seq) = 'integer' AND seq >= 1 AND seq <= 9007199254740991),
+    op_id TEXT NOT NULL UNIQUE CHECK(typeof(op_id) = 'text' AND op_id = device_id || ':' || seq),
+    hlc_wall_ms INTEGER NOT NULL CHECK(typeof(hlc_wall_ms) = 'integer' AND hlc_wall_ms >= 0 AND hlc_wall_ms <= 9007199254740991),
+    hlc_counter INTEGER NOT NULL CHECK(typeof(hlc_counter) = 'integer' AND hlc_counter >= 0 AND hlc_counter <= 9007199254740991),
+    hlc_device_id TEXT NOT NULL CHECK(typeof(hlc_device_id) = 'text' AND hlc_device_id = device_id),
+    kind TEXT NOT NULL CHECK(kind IN (
+      'CreateRecording',
+      'SetRecordingTitle',
+      'SetRecordingPolicy',
+      'AddTag',
+      'RemoveTag',
+      'AttachTrack',
+      'DeleteRecording'
+    )),
+    recording_id TEXT NOT NULL CHECK(typeof(recording_id) = 'text' AND length(recording_id) > 0),
+    deps_json TEXT NOT NULL CHECK(typeof(deps_json) = 'text'),
+    op_json TEXT NOT NULL CHECK(typeof(op_json) = 'text'),
+    PRIMARY KEY (device_id, seq)
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc
+    ON sync_ops(hlc_wall_ms, hlc_counter, hlc_device_id, device_id, seq);`,
 ];

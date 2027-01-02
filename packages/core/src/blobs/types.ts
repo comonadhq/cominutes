@@ -223,6 +223,8 @@ export function transitionBlob(
 
 export type BlobIoError =
   | { readonly kind: "not-found"; readonly path: string }
+  | { readonly kind: "already-exists"; readonly path: string }
+  | { readonly kind: "unsupported"; readonly operation: string }
   | {
       readonly kind: "io-error";
       readonly path: string;
@@ -239,6 +241,10 @@ export type BlobFsAdapter = {
     from: string,
     to: string,
   ) => Promise<Result<void, BlobIoError>>;
+  readonly promoteExclusive: (
+    from: string,
+    to: string,
+  ) => Promise<Result<void, BlobIoError>>;
   readonly syncParentDir?: (
     relativePath: string,
   ) => Promise<Result<void, BlobIoError>>;
@@ -249,6 +255,9 @@ export type BlobFsAdapter = {
     relativePath: string,
   ) => Promise<Result<boolean, BlobIoError>>;
   readonly remove: (relativePath: string) => Promise<Result<void, BlobIoError>>;
+  readonly hasAnyFiles: (
+    prefix: string,
+  ) => Promise<Result<boolean, BlobIoError>>;
 };
 
 export type CryptoHashAdapter = {

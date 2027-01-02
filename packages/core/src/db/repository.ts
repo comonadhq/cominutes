@@ -1,4 +1,5 @@
 import {
+  decodeWaveformPeaks,
   parseBlobId,
   parseWaveformPeaks,
   serializeWaveformPeaks,
@@ -6,6 +7,7 @@ import {
   type BlobQuarantined,
   type BlobVerified,
   type CryptoHashAdapter,
+  type QuarantineReason,
   type WaveformPeaks,
 } from "../blobs/index";
 import {
@@ -24,22 +26,48 @@ import {
 import { err, ok, type Result } from "../result";
 import { buildFts5Query, normalizeSearchText } from "../search/index";
 import {
+  canonicalizeOpIdSet,
+  parseSyncOp,
+  parseSyncOpJson,
+  serializeSyncOp,
+  splitOpId,
+  type OpId,
+  type SyncOp,
+} from "../sync/index";
+import {
   VAULT_SCHEMA_STATEMENTS,
+  parseRecordingSource,
+  parseTrackRole,
+  type RecordingSource,
   type SqlAdapter,
   type SqlError,
+  type SqlExecutor,
   type SqlRow,
+  type TrackRole,
 } from "./schema";
 
-export type TrackRole = "local_mic" | "system_audio" | "plaud_mixed";
+export type { RecordingSource, TrackRole };
 
-export type RecordingSource =
-  | "desktop_macos"
-  | "desktop_windows"
-  | "desktop_linux"
-  | "mobile_ios"
-  | "mobile_android"
-  | "plaud_note"
-  | "import";
+export type BlobStatus = "Verified" | "Referenced" | "Quarantined";
+
+export type BlobRecord = {
+  readonly blobId: BlobId;
+  readonly status: BlobStatus;
+  readonly byteLength: number;
+  readonly relativePath: string;
+  readonly format: "ogg_opus_48k";
+  readonly createdAtMs: number;
+};
+
+export type BlobQuarantineEventRecord = {
+  readonly eventId: number;
+  readonly expectedBlobId: BlobId | undefined;
+  readonly actualBlobId: BlobId;
+  readonly byteLength: number;
+  readonly quarantinePath: string;
+  readonly reason: QuarantineReason;
+  readonly recordedAtMs: number;
+};
 
 export type RecordingTrack = {
   readonly recordingId: string;
@@ -67,6 +95,7 @@ export type CreateRecordingInput = {
   readonly policy?: RecordingPolicy;
   readonly durationMs: number;
   readonly createdAtMs: number;
+  readonly updatedAtMs?: number;
 };
 
 export type UpdateRecordingPolicyInput = {
@@ -91,6 +120,17 @@ export type TranscriptSegmentInput = {
   readonly revision: number;
 };
 
+export type TranscriptSegmentRecord = {
+  readonly segmentId: string;
+  readonly recordingId: string;
+  readonly trackRole: TrackRole;
+  readonly speakerLabel: string | undefined;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly text: string;
+  readonly revision: number;
+};
+
 export type TranscriptSearchHit = {
   readonly recordingId: string;
   readonly segmentId: string;
@@ -99,6 +139,26 @@ export type TranscriptSearchHit = {
   readonly endMs: number;
   readonly snippet: string;
   readonly score: number;
+};
+
+export type VaultSnapshot = {
+  readonly blobs: readonly BlobRecord[];
+  readonly recordings: readonly RecordingRecord[];
+  readonly transcriptSegments: readonly TranscriptSegmentRecord[];
+  readonly devices: readonly DeviceRecord[];
+  readonly syncOps: readonly SyncOp[];
+  readonly ftsIndexRowCount: number;
+};
+
+export type RestoreVaultSnapshotInput = {
+  readonly blobs: readonly {
+    readonly blob: BlobVerified;
+    readonly createdAtMs: number;
+  }[];
+  readonly recordings: readonly RecordingRecord[];
+  readonly transcriptSegments: readonly TranscriptSegmentRecord[];
+  readonly devices: readonly DeviceRecord[];
+  readonly syncOps: readonly SyncOp[];
 };
 
 export type VaultRepositoryError =
@@ -112,9 +172,28 @@ export type VaultRepositoryError =
     }
   | { readonly kind: "quarantined-blob"; readonly blobId: BlobId }
   | { readonly kind: "corrupt-row"; readonly message: string }
-  | { readonly kind: "invalid-search-query" };
+  | { readonly kind: "invalid-search-query" }
+  | { readonly kind: "invalid-blob"; readonly message: string }
+  | { readonly kind: "invalid-device"; readonly message: string }
+  | { readonly kind: "invalid-recording"; readonly message: string }
+  | { readonly kind: "invalid-transcript-segment"; readonly message: string }
+  | { readonly kind: "sync-op-conflict"; readonly opId: OpId }
+  | { readonly kind: "invalid-sync-op"; readonly message: string }
+  | { readonly kind: "target-vault-not-empty" };
+
+export type RestoreTransactionError<E> =
+  | { readonly kind: "callback-error"; readonly error: E }
+  | { readonly kind: "sql-error"; readonly error: SqlError };
+
+export type VaultRestoreContext = {
+  readonly hasAnyLiveData: () => Promise<Result<boolean, VaultRepositoryError>>;
+  readonly writeSnapshot: (
+    input: RestoreVaultSnapshotInput,
+  ) => Promise<Result<void, VaultRepositoryError>>;
+};
 
 export type VaultRepository = {
+  readonly lockScopeKey: string;
   readonly initialize: () => Promise<Result<void, VaultRepositoryError>>;
   readonly recordBlob: (
     blob: BlobVerified,
@@ -125,6 +204,14 @@ export type VaultRepository = {
     byteLength: number,
     createdAtMs: number,
   ) => Promise<Result<void, VaultRepositoryError>>;
+  readonly recordBlobQuarantineEvent: (
+    blob: BlobQuarantined,
+    byteLength: number,
+    recordedAtMs: number,
+  ) => Promise<Result<void, VaultRepositoryError>>;
+  readonly listBlobQuarantineEvents: () => Promise<
+    Result<readonly BlobQuarantineEventRecord[], VaultRepositoryError>
+  >;
   readonly invalidateCorruptBlob: (
     blob: BlobQuarantined,
     byteLength: number,
@@ -132,12 +219,18 @@ export type VaultRepository = {
   ) => Promise<
     Result<{ readonly detachedTracks: number }, VaultRepositoryError>
   >;
+  readonly listBlobs: () => Promise<
+    Result<readonly BlobRecord[], VaultRepositoryError>
+  >;
   readonly createRecording: (
     input: CreateRecordingInput,
   ) => Promise<Result<RecordingRecord, VaultRepositoryError>>;
   readonly getRecording: (
     recordingId: string,
   ) => Promise<Result<RecordingRecord, VaultRepositoryError>>;
+  readonly listRecordings: () => Promise<
+    Result<readonly RecordingRecord[], VaultRepositoryError>
+  >;
   readonly deleteRecording: (
     recordingId: string,
   ) => Promise<Result<void, VaultRepositoryError>>;
@@ -156,8 +249,10 @@ export type VaultRepository = {
     segments: readonly TranscriptSegmentInput[],
   ) => Promise<Result<void, VaultRepositoryError>>;
   readonly listTranscriptSegments: (
-    recordingId: string,
-  ) => Promise<Result<readonly TranscriptSegmentInput[], VaultRepositoryError>>;
+    recordingId?: string,
+  ) => Promise<
+    Result<readonly TranscriptSegmentRecord[], VaultRepositoryError>
+  >;
   readonly searchTranscripts: (input: {
     readonly text: string;
     readonly limit: number;
@@ -168,9 +263,32 @@ export type VaultRepository = {
   readonly revokeDevice: (
     device: RevokedDevice,
   ) => Promise<Result<void, VaultRepositoryError>>;
+  readonly restoreDeviceRecord: (
+    device: DeviceRecord,
+  ) => Promise<Result<void, VaultRepositoryError>>;
   readonly listDevices: () => Promise<
     Result<readonly DeviceRecord[], VaultRepositoryError>
   >;
+  readonly appendSyncOp: (
+    op: SyncOp,
+  ) => Promise<Result<{ readonly inserted: boolean }, VaultRepositoryError>>;
+  readonly appendSyncOps: (
+    ops: readonly SyncOp[],
+  ) => Promise<
+    Result<{ readonly insertedCount: number }, VaultRepositoryError>
+  >;
+  readonly listSyncOps: () => Promise<
+    Result<readonly SyncOp[], VaultRepositoryError>
+  >;
+  readonly readVaultSnapshot: () => Promise<
+    Result<VaultSnapshot, VaultRepositoryError>
+  >;
+  readonly restoreVaultSnapshot: (
+    input: RestoreVaultSnapshotInput,
+  ) => Promise<Result<void, VaultRepositoryError>>;
+  readonly runRestoreTransaction: <A, E>(
+    fn: (ctx: VaultRestoreContext) => Promise<Result<A, E>>,
+  ) => Promise<Result<A, RestoreTransactionError<E>>>;
 };
 
 export type VaultRepositoryOptions = {
@@ -193,6 +311,25 @@ const webCryptoHash: CryptoHashAdapter = {
   },
 };
 
+const SQL_SCOPE_KEYS = new WeakMap<SqlAdapter, string>();
+let nextSqlScopeId = 1;
+
+function resolveSqlLockScopeKey(sql: SqlAdapter): string {
+  const scopeKey = sql.lockScopeKey;
+  if (scopeKey !== undefined && scopeKey.length > 0) {
+    return `sql:${scopeKey}`;
+  }
+  const existing = SQL_SCOPE_KEYS.get(sql);
+  if (existing !== undefined) return existing;
+  const generated = `sql-instance:${nextSqlScopeId++}`;
+  SQL_SCOPE_KEYS.set(sql, generated);
+  return generated;
+}
+
+const HAS_EXTERNAL_CONTENT_RE = /content\s*=\s*['"]?transcript_segments['"]?/i;
+const HAS_CONTENT_ROWID_RE = /content_rowid\s*=\s*['"]?rowid['"]?/i;
+const PRAGMA_PREFIX_RE = /^\s*PRAGMA\b/i;
+
 function readString(row: SqlRow, key: string): string | undefined {
   const value = row[key];
   return typeof value === "string" ? value : undefined;
@@ -205,30 +342,116 @@ function readNumber(row: SqlRow, key: string): number | undefined {
     : undefined;
 }
 
-function parseTrackRole(value: unknown): TrackRole | undefined {
+function readNonNegativeSafeInt(row: SqlRow, key: string): number | undefined {
+  const value = row[key];
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function readPositiveSafeInt(row: SqlRow, key: string): number | undefined {
+  const value = row[key];
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1
+    ? value
+    : undefined;
+}
+
+function parseBlobStatus(value: unknown): BlobStatus | undefined {
   switch (value) {
-    case "local_mic":
-    case "system_audio":
-    case "plaud_mixed":
+    case "Verified":
+    case "Referenced":
+    case "Quarantined":
       return value;
     default:
       return undefined;
   }
 }
 
-function parseRecordingSource(value: unknown): RecordingSource | undefined {
+function parseQuarantineReason(value: unknown): QuarantineReason | undefined {
   switch (value) {
-    case "desktop_macos":
-    case "desktop_windows":
-    case "desktop_linux":
-    case "mobile_ios":
-    case "mobile_android":
-    case "plaud_note":
-    case "import":
+    case "digest-mismatch":
+    case "corrupt-chunk":
+    case "empty-payload":
       return value;
     default:
       return undefined;
   }
+}
+
+function decodeBlobRow(row: SqlRow): Result<BlobRecord, VaultRepositoryError> {
+  const blobIdRes = parseBlobId(row["blob_id"]);
+  const status = parseBlobStatus(row["status"]);
+  const byteLength =
+    status === "Quarantined"
+      ? readNonNegativeSafeInt(row, "byte_length")
+      : readPositiveSafeInt(row, "byte_length");
+  const relativePath = readString(row, "relative_path");
+  const format = readString(row, "format");
+  const createdAtMs = readNonNegativeSafeInt(row, "created_at_ms");
+  if (
+    !blobIdRes.ok ||
+    status === undefined ||
+    byteLength === undefined ||
+    relativePath === undefined ||
+    relativePath.length === 0 ||
+    format !== "ogg_opus_48k" ||
+    createdAtMs === undefined
+  ) {
+    return err({ kind: "corrupt-row", message: "Invalid blobs row" });
+  }
+  return ok({
+    blobId: blobIdRes.value,
+    status,
+    byteLength,
+    relativePath,
+    format,
+    createdAtMs,
+  });
+}
+
+function decodeQuarantineEventRow(
+  row: SqlRow,
+): Result<BlobQuarantineEventRecord, VaultRepositoryError> {
+  const eventId = readPositiveSafeInt(row, "event_id");
+  const rawExpected = row["expected_blob_id"];
+  let expectedBlobId: BlobId | undefined;
+  if (rawExpected !== null && rawExpected !== undefined) {
+    const parsedExpected = parseBlobId(rawExpected);
+    if (!parsedExpected.ok) {
+      return err({
+        kind: "corrupt-row",
+        message: "Invalid quarantine event expected_blob_id",
+      });
+    }
+    expectedBlobId = parsedExpected.value;
+  }
+  const actualRes = parseBlobId(row["actual_blob_id"]);
+  const byteLength = readNonNegativeSafeInt(row, "byte_length");
+  const quarantinePath = readString(row, "quarantine_path");
+  const reason = parseQuarantineReason(row["reason"]);
+  const recordedAtMs = readNonNegativeSafeInt(row, "recorded_at_ms");
+  if (
+    eventId === undefined ||
+    !actualRes.ok ||
+    byteLength === undefined ||
+    quarantinePath === undefined ||
+    reason === undefined ||
+    recordedAtMs === undefined
+  ) {
+    return err({
+      kind: "corrupt-row",
+      message: "Invalid blob_quarantine_events row",
+    });
+  }
+  return ok({
+    eventId,
+    expectedBlobId,
+    actualBlobId: actualRes.value,
+    byteLength,
+    quarantinePath,
+    reason,
+    recordedAtMs,
+  });
 }
 
 function decodeTrackRow(
@@ -263,6 +486,94 @@ function decodeTrackRow(
   });
 }
 
+function decodeRecordingRow(
+  row: SqlRow,
+  tracks: readonly RecordingTrack[],
+): Result<RecordingRecord, VaultRepositoryError> {
+  const id = readString(row, "recording_id");
+  const title = readString(row, "title");
+  const source = parseRecordingSource(row["source"]);
+  const policyVersion = readPositiveSafeInt(row, "policy_version");
+  const durationMs = readNonNegativeSafeInt(row, "duration_ms");
+  const createdAtMs = readNonNegativeSafeInt(row, "created_at_ms");
+  const updatedAtMs = readNonNegativeSafeInt(row, "updated_at_ms");
+  const policyRes = parseRecordingPolicy({
+    inference: {
+      audio: row["audio_inference_policy"],
+      text: row["text_inference_policy"],
+    },
+    visibility: row["mcp_visibility"],
+  });
+  if (
+    id === undefined ||
+    id.length === 0 ||
+    title === undefined ||
+    source === undefined ||
+    policyVersion === undefined ||
+    durationMs === undefined ||
+    createdAtMs === undefined ||
+    updatedAtMs === undefined ||
+    updatedAtMs < createdAtMs ||
+    !policyRes.ok
+  ) {
+    return err({ kind: "corrupt-row", message: "Invalid recordings row" });
+  }
+  return ok({
+    recordingId: id,
+    title,
+    source,
+    policy: policyRes.value,
+    policyVersion,
+    durationMs,
+    createdAtMs,
+    updatedAtMs,
+    tracks,
+  });
+}
+
+function decodeTranscriptSegmentRow(
+  row: SqlRow,
+): Result<TranscriptSegmentRecord, VaultRepositoryError> {
+  const segmentId = readString(row, "segment_id");
+  const recordingId = readString(row, "recording_id");
+  const trackRole = parseTrackRole(row["track_role"]);
+  const rawSpeaker = row["speaker_label"];
+  const startMs = readNonNegativeSafeInt(row, "start_ms");
+  const endMs = readNonNegativeSafeInt(row, "end_ms");
+  const text = readString(row, "text");
+  const revision = readPositiveSafeInt(row, "revision");
+  if (
+    segmentId === undefined ||
+    segmentId.length === 0 ||
+    recordingId === undefined ||
+    recordingId.length === 0 ||
+    trackRole === undefined ||
+    (rawSpeaker !== null &&
+      rawSpeaker !== undefined &&
+      typeof rawSpeaker !== "string") ||
+    startMs === undefined ||
+    endMs === undefined ||
+    endMs < startMs ||
+    text === undefined ||
+    revision === undefined
+  ) {
+    return err({
+      kind: "corrupt-row",
+      message: "Invalid transcript_segments row",
+    });
+  }
+  return ok({
+    segmentId,
+    recordingId,
+    trackRole,
+    speakerLabel: typeof rawSpeaker === "string" ? rawSpeaker : undefined,
+    startMs,
+    endMs,
+    text,
+    revision,
+  });
+}
+
 function decodeDeviceRow(
   row: SqlRow,
 ): Result<DeviceRecord, VaultRepositoryError> {
@@ -270,10 +581,11 @@ function decodeDeviceRow(
   const label = readString(row, "label");
   const keyRes = parseEd25519PublicKeyHex(row["public_key_hex"]);
   const status = readString(row, "status");
-  const createdAtMs = readNumber(row, "created_at_ms");
+  const createdAtMs = readNonNegativeSafeInt(row, "created_at_ms");
   if (
     !idRes.ok ||
     label === undefined ||
+    label.length === 0 ||
     !keyRes.ok ||
     createdAtMs === undefined
   ) {
@@ -289,7 +601,7 @@ function decodeDeviceRow(
     });
   }
   if (status === "Revoked") {
-    const revokedAtMs = readNumber(row, "revoked_at_ms");
+    const revokedAtMs = readNonNegativeSafeInt(row, "revoked_at_ms");
     const revokedReason = readString(row, "revoked_reason");
     if (revokedAtMs === undefined || revokedReason === undefined) {
       return err({
@@ -310,6 +622,624 @@ function decodeDeviceRow(
   return err({ kind: "corrupt-row", message: "Unknown device status" });
 }
 
+function decodeSyncOpRow(row: SqlRow): Result<SyncOp, VaultRepositoryError> {
+  const opJson = readString(row, "op_json");
+  const opId = readString(row, "op_id");
+  const deviceId = readString(row, "device_id");
+  const seq = readPositiveSafeInt(row, "seq");
+  const hlcWallMs = readNonNegativeSafeInt(row, "hlc_wall_ms");
+  const hlcCounter = readNonNegativeSafeInt(row, "hlc_counter");
+  const hlcDeviceId = readString(row, "hlc_device_id");
+  const kind = readString(row, "kind");
+  const recordingId = readString(row, "recording_id");
+  const depsJson = readString(row, "deps_json");
+  if (
+    opJson === undefined ||
+    opId === undefined ||
+    deviceId === undefined ||
+    seq === undefined ||
+    hlcWallMs === undefined ||
+    hlcCounter === undefined ||
+    hlcDeviceId === undefined ||
+    kind === undefined ||
+    recordingId === undefined ||
+    depsJson === undefined
+  ) {
+    return err({ kind: "corrupt-row", message: "Invalid sync_ops row" });
+  }
+  const parsed = parseSyncOpJson(opJson);
+  if (!parsed.ok) {
+    return err({
+      kind: "corrupt-row",
+      message: "Invalid sync_ops JSON payload",
+    });
+  }
+  const op = parsed.value;
+  const parts = splitOpId(op.opId);
+  if (
+    op.opId !== opId ||
+    parts.deviceId !== deviceId ||
+    parts.seq !== seq ||
+    op.hlc.wallMs !== hlcWallMs ||
+    op.hlc.counter !== hlcCounter ||
+    op.hlc.deviceId !== hlcDeviceId ||
+    op.kind !== kind ||
+    op.recordingId !== recordingId ||
+    JSON.stringify(op.deps) !== depsJson
+  ) {
+    return err({
+      kind: "corrupt-row",
+      message: "sync_ops columns disagree with op_json payload",
+    });
+  }
+  return ok(op);
+}
+
+async function insertSyncOpRow(
+  exec: SqlExecutor,
+  op: SyncOp,
+): Promise<Result<{ readonly inserted: boolean }, VaultRepositoryError>> {
+  const validated = parseSyncOp(op);
+  if (!validated.ok) {
+    return err({
+      kind: "invalid-sync-op",
+      message: `Invalid SyncOp: ${validated.error.kind}`,
+    });
+  }
+  const canonicalOp = validated.value;
+  const { deviceId, seq } = splitOpId(canonicalOp.opId);
+  const canonicalJson = serializeSyncOp(canonicalOp);
+  const depsJson = JSON.stringify(canonicalizeOpIdSet(canonicalOp.deps));
+
+  const res = await exec.run(
+    `INSERT INTO sync_ops (
+       device_id, seq, op_id,
+       hlc_wall_ms, hlc_counter, hlc_device_id,
+       kind, recording_id, deps_json, op_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT DO NOTHING`,
+    [
+      deviceId,
+      seq,
+      canonicalOp.opId,
+      canonicalOp.hlc.wallMs,
+      canonicalOp.hlc.counter,
+      canonicalOp.hlc.deviceId,
+      canonicalOp.kind,
+      canonicalOp.recordingId,
+      depsJson,
+      canonicalJson,
+    ],
+  );
+  if (!res.ok) return res;
+  if (res.value.changes > 0) {
+    return ok({ inserted: true });
+  }
+
+  const existingRes = await exec.get(
+    `SELECT op_json FROM sync_ops WHERE device_id = ? AND seq = ?`,
+    [deviceId, seq],
+  );
+  if (!existingRes.ok) return existingRes;
+  if (existingRes.value === undefined) {
+    return err({
+      kind: "corrupt-row",
+      message: "Conflicting sync_ops row disappeared during check",
+    });
+  }
+  const existingRaw = readString(existingRes.value, "op_json");
+  if (existingRaw === undefined) {
+    return err({
+      kind: "corrupt-row",
+      message: "Existing sync_ops row missing op_json",
+    });
+  }
+  const existingParsed = parseSyncOpJson(existingRaw);
+  if (!existingParsed.ok) {
+    return err({
+      kind: "corrupt-row",
+      message: "Existing sync_ops row holds corrupt JSON",
+    });
+  }
+  if (serializeSyncOp(existingParsed.value) !== canonicalJson) {
+    return err({ kind: "sync-op-conflict", opId: canonicalOp.opId });
+  }
+  return ok({ inserted: false });
+}
+
+async function insertDeviceRecordRow(
+  exec: SqlExecutor,
+  device: DeviceRecord,
+): Promise<Result<void, VaultRepositoryError>> {
+  switch (device.status) {
+    case "Paired": {
+      const res = await exec.run(
+        `INSERT INTO devices (device_id, label, public_key_hex, status, created_at_ms, revoked_at_ms, revoked_reason)
+         VALUES (?, ?, ?, 'Paired', ?, NULL, NULL)`,
+        [
+          device.deviceId,
+          device.label,
+          device.publicKeyHex,
+          device.createdAtMs,
+        ],
+      );
+      return res.ok ? ok(undefined) : res;
+    }
+    case "Revoked": {
+      const res = await exec.run(
+        `INSERT INTO devices (device_id, label, public_key_hex, status, created_at_ms, revoked_at_ms, revoked_reason)
+         VALUES (?, ?, ?, 'Revoked', ?, ?, ?)`,
+        [
+          device.deviceId,
+          device.label,
+          device.publicKeyHex,
+          device.createdAtMs,
+          device.revokedAtMs,
+          device.revokedReason,
+        ],
+      );
+      return res.ok ? ok(undefined) : res;
+    }
+    default: {
+      const exhaustive: never = device;
+      return exhaustive;
+    }
+  }
+}
+
+async function readBlobsQuery(
+  exec: SqlExecutor,
+): Promise<Result<readonly BlobRecord[], VaultRepositoryError>> {
+  const rowsRes = await exec.all(
+    `SELECT blob_id, status, byte_length, relative_path, format, created_at_ms
+     FROM blobs ORDER BY blob_id ASC`,
+  );
+  if (!rowsRes.ok) return rowsRes;
+  const blobs: BlobRecord[] = [];
+  for (const row of rowsRes.value) {
+    const decoded = decodeBlobRow(row);
+    if (!decoded.ok) return decoded;
+    blobs.push(decoded.value);
+  }
+  return ok(blobs);
+}
+
+async function readRecordingsQuery(
+  exec: SqlExecutor,
+): Promise<Result<readonly RecordingRecord[], VaultRepositoryError>> {
+  const rowsRes = await exec.all(
+    `SELECT recording_id, title, source,
+            audio_inference_policy, text_inference_policy, mcp_visibility,
+            policy_version, duration_ms, created_at_ms, updated_at_ms
+     FROM recordings ORDER BY recording_id ASC`,
+  );
+  if (!rowsRes.ok) return rowsRes;
+
+  const trackRowsRes = await exec.all(
+    `SELECT recording_id, track_role, blob_id, waveform_peaks_json
+     FROM recording_tracks ORDER BY recording_id ASC, track_role ASC`,
+  );
+  if (!trackRowsRes.ok) return trackRowsRes;
+
+  const tracksByRecording = new Map<string, RecordingTrack[]>();
+  for (const trackRow of trackRowsRes.value) {
+    const decoded = decodeTrackRow(trackRow);
+    if (!decoded.ok) return decoded;
+    const list = tracksByRecording.get(decoded.value.recordingId);
+    if (list !== undefined) {
+      list.push(decoded.value);
+    } else {
+      tracksByRecording.set(decoded.value.recordingId, [decoded.value]);
+    }
+  }
+
+  const recordings: RecordingRecord[] = [];
+  for (const row of rowsRes.value) {
+    const recId = readString(row, "recording_id");
+    const tracks =
+      recId !== undefined ? (tracksByRecording.get(recId) ?? []) : [];
+    const decoded = decodeRecordingRow(row, tracks);
+    if (!decoded.ok) return decoded;
+    recordings.push(decoded.value);
+  }
+  return ok(recordings);
+}
+
+async function readTranscriptSegmentsQuery(
+  exec: SqlExecutor,
+  recordingId?: string,
+): Promise<Result<readonly TranscriptSegmentRecord[], VaultRepositoryError>> {
+  const rowsRes =
+    recordingId !== undefined
+      ? await exec.all(
+          `SELECT segment_id, recording_id, track_role, speaker_label, start_ms, end_ms, text, revision
+           FROM transcript_segments
+           WHERE recording_id = ?
+           ORDER BY start_ms ASC, segment_id ASC`,
+          [recordingId],
+        )
+      : await exec.all(
+          `SELECT segment_id, recording_id, track_role, speaker_label, start_ms, end_ms, text, revision
+           FROM transcript_segments
+           ORDER BY recording_id ASC, start_ms ASC, segment_id ASC`,
+        );
+  if (!rowsRes.ok) return rowsRes;
+  const segments: TranscriptSegmentRecord[] = [];
+  for (const row of rowsRes.value) {
+    const decoded = decodeTranscriptSegmentRow(row);
+    if (!decoded.ok) return decoded;
+    segments.push(decoded.value);
+  }
+  return ok(segments);
+}
+
+async function readDevicesQuery(
+  exec: SqlExecutor,
+): Promise<Result<readonly DeviceRecord[], VaultRepositoryError>> {
+  const rowsRes = await exec.all(
+    `SELECT device_id, label, public_key_hex, status, created_at_ms, revoked_at_ms, revoked_reason
+     FROM devices ORDER BY created_at_ms ASC, device_id ASC`,
+  );
+  if (!rowsRes.ok) return rowsRes;
+  const devices: DeviceRecord[] = [];
+  for (const row of rowsRes.value) {
+    const decoded = decodeDeviceRow(row);
+    if (!decoded.ok) return decoded;
+    devices.push(decoded.value);
+  }
+  return ok(devices);
+}
+
+async function readSyncOpsQuery(
+  exec: SqlExecutor,
+): Promise<Result<readonly SyncOp[], VaultRepositoryError>> {
+  const rowsRes = await exec.all(
+    `SELECT device_id, seq, op_id, hlc_wall_ms, hlc_counter, hlc_device_id, kind, recording_id, deps_json, op_json
+     FROM sync_ops
+     ORDER BY hlc_wall_ms ASC, hlc_counter ASC, hlc_device_id ASC, device_id ASC, seq ASC`,
+  );
+  if (!rowsRes.ok) return rowsRes;
+  const ops: SyncOp[] = [];
+  for (const row of rowsRes.value) {
+    const decoded = decodeSyncOpRow(row);
+    if (!decoded.ok) return decoded;
+    ops.push(decoded.value);
+  }
+  return ok(ops);
+}
+
+async function readFtsIndexRowCountQuery(
+  exec: SqlExecutor,
+): Promise<Result<number, VaultRepositoryError>> {
+  const rowRes = await exec.get(
+    `SELECT COUNT(*) AS cnt FROM transcript_fts_docsize`,
+  );
+  if (!rowRes.ok) return rowRes;
+  const cnt =
+    rowRes.value !== undefined
+      ? readNonNegativeSafeInt(rowRes.value, "cnt")
+      : undefined;
+  if (cnt === undefined) {
+    return err({
+      kind: "corrupt-row",
+      message: "Failed to read transcript_fts_docsize count",
+    });
+  }
+  return ok(cnt);
+}
+
+function validateBlobInput(
+  blob: BlobVerified,
+  createdAtMs: number,
+): Result<void, VaultRepositoryError> {
+  if (!parseBlobId(blob.blobId).ok) {
+    return err({
+      kind: "invalid-blob",
+      message: "blobId must be a valid SHA-256 hex digest",
+    });
+  }
+  if (!Number.isSafeInteger(blob.byteLength) || blob.byteLength < 1) {
+    return err({
+      kind: "invalid-blob",
+      message: "byteLength must be a positive safe integer",
+    });
+  }
+  if (blob.relativePath.length === 0) {
+    return err({
+      kind: "invalid-blob",
+      message: "relativePath must not be empty",
+    });
+  }
+  if (!Number.isSafeInteger(createdAtMs) || createdAtMs < 0) {
+    return err({
+      kind: "invalid-blob",
+      message: "createdAtMs must be a non-negative safe integer",
+    });
+  }
+  return ok(undefined);
+}
+
+function validateQuarantinedBlobInput(
+  blob: BlobQuarantined,
+  byteLength: number,
+  timestampMs: number,
+): Result<void, VaultRepositoryError> {
+  if (!parseBlobId(blob.actualBlobId).ok) {
+    return err({
+      kind: "invalid-blob",
+      message: "actualBlobId must be a valid SHA-256 hex digest",
+    });
+  }
+  if (
+    blob.expectedBlobId !== undefined &&
+    !parseBlobId(blob.expectedBlobId).ok
+  ) {
+    return err({
+      kind: "invalid-blob",
+      message: "expectedBlobId must be a valid SHA-256 hex digest",
+    });
+  }
+  if (!Number.isSafeInteger(byteLength) || byteLength < 0) {
+    return err({
+      kind: "invalid-blob",
+      message: "byteLength must be a non-negative safe integer",
+    });
+  }
+  if (blob.quarantinePath.length === 0) {
+    return err({
+      kind: "invalid-blob",
+      message: "quarantinePath must not be empty",
+    });
+  }
+  if (parseQuarantineReason(blob.reason) === undefined) {
+    return err({
+      kind: "invalid-blob",
+      message: "reason must be a valid quarantine reason",
+    });
+  }
+  if (!Number.isSafeInteger(timestampMs) || timestampMs < 0) {
+    return err({
+      kind: "invalid-blob",
+      message: "timestamp must be a non-negative safe integer",
+    });
+  }
+  return ok(undefined);
+}
+
+function validateRecordingFields(input: {
+  readonly recordingId: string;
+  readonly source: RecordingSource;
+  readonly policy: RecordingPolicy;
+  readonly policyVersion: number;
+  readonly durationMs: number;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}): Result<void, VaultRepositoryError> {
+  if (input.recordingId.length === 0) {
+    return err({
+      kind: "invalid-recording",
+      message: "recordingId must not be empty",
+    });
+  }
+  if (parseRecordingSource(input.source) === undefined) {
+    return err({
+      kind: "invalid-recording",
+      message: "source must be a valid recording source",
+    });
+  }
+  if (!parseRecordingPolicy(input.policy).ok) {
+    return err({
+      kind: "invalid-recording",
+      message: "policy must be a valid recording policy",
+    });
+  }
+  if (!Number.isSafeInteger(input.policyVersion) || input.policyVersion < 1) {
+    return err({
+      kind: "invalid-recording",
+      message: "policyVersion must be a positive safe integer",
+    });
+  }
+  if (!Number.isSafeInteger(input.durationMs) || input.durationMs < 0) {
+    return err({
+      kind: "invalid-recording",
+      message: "durationMs must be a non-negative safe integer",
+    });
+  }
+  if (!Number.isSafeInteger(input.createdAtMs) || input.createdAtMs < 0) {
+    return err({
+      kind: "invalid-recording",
+      message: "createdAtMs must be a non-negative safe integer",
+    });
+  }
+  if (
+    !Number.isSafeInteger(input.updatedAtMs) ||
+    input.updatedAtMs < input.createdAtMs
+  ) {
+    return err({
+      kind: "invalid-recording",
+      message: "updatedAtMs must be a safe integer >= createdAtMs",
+    });
+  }
+  return ok(undefined);
+}
+
+function validateTrackInput(
+  expectedRecordingId: string,
+  track: {
+    readonly recordingId: string;
+    readonly trackRole: TrackRole;
+    readonly blobId: BlobId;
+    readonly waveformPeaks?: WaveformPeaks | undefined;
+  },
+): Result<void, VaultRepositoryError> {
+  if (
+    track.recordingId.length === 0 ||
+    track.recordingId !== expectedRecordingId
+  ) {
+    return err({
+      kind: "invalid-recording",
+      message: "track recordingId must match parent recording",
+    });
+  }
+  if (parseTrackRole(track.trackRole) === undefined) {
+    return err({
+      kind: "invalid-recording",
+      message: "trackRole must be a valid track role",
+    });
+  }
+  if (!parseBlobId(track.blobId).ok) {
+    return err({
+      kind: "invalid-blob",
+      message: "track blobId must be a valid SHA-256 hex digest",
+    });
+  }
+  if (
+    track.waveformPeaks !== undefined &&
+    !decodeWaveformPeaks(track.waveformPeaks).ok
+  ) {
+    return err({
+      kind: "invalid-recording",
+      message: "waveformPeaks must be valid",
+    });
+  }
+  return ok(undefined);
+}
+
+function validateTranscriptSegmentInput(
+  seg: {
+    readonly segmentId: string;
+    readonly trackRole: TrackRole;
+    readonly startMs: number;
+    readonly endMs: number;
+    readonly revision: number;
+  },
+  recordingId?: string,
+): Result<void, VaultRepositoryError> {
+  if (seg.segmentId.length === 0) {
+    return err({
+      kind: "invalid-transcript-segment",
+      message: "segmentId must not be empty",
+    });
+  }
+  if (recordingId !== undefined && recordingId.length === 0) {
+    return err({
+      kind: "invalid-transcript-segment",
+      message: "recordingId must not be empty",
+    });
+  }
+  if (parseTrackRole(seg.trackRole) === undefined) {
+    return err({
+      kind: "invalid-transcript-segment",
+      message: "trackRole must be a valid track role",
+    });
+  }
+  if (!Number.isSafeInteger(seg.startMs) || seg.startMs < 0) {
+    return err({
+      kind: "invalid-transcript-segment",
+      message: "startMs must be a non-negative safe integer",
+    });
+  }
+  if (!Number.isSafeInteger(seg.endMs) || seg.endMs < seg.startMs) {
+    return err({
+      kind: "invalid-transcript-segment",
+      message: "endMs must be a safe integer >= startMs",
+    });
+  }
+  if (!Number.isSafeInteger(seg.revision) || seg.revision < 1) {
+    return err({
+      kind: "invalid-transcript-segment",
+      message: "revision must be a positive safe integer",
+    });
+  }
+  return ok(undefined);
+}
+
+function validateDeviceRecordInput(
+  device: DeviceRecord,
+): Result<void, VaultRepositoryError> {
+  if (!parseDeviceId(device.deviceId).ok) {
+    return err({
+      kind: "invalid-device",
+      message: "deviceId must be a valid DeviceId",
+    });
+  }
+  if (device.label.trim().length === 0) {
+    return err({
+      kind: "invalid-device",
+      message: "label must not be empty",
+    });
+  }
+  if (!parseEd25519PublicKeyHex(device.publicKeyHex).ok) {
+    return err({
+      kind: "invalid-device",
+      message: "publicKeyHex must be a valid Ed25519 hex public key",
+    });
+  }
+  if (!Number.isSafeInteger(device.createdAtMs) || device.createdAtMs < 0) {
+    return err({
+      kind: "invalid-device",
+      message: "createdAtMs must be a non-negative safe integer",
+    });
+  }
+  switch (device.status) {
+    case "Paired":
+      return ok(undefined);
+    case "Revoked":
+      if (!Number.isSafeInteger(device.revokedAtMs) || device.revokedAtMs < 0) {
+        return err({
+          kind: "invalid-device",
+          message: "revokedAtMs must be a non-negative safe integer",
+        });
+      }
+      if (device.revokedReason.trim().length === 0) {
+        return err({
+          kind: "invalid-device",
+          message: "revokedReason must not be empty",
+        });
+      }
+      return ok(undefined);
+    default: {
+      const exhaustive: never = device;
+      return exhaustive;
+    }
+  }
+}
+
+function validateRestoreVaultSnapshotInput(
+  input: RestoreVaultSnapshotInput,
+): Result<void, VaultRepositoryError> {
+  for (const item of input.blobs) {
+    const valid = validateBlobInput(item.blob, item.createdAtMs);
+    if (!valid.ok) return valid;
+  }
+  for (const recording of input.recordings) {
+    const validRec = validateRecordingFields(recording);
+    if (!validRec.ok) return validRec;
+    for (const track of recording.tracks) {
+      const validTrack = validateTrackInput(recording.recordingId, track);
+      if (!validTrack.ok) return validTrack;
+    }
+  }
+  for (const seg of input.transcriptSegments) {
+    const validSeg = validateTranscriptSegmentInput(seg, seg.recordingId);
+    if (!validSeg.ok) return validSeg;
+  }
+  for (const device of input.devices) {
+    const validDev = validateDeviceRecordInput(device);
+    if (!validDev.ok) return validDev;
+  }
+  for (const op of input.syncOps) {
+    const validOp = parseSyncOp(op);
+    if (!validOp.ok) {
+      return err({
+        kind: "invalid-sync-op",
+        message: `Invalid SyncOp: ${validOp.error.kind}`,
+      });
+    }
+  }
+  return ok(undefined);
+}
+
 export function createVaultRepository(
   sql: SqlAdapter,
   options?: VaultRepositoryOptions,
@@ -317,18 +1247,87 @@ export function createVaultRepository(
   const hash = options?.hash ?? webCryptoHash;
 
   return {
+    get lockScopeKey(): string {
+      return resolveSqlLockScopeKey(sql);
+    },
+
     async initialize(): Promise<Result<void, VaultRepositoryError>> {
+      const pragmas: string[] = [];
+      const ddlStatements: string[] = [];
       for (const statement of VAULT_SCHEMA_STATEMENTS) {
-        const res = await sql.exec(statement);
+        if (PRAGMA_PREFIX_RE.test(statement)) {
+          pragmas.push(statement);
+        } else {
+          ddlStatements.push(statement);
+        }
+      }
+      for (const pragma of pragmas) {
+        const res = await sql.exec(pragma);
         if (!res.ok) return res;
       }
-      return ok(undefined);
+
+      return sql.transaction<void, VaultRepositoryError>(async (tx) => {
+        const recordingsCols = await tx.all(`PRAGMA table_info(recordings)`);
+        if (!recordingsCols.ok) return recordingsCols;
+        if (
+          recordingsCols.value.length > 0 &&
+          !recordingsCols.value.some((col) => col["name"] === "policy_version")
+        ) {
+          const addedPolicyVersion = await tx.exec(
+            `ALTER TABLE recordings ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 1 CHECK(typeof(policy_version) = 'integer' AND policy_version >= 1 AND policy_version <= 9007199254740991);`,
+          );
+          if (!addedPolicyVersion.ok) return addedPolicyVersion;
+        }
+
+        let needsFtsRebuild = false;
+        const ftsRow = await tx.get(
+          `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transcript_fts'`,
+        );
+        if (!ftsRow.ok) return ftsRow;
+        const ftsSql =
+          ftsRow.value !== undefined
+            ? readString(ftsRow.value, "sql")
+            : undefined;
+        if (ftsSql === undefined) {
+          needsFtsRebuild = true;
+        } else if (
+          !HAS_EXTERNAL_CONTENT_RE.test(ftsSql) ||
+          !HAS_CONTENT_ROWID_RE.test(ftsSql)
+        ) {
+          const dropStatements = [
+            "DROP TRIGGER IF EXISTS transcript_segments_ai;",
+            "DROP TRIGGER IF EXISTS transcript_segments_ad;",
+            "DROP TRIGGER IF EXISTS transcript_segments_au;",
+            "DROP TABLE IF EXISTS transcript_fts;",
+          ];
+          for (const stmt of dropStatements) {
+            const dropped = await tx.exec(stmt);
+            if (!dropped.ok) return dropped;
+          }
+          needsFtsRebuild = true;
+        }
+
+        for (const statement of ddlStatements) {
+          const res = await tx.exec(statement);
+          if (!res.ok) return res;
+        }
+
+        if (needsFtsRebuild) {
+          const rebuild = await tx.exec(
+            `INSERT INTO transcript_fts(transcript_fts) VALUES ('rebuild');`,
+          );
+          if (!rebuild.ok) return rebuild;
+        }
+        return ok(undefined);
+      });
     },
 
     async recordBlob(
       blob: BlobVerified,
       createdAtMs: number,
     ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateBlobInput(blob, createdAtMs);
+      if (!valid.ok) return valid;
       return sql.transaction<void, VaultRepositoryError>(async (tx) => {
         const existing = await tx.get(
           `SELECT status FROM blobs WHERE blob_id = ?`,
@@ -355,6 +1354,9 @@ export function createVaultRepository(
       byteLength: number,
       createdAtMs: number,
     ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateQuarantinedBlobInput(blob, byteLength, createdAtMs);
+      if (!valid.ok) return valid;
+
       const outcome = await sql.transaction<
         { readonly conflict: VaultRepositoryError | undefined },
         VaultRepositoryError
@@ -419,6 +1421,50 @@ export function createVaultRepository(
       return ok(undefined);
     },
 
+    async recordBlobQuarantineEvent(
+      blob: BlobQuarantined,
+      byteLength: number,
+      recordedAtMs: number,
+    ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateQuarantinedBlobInput(
+        blob,
+        byteLength,
+        recordedAtMs,
+      );
+      if (!valid.ok) return valid;
+      const res = await sql.run(
+        `INSERT INTO blob_quarantine_events
+           (expected_blob_id, actual_blob_id, byte_length, quarantine_path, reason, recorded_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          blob.expectedBlobId ?? null,
+          blob.actualBlobId,
+          byteLength,
+          blob.quarantinePath,
+          blob.reason,
+          recordedAtMs,
+        ],
+      );
+      return res.ok ? ok(undefined) : res;
+    },
+
+    async listBlobQuarantineEvents(): Promise<
+      Result<readonly BlobQuarantineEventRecord[], VaultRepositoryError>
+    > {
+      const rowsRes = await sql.all(
+        `SELECT event_id, expected_blob_id, actual_blob_id, byte_length, quarantine_path, reason, recorded_at_ms
+         FROM blob_quarantine_events ORDER BY event_id ASC`,
+      );
+      if (!rowsRes.ok) return rowsRes;
+      const events: BlobQuarantineEventRecord[] = [];
+      for (const row of rowsRes.value) {
+        const decoded = decodeQuarantineEventRow(row);
+        if (!decoded.ok) return decoded;
+        events.push(decoded.value);
+      }
+      return ok(events);
+    },
+
     async invalidateCorruptBlob(
       blob: BlobQuarantined,
       byteLength: number,
@@ -426,6 +1472,13 @@ export function createVaultRepository(
     ): Promise<
       Result<{ readonly detachedTracks: number }, VaultRepositoryError>
     > {
+      const valid = validateQuarantinedBlobInput(
+        blob,
+        byteLength,
+        recordedAtMs,
+      );
+      if (!valid.ok) return valid;
+
       const targetBlobId = blob.expectedBlobId ?? blob.actualBlobId;
       return sql.transaction<
         { readonly detachedTracks: number },
@@ -476,10 +1529,27 @@ export function createVaultRepository(
       });
     },
 
+    async listBlobs(): Promise<
+      Result<readonly BlobRecord[], VaultRepositoryError>
+    > {
+      return readBlobsQuery(sql);
+    },
+
     async createRecording(
       input: CreateRecordingInput,
     ): Promise<Result<RecordingRecord, VaultRepositoryError>> {
       const policy = input.policy ?? DEFAULT_RECORDING_POLICY;
+      const updatedAtMs = input.updatedAtMs ?? input.createdAtMs;
+      const valid = validateRecordingFields({
+        recordingId: input.recordingId,
+        source: input.source,
+        policy,
+        policyVersion: 1,
+        durationMs: input.durationMs,
+        createdAtMs: input.createdAtMs,
+        updatedAtMs,
+      });
+      if (!valid.ok) return valid;
       const inserted = await sql.run(
         `INSERT INTO recordings (
            recording_id, title, source,
@@ -495,7 +1565,7 @@ export function createVaultRepository(
           policy.visibility,
           input.durationMs,
           input.createdAtMs,
-          input.createdAtMs,
+          updatedAtMs,
         ],
       );
       if (!inserted.ok) return inserted;
@@ -507,7 +1577,7 @@ export function createVaultRepository(
         policyVersion: 1,
         durationMs: input.durationMs,
         createdAtMs: input.createdAtMs,
-        updatedAtMs: input.createdAtMs,
+        updatedAtMs,
         tracks: [],
       });
     },
@@ -532,40 +1602,10 @@ export function createVaultRepository(
               id: recordingId,
             });
           }
-          const row = rowRes.value;
-          const id = readString(row, "recording_id");
-          const title = readString(row, "title");
-          const source = parseRecordingSource(row["source"]);
-          const policyVersion = readNumber(row, "policy_version");
-          const durationMs = readNumber(row, "duration_ms");
-          const createdAtMs = readNumber(row, "created_at_ms");
-          const updatedAtMs = readNumber(row, "updated_at_ms");
-          const policyRes = parseRecordingPolicy({
-            inference: {
-              audio: row["audio_inference_policy"],
-              text: row["text_inference_policy"],
-            },
-            visibility: row["mcp_visibility"],
-          });
-          if (
-            id === undefined ||
-            title === undefined ||
-            source === undefined ||
-            policyVersion === undefined ||
-            durationMs === undefined ||
-            createdAtMs === undefined ||
-            updatedAtMs === undefined ||
-            !policyRes.ok
-          ) {
-            return err({
-              kind: "corrupt-row",
-              message: "Invalid recordings row",
-            });
-          }
 
           const trackRowsRes = await tx.all(
             `SELECT recording_id, track_role, blob_id, waveform_peaks_json
-             FROM recording_tracks WHERE recording_id = ? ORDER BY track_role`,
+             FROM recording_tracks WHERE recording_id = ? ORDER BY track_role ASC`,
             [recordingId],
           );
           if (!trackRowsRes.ok) return trackRowsRes;
@@ -577,18 +1617,16 @@ export function createVaultRepository(
             tracks.push(decoded.value);
           }
 
-          return ok({
-            recordingId: id,
-            title,
-            source,
-            policy: policyRes.value,
-            policyVersion,
-            durationMs,
-            createdAtMs,
-            updatedAtMs,
-            tracks,
-          });
+          return decodeRecordingRow(rowRes.value, tracks);
         },
+      );
+    },
+
+    async listRecordings(): Promise<
+      Result<readonly RecordingRecord[], VaultRepositoryError>
+    > {
+      return sql.transaction<readonly RecordingRecord[], VaultRepositoryError>(
+        async (tx) => readRecordingsQuery(tx),
       );
     },
 
@@ -613,6 +1651,30 @@ export function createVaultRepository(
     ): Promise<
       Result<{ readonly policyVersion: number }, VaultRepositoryError>
     > {
+      if (!parseRecordingPolicy(policy).ok) {
+        return err({
+          kind: "invalid-recording",
+          message: "policy must be a valid recording policy",
+        });
+      }
+      if (
+        !Number.isSafeInteger(options.expectedPolicyVersion) ||
+        options.expectedPolicyVersion < 1
+      ) {
+        return err({
+          kind: "invalid-recording",
+          message: "expectedPolicyVersion must be a positive safe integer",
+        });
+      }
+      if (
+        !Number.isSafeInteger(options.updatedAtMs) ||
+        options.updatedAtMs < 0
+      ) {
+        return err({
+          kind: "invalid-recording",
+          message: "updatedAtMs must be a non-negative safe integer",
+        });
+      }
       return sql.transaction<
         { readonly policyVersion: number },
         VaultRepositoryError
@@ -629,8 +1691,14 @@ export function createVaultRepository(
             id: recordingId,
           });
         }
-        const currentVersion = readNumber(existingRes.value, "policy_version");
-        const currentUpdatedAt = readNumber(existingRes.value, "updated_at_ms");
+        const currentVersion = readPositiveSafeInt(
+          existingRes.value,
+          "policy_version",
+        );
+        const currentUpdatedAt = readNonNegativeSafeInt(
+          existingRes.value,
+          "updated_at_ms",
+        );
         if (currentVersion === undefined || currentUpdatedAt === undefined) {
           return err({
             kind: "corrupt-row",
@@ -646,6 +1714,14 @@ export function createVaultRepository(
             entity: "recording",
             id: recordingId,
             message: "Stale policy version or timestamp",
+          });
+        }
+        if (currentVersion >= Number.MAX_SAFE_INTEGER) {
+          return err({
+            kind: "conflict",
+            entity: "recording",
+            id: recordingId,
+            message: "Policy version overflow",
           });
         }
         const nextVersion = currentVersion + 1;
@@ -683,6 +1759,8 @@ export function createVaultRepository(
     async attachTrack(
       input: AttachTrackInput,
     ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateTrackInput(input.recordingId, input);
+      if (!valid.ok) return valid;
       return sql.transaction<void, VaultRepositoryError>(async (tx) => {
         const blobRes = await tx.get(
           `SELECT status FROM blobs WHERE blob_id = ?`,
@@ -720,6 +1798,16 @@ export function createVaultRepository(
       recordingId: string,
       segments: readonly TranscriptSegmentInput[],
     ): Promise<Result<void, VaultRepositoryError>> {
+      if (recordingId.length === 0) {
+        return err({
+          kind: "invalid-transcript-segment",
+          message: "recordingId must not be empty",
+        });
+      }
+      for (const seg of segments) {
+        const valid = validateTranscriptSegmentInput(seg, recordingId);
+        if (!valid.ok) return valid;
+      }
       return sql.transaction<void, VaultRepositoryError>(async (tx) => {
         for (const seg of segments) {
           const normalizedText = normalizeSearchText(seg.text);
@@ -730,7 +1818,7 @@ export function createVaultRepository(
           if (!existing.ok) return existing;
           if (existing.value !== undefined) {
             const existingRec = readString(existing.value, "recording_id");
-            const existingRev = readNumber(existing.value, "revision");
+            const existingRev = readPositiveSafeInt(existing.value, "revision");
             if (existingRec !== recordingId) {
               return err({
                 kind: "conflict",
@@ -788,55 +1876,11 @@ export function createVaultRepository(
     },
 
     async listTranscriptSegments(
-      recordingId: string,
+      recordingId?: string,
     ): Promise<
-      Result<readonly TranscriptSegmentInput[], VaultRepositoryError>
+      Result<readonly TranscriptSegmentRecord[], VaultRepositoryError>
     > {
-      const rowsRes = await sql.all(
-        `SELECT segment_id, track_role, speaker_label, start_ms, end_ms, text, revision
-         FROM transcript_segments
-         WHERE recording_id = ?
-         ORDER BY start_ms ASC, segment_id ASC`,
-        [recordingId],
-      );
-      if (!rowsRes.ok) return rowsRes;
-      const out: TranscriptSegmentInput[] = [];
-      for (const row of rowsRes.value) {
-        const segmentId = readString(row, "segment_id");
-        const trackRole = parseTrackRole(row["track_role"]);
-        const speakerLabel = readString(row, "speaker_label");
-        const startMs = readNumber(row, "start_ms");
-        const endMs = readNumber(row, "end_ms");
-        const text = readString(row, "text");
-        const revision = readNumber(row, "revision");
-        if (
-          segmentId === undefined ||
-          trackRole === undefined ||
-          startMs === undefined ||
-          endMs === undefined ||
-          text === undefined ||
-          revision === undefined
-        ) {
-          return err({
-            kind: "corrupt-row",
-            message: "Invalid transcript_segments row",
-          });
-        }
-        out.push(
-          speakerLabel !== undefined
-            ? {
-                segmentId,
-                trackRole,
-                speakerLabel,
-                startMs,
-                endMs,
-                text,
-                revision,
-              }
-            : { segmentId, trackRole, startMs, endMs, text, revision },
-        );
-      }
-      return ok(out);
+      return readTranscriptSegmentsQuery(sql, recordingId);
     },
 
     async searchTranscripts(input: {
@@ -858,7 +1902,7 @@ export function createVaultRepository(
            bm25(transcript_fts) AS score
          FROM transcript_fts
          WHERE transcript_fts MATCH ?
-         ORDER BY score ASC
+         ORDER BY score ASC, recording_id ASC, CAST(start_ms AS INTEGER) ASC, segment_id ASC
          LIMIT ?`,
         [ftsQuery.value, input.limit],
       );
@@ -869,8 +1913,8 @@ export function createVaultRepository(
         const recordingId = readString(row, "recording_id");
         const segmentId = readString(row, "segment_id");
         const trackRole = parseTrackRole(row["track_role"]);
-        const startMs = readNumber(row, "start_ms");
-        const endMs = readNumber(row, "end_ms");
+        const startMs = readNonNegativeSafeInt(row, "start_ms");
+        const endMs = readNonNegativeSafeInt(row, "end_ms");
         const snippet = readString(row, "snippet");
         const score = readNumber(row, "score");
         if (
@@ -879,6 +1923,7 @@ export function createVaultRepository(
           trackRole === undefined ||
           startMs === undefined ||
           endMs === undefined ||
+          endMs < startMs ||
           snippet === undefined ||
           score === undefined
         ) {
@@ -903,6 +1948,9 @@ export function createVaultRepository(
     async registerDevice(
       device: PairedDevice,
     ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateDeviceRecordInput(device);
+      if (!valid.ok) return valid;
+
       const deviceId = device.deviceId;
       const label = device.label.trim();
       const publicKeyHex = device.publicKeyHex;
@@ -952,6 +2000,9 @@ export function createVaultRepository(
     async revokeDevice(
       device: RevokedDevice,
     ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateDeviceRecordInput(device);
+      if (!valid.ok) return valid;
+
       return sql.transaction<void, VaultRepositoryError>(async (tx) => {
         const existingRes = await tx.get(
           `SELECT status FROM devices WHERE device_id = ?`,
@@ -978,21 +2029,294 @@ export function createVaultRepository(
       });
     },
 
+    async restoreDeviceRecord(
+      device: DeviceRecord,
+    ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateDeviceRecordInput(device);
+      if (!valid.ok) return valid;
+      const derived = await deriveDeviceId(device.publicKeyHex, hash);
+      if (!derived.ok || derived.value !== device.deviceId) {
+        return err({
+          kind: "invalid-device",
+          message: "DeviceId does not match Ed25519 public key",
+        });
+      }
+      return insertDeviceRecordRow(sql, device);
+    },
+
     async listDevices(): Promise<
       Result<readonly DeviceRecord[], VaultRepositoryError>
     > {
-      const rowsRes = await sql.all(
-        `SELECT device_id, label, public_key_hex, status, created_at_ms, revoked_at_ms, revoked_reason
-         FROM devices ORDER BY created_at_ms ASC`,
+      return readDevicesQuery(sql);
+    },
+
+    async appendSyncOp(
+      op: SyncOp,
+    ): Promise<Result<{ readonly inserted: boolean }, VaultRepositoryError>> {
+      return sql.transaction<
+        { readonly inserted: boolean },
+        VaultRepositoryError
+      >(async (tx) => insertSyncOpRow(tx, op));
+    },
+
+    async appendSyncOps(
+      ops: readonly SyncOp[],
+    ): Promise<
+      Result<{ readonly insertedCount: number }, VaultRepositoryError>
+    > {
+      return sql.transaction<
+        { readonly insertedCount: number },
+        VaultRepositoryError
+      >(async (tx) => {
+        let insertedCount = 0;
+        for (const op of ops) {
+          const res = await insertSyncOpRow(tx, op);
+          if (!res.ok) return res;
+          if (res.value.inserted) insertedCount++;
+        }
+        return ok({ insertedCount });
+      });
+    },
+
+    async listSyncOps(): Promise<
+      Result<readonly SyncOp[], VaultRepositoryError>
+    > {
+      return readSyncOpsQuery(sql);
+    },
+
+    async readVaultSnapshot(): Promise<
+      Result<VaultSnapshot, VaultRepositoryError>
+    > {
+      return sql.transaction<VaultSnapshot, VaultRepositoryError>(
+        async (tx) => {
+          const blobs = await readBlobsQuery(tx);
+          if (!blobs.ok) return blobs;
+          const recordings = await readRecordingsQuery(tx);
+          if (!recordings.ok) return recordings;
+          const transcriptSegments = await readTranscriptSegmentsQuery(tx);
+          if (!transcriptSegments.ok) return transcriptSegments;
+          const devices = await readDevicesQuery(tx);
+          if (!devices.ok) return devices;
+          const syncOps = await readSyncOpsQuery(tx);
+          if (!syncOps.ok) return syncOps;
+          const ftsIndexRowCount = await readFtsIndexRowCountQuery(tx);
+          if (!ftsIndexRowCount.ok) return ftsIndexRowCount;
+          return ok({
+            blobs: blobs.value,
+            recordings: recordings.value,
+            transcriptSegments: transcriptSegments.value,
+            devices: devices.value,
+            syncOps: syncOps.value,
+            ftsIndexRowCount: ftsIndexRowCount.value,
+          });
+        },
       );
-      if (!rowsRes.ok) return rowsRes;
-      const devices: DeviceRecord[] = [];
-      for (const row of rowsRes.value) {
-        const decoded = decodeDeviceRow(row);
-        if (!decoded.ok) return decoded;
-        devices.push(decoded.value);
+    },
+
+    async restoreVaultSnapshot(
+      input: RestoreVaultSnapshotInput,
+    ): Promise<Result<void, VaultRepositoryError>> {
+      const valid = validateRestoreVaultSnapshotInput(input);
+      if (!valid.ok) return valid;
+
+      for (const device of input.devices) {
+        const derived = await deriveDeviceId(device.publicKeyHex, hash);
+        if (!derived.ok || derived.value !== device.deviceId) {
+          return err({
+            kind: "invalid-device",
+            message: "DeviceId does not match Ed25519 public key",
+          });
+        }
       }
-      return ok(devices);
+
+      return sql.transaction<void, VaultRepositoryError>(async (tx) => {
+        const hasLive = await hasAnyLiveDataTx(tx);
+        if (!hasLive.ok) return hasLive;
+        if (hasLive.value) {
+          return err({ kind: "target-vault-not-empty" });
+        }
+        return writeVaultSnapshotTx(tx, input);
+      });
+    },
+
+    async runRestoreTransaction<A, E>(
+      fn: (ctx: VaultRestoreContext) => Promise<Result<A, E>>,
+    ): Promise<Result<A, RestoreTransactionError<E>>> {
+      const res = await sql.transaction<
+        A,
+        { readonly kind: "callback-error"; readonly error: E }
+      >(async (tx) => {
+        const ctx: VaultRestoreContext = {
+          hasAnyLiveData: () => hasAnyLiveDataTx(tx),
+          async writeSnapshot(
+            input: RestoreVaultSnapshotInput,
+          ): Promise<Result<void, VaultRepositoryError>> {
+            const valid = validateRestoreVaultSnapshotInput(input);
+            if (!valid.ok) return valid;
+            for (const device of input.devices) {
+              const derived = await deriveDeviceId(device.publicKeyHex, hash);
+              if (!derived.ok || derived.value !== device.deviceId) {
+                return err({
+                  kind: "invalid-device",
+                  message: "DeviceId does not match Ed25519 public key",
+                });
+              }
+            }
+            const hasLive = await hasAnyLiveDataTx(tx);
+            if (!hasLive.ok) return hasLive;
+            if (hasLive.value) {
+              return err({ kind: "target-vault-not-empty" });
+            }
+            return writeVaultSnapshotTx(tx, input);
+          },
+        };
+        const inner = await fn(ctx);
+        if (!inner.ok) {
+          return err({ kind: "callback-error", error: inner.error });
+        }
+        return inner;
+      });
+      if (res.ok) return res;
+      if (res.error.kind === "callback-error") {
+        return err(res.error);
+      }
+      return err({ kind: "sql-error", error: res.error });
     },
   };
+}
+
+async function hasAnyLiveDataTx(
+  tx: SqlExecutor,
+): Promise<Result<boolean, VaultRepositoryError>> {
+  const existingBlobs = await readBlobsQuery(tx);
+  if (!existingBlobs.ok) return existingBlobs;
+  const existingRecordings = await readRecordingsQuery(tx);
+  if (!existingRecordings.ok) return existingRecordings;
+  const existingSegments = await readTranscriptSegmentsQuery(tx);
+  if (!existingSegments.ok) return existingSegments;
+  const existingDevices = await readDevicesQuery(tx);
+  if (!existingDevices.ok) return existingDevices;
+  const existingOps = await readSyncOpsQuery(tx);
+  if (!existingOps.ok) return existingOps;
+  const existingFtsCount = await readFtsIndexRowCountQuery(tx);
+  if (!existingFtsCount.ok) return existingFtsCount;
+
+  const hasLiveBlobs = existingBlobs.value.some(
+    (b) => b.status !== "Quarantined",
+  );
+  return ok(
+    hasLiveBlobs ||
+      existingRecordings.value.length > 0 ||
+      existingSegments.value.length > 0 ||
+      existingDevices.value.length > 0 ||
+      existingOps.value.length > 0 ||
+      existingFtsCount.value > 0,
+  );
+}
+
+async function writeVaultSnapshotTx(
+  tx: SqlExecutor,
+  input: RestoreVaultSnapshotInput,
+): Promise<Result<void, VaultRepositoryError>> {
+  for (const item of input.blobs) {
+    const insBlob = await tx.run(
+      `INSERT INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
+       VALUES (?, 'Verified', ?, ?, 'ogg_opus_48k', ?)
+       ON CONFLICT(blob_id) DO UPDATE SET
+         status = excluded.status,
+         byte_length = excluded.byte_length,
+         relative_path = excluded.relative_path,
+         format = excluded.format,
+         created_at_ms = excluded.created_at_ms
+       WHERE blobs.status = 'Quarantined'`,
+      [
+        item.blob.blobId,
+        item.blob.byteLength,
+        item.blob.relativePath,
+        item.createdAtMs,
+      ],
+    );
+    if (!insBlob.ok) return insBlob;
+    if (insBlob.value.changes !== 1) {
+      return err({
+        kind: "conflict",
+        entity: "blob",
+        id: item.blob.blobId,
+        message: "Blob already exists in non-quarantined state",
+      });
+    }
+  }
+
+  for (const recording of input.recordings) {
+    const insRec = await tx.run(
+      `INSERT INTO recordings (
+         recording_id, title, source,
+         audio_inference_policy, text_inference_policy, mcp_visibility,
+         policy_version, duration_ms, created_at_ms, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        recording.recordingId,
+        recording.title,
+        recording.source,
+        recording.policy.inference.audio,
+        recording.policy.inference.text,
+        recording.policy.visibility,
+        recording.policyVersion,
+        recording.durationMs,
+        recording.createdAtMs,
+        recording.updatedAtMs,
+      ],
+    );
+    if (!insRec.ok) return insRec;
+
+    for (const track of recording.tracks) {
+      const peaksJson =
+        track.waveformPeaks !== undefined
+          ? serializeWaveformPeaks(track.waveformPeaks)
+          : null;
+      const insTrack = await tx.run(
+        `INSERT INTO recording_tracks (recording_id, track_role, blob_id, waveform_peaks_json)
+         VALUES (?, ?, ?, ?)`,
+        [recording.recordingId, track.trackRole, track.blobId, peaksJson],
+      );
+      if (!insTrack.ok) return insTrack;
+
+      const promoteRes = await tx.run(
+        `UPDATE blobs SET status = 'Referenced' WHERE blob_id = ? AND status = 'Verified'`,
+        [track.blobId],
+      );
+      if (!promoteRes.ok) return promoteRes;
+    }
+  }
+
+  for (const seg of input.transcriptSegments) {
+    const insSeg = await tx.run(
+      `INSERT INTO transcript_segments
+         (segment_id, recording_id, track_role, speaker_label, start_ms, end_ms, text, revision)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        seg.segmentId,
+        seg.recordingId,
+        seg.trackRole,
+        seg.speakerLabel ?? null,
+        seg.startMs,
+        seg.endMs,
+        seg.text,
+        seg.revision,
+      ],
+    );
+    if (!insSeg.ok) return insSeg;
+  }
+
+  for (const device of input.devices) {
+    const insDev = await insertDeviceRecordRow(tx, device);
+    if (!insDev.ok) return insDev;
+  }
+
+  for (const op of input.syncOps) {
+    const insOp = await insertSyncOpRow(tx, op);
+    if (!insOp.ok) return insOp;
+  }
+
+  return ok(undefined);
 }
