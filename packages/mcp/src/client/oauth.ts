@@ -525,14 +525,20 @@ function parseTokenResponse(
 
   let expiresAtMs: number | undefined;
   const rawExpiresIn = raw["expires_in"];
-  if (typeof rawExpiresIn === "number" && Number.isFinite(rawExpiresIn)) {
-    if (rawExpiresIn < 0) {
+  if (rawExpiresIn !== undefined) {
+    if (typeof rawExpiresIn !== "number" || rawExpiresIn < 0) {
       return err({
         kind: "oauth-token-exchange-failed",
-        message: "OAuth token response contains a negative expires_in",
+        message: "OAuth token response contains an invalid expires_in",
       });
     }
     expiresAtMs = nowMs + Math.floor(rawExpiresIn * 1_000);
+    if (!Number.isFinite(expiresAtMs)) {
+      return err({
+        kind: "oauth-token-exchange-failed",
+        message: "OAuth token expiry must be finite",
+      });
+    }
   }
   const scope = readOptionalString(raw, "scope")?.trim();
 
@@ -591,7 +597,10 @@ export function createOAuth21Client(
   const timeoutMs = options.timeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS;
   const maxResponseBytes =
     options.maxResponseBytes ?? DEFAULT_OAUTH_MAX_RESPONSE_BYTES;
-  const expirySkewMs = options.expirySkewMs ?? DEFAULT_EXPIRY_SKEW_MS;
+  const expirySkewMs = Math.max(
+    0,
+    options.expirySkewMs ?? DEFAULT_EXPIRY_SKEW_MS,
+  );
 
   const inFlightRefreshes = new Map<
     string,
@@ -599,10 +608,10 @@ export function createOAuth21Client(
   >();
   const consumedStates = new Map<string, number>();
 
-  function expired(token: ExternalMcpOAuthTokenSet): boolean {
+  function validAt(token: ExternalMcpOAuthTokenSet, timeMs: number): boolean {
     return (
-      token.expiresAtMs !== undefined &&
-      !(token.expiresAtMs > nowMs() + expirySkewMs)
+      token.expiresAtMs === undefined ||
+      (Number.isFinite(token.expiresAtMs) && token.expiresAtMs > timeMs)
     );
   }
 
@@ -635,7 +644,7 @@ export function createOAuth21Client(
     if (!existingRes.ok) return existingRes;
     const existing = existingRes.value;
     if (
-      !expired(existing) &&
+      validAt(existing, nowMs() + expirySkewMs) &&
       input.failedAccessToken !== undefined &&
       existing.accessToken !== input.failedAccessToken
     ) {
@@ -678,9 +687,10 @@ export function createOAuth21Client(
       });
     }
 
+    const issuedAtMs = nowMs();
     const parsed = parseTokenResponse(
       fetched.value.body,
-      nowMs(),
+      issuedAtMs,
       canonicalResource,
       existing.refreshToken,
     );
@@ -695,7 +705,7 @@ export function createOAuth21Client(
       });
     }
 
-    if (expired(parsed.value))
+    if (!validAt(parsed.value, issuedAtMs))
       return err({ kind: "oauth-token-expired", serverId: input.serverId });
     const stored = await options.credentialStore.setToken(
       input.serverId,
@@ -704,6 +714,8 @@ export function createOAuth21Client(
     if (!stored.ok) {
       return err({ kind: "credential-store-error", cause: stored.error });
     }
+    if (!validAt(parsed.value, nowMs()))
+      return err({ kind: "oauth-token-expired", serverId: input.serverId });
     return ok(parsed.value);
   }
 
@@ -827,10 +839,11 @@ export function createOAuth21Client(
 
     async getValidAccessToken(input) {
       const stored = await boundToken(input.serverId, input.resource);
-      if (!stored.ok || !expired(stored.value)) return stored;
+      if (!stored.ok || validAt(stored.value, nowMs() + expirySkewMs))
+        return stored;
       if (stored.value.refreshToken?.trim()) {
         const refreshed = await this.refreshAccessToken(input);
-        if (refreshed.ok && !expired(refreshed.value)) return refreshed;
+        if (refreshed.ok && validAt(refreshed.value, nowMs())) return refreshed;
       }
       return err({ kind: "oauth-token-expired", serverId: input.serverId });
     },

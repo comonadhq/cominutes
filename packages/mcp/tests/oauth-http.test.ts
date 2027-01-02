@@ -163,6 +163,136 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
     },
   );
 
+  test("a 30-second access token is usable and the next refresh uses the rotated token", async () => {
+    const credentialStore = createInMemoryCredentialStore();
+    await credentialStore.setToken(oauthInput.serverId, {
+      accessToken: "old",
+      tokenType: "Bearer",
+      refreshToken: "rot-1",
+      expiresAtMs: 100,
+      resource: oauthInput.resource,
+    });
+    const grants: Array<string | null> = [];
+    const client = createOAuth21Client({
+      credentialStore,
+      nowMs: () => 100,
+      fetchFn: async ({ body }) => {
+        grants.push(new URLSearchParams(body).get("refresh_token"));
+        return ok({
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({
+            access_token: "access-" + grants.length,
+            refresh_token: "rot-" + (grants.length + 1),
+            expires_in: 30,
+          }),
+        });
+      },
+    });
+
+    const first = await client.getValidAccessToken(oauthInput);
+    expect(await credentialStore.getToken(oauthInput.serverId)).toMatchObject({
+      ok: true,
+      value: { refreshToken: "rot-2" },
+    });
+    expect(first).toMatchObject({
+      ok: true,
+      value: { accessToken: "access-1", expiresAtMs: 30_100 },
+    });
+    expect(await client.getValidAccessToken(oauthInput)).toMatchObject({
+      ok: true,
+      value: { accessToken: "access-2" },
+    });
+    expect(grants).toEqual(["rot-1", "rot-2"]);
+  });
+
+  test("a refresh keeps the rotation if the access token expires during storage", async () => {
+    const store = createInMemoryCredentialStore();
+    await store.setToken(oauthInput.serverId, {
+      accessToken: "old",
+      tokenType: "Bearer",
+      refreshToken: "rot-1",
+      resource: oauthInput.resource,
+    });
+    let now = 100;
+    const client = createOAuth21Client({
+      credentialStore: {
+        ...store,
+        async setToken(serverId, token) {
+          now += 1_000;
+          return store.setToken(serverId, token);
+        },
+      },
+      nowMs: () => now,
+      fetchFn: async () =>
+        ok({
+          status: 200,
+          headers: {},
+          bodyText: JSON.stringify({
+            access_token: "short",
+            refresh_token: "rot-2",
+            expires_in: 1,
+          }),
+        }),
+    });
+    expect(await client.refreshAccessToken(oauthInput)).toMatchObject({
+      ok: false,
+      error: { kind: "oauth-token-expired" },
+    });
+    expect(await store.getToken(oauthInput.serverId)).toMatchObject({
+      ok: true,
+      value: { refreshToken: "rot-2" },
+    });
+  });
+
+  test.each(["0", "-1", "1e999", "1e308"])(
+    "a refresh with expires_in %s cannot replace the credential or authorize a retry",
+    async (lifetime) => {
+      const credentialStore = createInMemoryCredentialStore();
+      await credentialStore.setToken(oauthInput.serverId, {
+        accessToken: "cached",
+        tokenType: "Bearer",
+        refreshToken: "rot-1",
+        resource: oauthInput.resource,
+      });
+      const attempts: Array<string | undefined> = [];
+      const client = createHttpExternalMcpClient(
+        {
+          serverId: oauthInput.serverId,
+          displayName: "Calendar",
+          transport: "http",
+          endpointUrl: oauthInput.resource,
+          oauth: oauthInput,
+        },
+        {
+          credentialStore,
+          fetchFn: async ({ url, headers }) => {
+            if (url === oauthInput.tokenEndpoint) {
+              return ok({
+                status: 200,
+                headers: {},
+                bodyText: `{"access_token":"invalid","refresh_token":"rot-2","expires_in":${lifetime}}`,
+              });
+            }
+            attempts.push(headers["authorization"]);
+            return ok({ status: 401, headers: {}, bodyText: "" });
+          },
+        },
+      );
+      expect(await client.connect()).toMatchObject({
+        ok: false,
+        error: { kind: "unauthorized" },
+      });
+      expect(attempts).toEqual(["Bearer cached"]);
+      expect(await credentialStore.getToken(oauthInput.serverId)).toMatchObject(
+        {
+          ok: true,
+          value: { accessToken: "cached", refreshToken: "rot-1" },
+        },
+      );
+    },
+  );
+
   async function exchangeWithLifetime(expiresIn: number) {
     const request = createAuthorizationRequest({
       nowMs: 100,
