@@ -220,7 +220,7 @@ export type DesktopWorkspaceService = {
     Result<PlaudPickExportSourceOutcome, DesktopWorkspaceError>
   >;
   readonly openWorkspaceWindow: () => Promise<
-    Result<{ readonly opened: true }, DesktopWorkspaceError>
+    Result<{ readonly opened: boolean }, DesktopWorkspaceError>
   >;
 };
 

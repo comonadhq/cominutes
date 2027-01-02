@@ -510,7 +510,10 @@ export type DesktopIpcChannelMap = {
   };
   readonly [IPC_CHANNELS.windowOpenWorkspace]: {
     readonly request: undefined;
-    readonly response: Result<{ readonly opened: true }, DesktopWorkspaceError>;
+    readonly response: Result<
+      { readonly opened: boolean },
+      DesktopWorkspaceError
+    >;
   };
 };
 

@@ -254,7 +254,7 @@ export async function createDesktopServices(options: {
     secretResolver: SecretResolver,
   ) => ProviderRegistry;
   readonly pickPlaudExportSource?: () => Promise<PlaudPickExportSourceOutcome>;
-  readonly openWorkspaceWindow?: () => Promise<void> | void;
+  readonly openWorkspaceWindow?: () => Promise<boolean | void> | boolean | void;
   readonly nowMs?: () => number;
   readonly onTelemetry?: (event: CaptureTelemetryEvent) => void;
 }): Promise<DesktopRuntimeServices> {
@@ -782,12 +782,13 @@ export async function createDesktopServices(options: {
     },
 
     async openWorkspaceWindow(): Promise<
-      Result<{ readonly opened: true }, DesktopWorkspaceError>
+      Result<{ readonly opened: boolean }, DesktopWorkspaceError>
     > {
       if (options.openWorkspaceWindow !== undefined) {
-        await options.openWorkspaceWindow();
+        const opened = await options.openWorkspaceWindow();
+        return ok({ opened: opened !== false });
       }
-      return ok({ opened: true as const });
+      return ok({ opened: true });
     },
   };
 

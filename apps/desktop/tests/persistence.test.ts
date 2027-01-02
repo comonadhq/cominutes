@@ -2641,6 +2641,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       for (const listener of secondInstanceListeners) {
         listener();
       }
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
       expect(createdMainWindows).toHaveLength(4);
       const thirdMain = createdMainWindows[3];
       expect(thirdMain).toBeDefined();
@@ -2671,6 +2672,199 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       }
       expect(createdMainWindows).toHaveLength(4);
       expect(bootErrors).toHaveLength(1);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootDesktopApp keeps Mini-Recorder visible on failed workspace reload, retries reload on same window, and catches throwing createMainWindow on second-instance", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-reload-fail-"));
+    const userDataDir = join(workDir, "user-data");
+    const rendererHtmlPath = join(workDir, "index.html");
+    await writeFile(
+      rendererHtmlPath,
+      "<!doctype html><title>CoMinutes</title>",
+    );
+
+    const beforeQuitListeners: Array<
+      (event: { preventDefault(): void }) => void
+    > = [];
+    const secondInstanceListeners: Array<() => void> = [];
+    let trayToggle: (() => void) | undefined;
+    const bootErrors: string[] = [];
+    let failNextMainLoad = false;
+    let throwNextMainFactory = false;
+
+    const makeWindow = (initialVisible: boolean) => {
+      let visible = initialVisible;
+      let destroyed = false;
+      let focusCalls = 0;
+      let loadAttempts = 0;
+      const closeListeners: Array<(event: { preventDefault(): void }) => void> =
+        [];
+
+      const win: MiniRecorderWindowLike = {
+        isDestroyed: () => destroyed,
+        isMinimized: () => false,
+        restore() {},
+        focus() {
+          focusCalls += 1;
+        },
+        show() {
+          visible = true;
+        },
+        hide() {
+          visible = false;
+        },
+        isVisible: () => visible,
+        on(event, listener) {
+          if (event === "close") {
+            closeListeners.push(listener);
+          }
+        },
+        async loadFile() {
+          loadAttempts += 1;
+          if (failNextMainLoad) {
+            failNextMainLoad = false;
+            throw new Error("Simulated workspace reload failure");
+          }
+        },
+        async loadURL() {},
+        webContents: {
+          isDestroyed: () => destroyed,
+          send() {},
+          on() {},
+        },
+      };
+
+      return {
+        win,
+        isVisible: () => visible,
+        isDestroyed: () => destroyed,
+        getFocusCalls: () => focusCalls,
+        getLoadAttempts: () => loadAttempts,
+        forceDestroy(): void {
+          destroyed = true;
+          visible = false;
+        },
+      };
+    };
+
+    const createdMainWindows: Array<ReturnType<typeof makeWindow>> = [];
+    const miniWin = makeWindow(false);
+
+    try {
+      const booted = await bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {},
+          async whenReady() {},
+          getPath: () => userDataDir,
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              beforeQuitListeners.push(listener);
+            } else {
+              secondInstanceListeners.push(() => {
+                listener({ preventDefault() {} });
+              });
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => {
+          if (throwNextMainFactory) {
+            throwNextMainFactory = false;
+            throw new Error("Simulated main window factory crash");
+          }
+          const next = makeWindow(true);
+          createdMainWindows.push(next);
+          return next.win;
+        },
+        createMiniRecorderWindow: () => miniWin.win,
+        createTrayController: ({ onToggleMiniRecorder }) => {
+          trayToggle = onToggleMiniRecorder;
+          return {
+            setVariant() {},
+            getVariant: () => "idle",
+            handleTelemetry() {},
+            dispose() {},
+          };
+        },
+        onError: (message) => {
+          bootErrors.push(message);
+        },
+        createServices(options) {
+          return createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+            captureRunner: createSyntheticTestCaptureRunner(() => 80_000),
+          });
+        },
+      });
+
+      expect(booted.status).toBe("started");
+      if (booted.status !== "started") return;
+      const firstMain = createdMainWindows[0];
+      expect(firstMain).toBeDefined();
+      if (firstMain === undefined) return;
+
+      firstMain.forceDestroy();
+      trayToggle?.();
+      expect(miniWin.isVisible()).toBe(true);
+
+      failNextMainLoad = true;
+      const failedOpen = await booted.services.workspace.openWorkspaceWindow();
+      expect(failedOpen).toEqual({ ok: true, value: { opened: false } });
+      expect(createdMainWindows).toHaveLength(2);
+      const secondMain = createdMainWindows[1];
+      expect(secondMain).toBeDefined();
+      if (secondMain === undefined) return;
+
+      expect(secondMain.getLoadAttempts()).toBe(1);
+      expect(secondMain.getFocusCalls()).toBe(0);
+      expect(miniWin.isVisible()).toBe(true);
+      expect(
+        bootErrors.some((msg) =>
+          msg.includes("Simulated workspace reload failure"),
+        ),
+      ).toBe(true);
+
+      const retriedOpen = await booted.services.workspace.openWorkspaceWindow();
+      expect(retriedOpen).toEqual({ ok: true, value: { opened: true } });
+      expect(createdMainWindows).toHaveLength(2);
+      expect(secondMain.getLoadAttempts()).toBe(2);
+      expect(secondMain.getFocusCalls()).toBe(1);
+      expect(miniWin.isVisible()).toBe(false);
+
+      secondMain.forceDestroy();
+      trayToggle?.();
+      expect(miniWin.isVisible()).toBe(true);
+
+      throwNextMainFactory = true;
+      expect(() => {
+        for (const listener of secondInstanceListeners) {
+          listener();
+        }
+      }).not.toThrow();
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      expect(miniWin.isVisible()).toBe(true);
+      expect(
+        bootErrors.some((msg) =>
+          msg.includes("Simulated main window factory crash"),
+        ),
+      ).toBe(true);
+
+      for (const listener of beforeQuitListeners) {
+        listener({ preventDefault() {} });
+      }
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

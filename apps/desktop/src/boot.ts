@@ -124,6 +124,7 @@ export async function bootDesktopApp(
   const isQuitting = (): boolean => shutdownState !== "idle";
 
   let mainWindow: DesktopWindowLike | undefined;
+  let mainWindowLoaded = false;
   let miniWindow: MiniRecorderWindowLike | undefined;
   let trayController: TrayController | undefined;
   let activeServices: DesktopRuntimeServices | undefined;
@@ -185,27 +186,46 @@ export async function bootDesktopApp(
     if (mainWindow !== undefined && !mainWindow.isDestroyed()) {
       return mainWindow;
     }
-    const recreated = deps.createMainWindow();
+    let recreated: DesktopWindowLike;
+    try {
+      recreated = deps.createMainWindow();
+    } catch (cause) {
+      logError(
+        `[cominutes:desktop] workspace window creation failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+      return undefined;
+    }
     mainWindow = recreated;
+    mainWindowLoaded = false;
     if (!recreated.isDestroyed()) {
       bindMainWindow(recreated);
       attachStartupRecovery(recreated);
-      if (initialRendererLoaded) {
-        void loadMainWindowRenderer(recreated).catch((cause: unknown) => {
-          logError(
-            `[cominutes:desktop] workspace window reload failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-          );
-        });
-      }
     }
     return recreated;
   };
 
-  const showWorkspace = (): void => {
-    if (isQuitting()) return;
+  const showWorkspace = async (): Promise<boolean> => {
+    if (isQuitting()) return false;
     const win = ensureMainWindow();
     if (win === undefined || win.isDestroyed()) {
-      return;
+      return false;
+    }
+    if (initialRendererLoaded && !mainWindowLoaded) {
+      try {
+        await loadMainWindowRenderer(win);
+      } catch (cause) {
+        if (mainWindow === win) {
+          mainWindowLoaded = false;
+        }
+        logError(
+          `[cominutes:desktop] workspace window reload failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        );
+        return false;
+      }
+      if (isQuitting() || win.isDestroyed() || mainWindow !== win) {
+        return false;
+      }
+      mainWindowLoaded = true;
     }
     if (
       miniWindow !== undefined &&
@@ -215,6 +235,7 @@ export async function bootDesktopApp(
       miniWindow.hide?.();
     }
     focusMainWindow(win);
+    return true;
   };
 
   deps.app.on("second-instance", () => {
@@ -223,12 +244,17 @@ export async function bootDesktopApp(
       pendingFocus = true;
       return;
     }
-    showWorkspace();
+    void showWorkspace().catch((cause: unknown) => {
+      logError(
+        `[cominutes:desktop] workspace window focus failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    });
   });
 
   await deps.app.whenReady();
   const initialMainWindow = deps.createMainWindow();
   mainWindow = initialMainWindow;
+  mainWindowLoaded = false;
   bindMainWindow(initialMainWindow);
   if (pendingFocus) {
     pendingFocus = false;
@@ -429,6 +455,9 @@ export async function bootDesktopApp(
   initialRendererLoaded = true;
   if (!currentMainWindow.isDestroyed()) {
     await loadMainWindowRenderer(currentMainWindow);
+    if (mainWindow === currentMainWindow && !currentMainWindow.isDestroyed()) {
+      mainWindowLoaded = true;
+    }
   }
   if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
     await loadMiniRecorderRenderer(miniWindow);
