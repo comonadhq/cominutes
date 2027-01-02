@@ -1993,4 +1993,107 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       rmSync(baseDir, { recursive: true, force: true });
     }
   });
+
+  test("canonicalizes existing directory case on case-insensitive filesystems so restore locks coordinate across casing variants", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "cominutes-case-scope-"));
+    try {
+      const mixedDir = join(baseDir, "CaseTarget");
+      const lowerDir = join(baseDir, "casetarget");
+      mkdirSync(mixedDir, { recursive: true });
+
+      if (process.platform === "darwin") {
+        expect(
+          createBunBlobFsAdapter("/private/TMP/missing-round4/vault")
+            .lockScopeKey,
+        ).toBe(
+          createBunBlobFsAdapter("/private/tmp/missing-round4/vault")
+            .lockScopeKey,
+        );
+      }
+
+      if (existsSync(lowerDir)) {
+        const crypto = createNodeCryptoAdapter();
+        const fsMixed = createBunBlobFsAdapter(
+          join(mixedDir, "missing-round4", "vault"),
+        );
+        const fsLower = createBunBlobFsAdapter(
+          join(lowerDir, "missing-round4", "vault"),
+        );
+        expect(fsLower.lockScopeKey).toBe(fsMixed.lockScopeKey);
+
+        let mixedSeq = 0;
+        let lowerSeq = 0;
+        const storeMixed = createBlobStore({
+          fs: fsMixed,
+          hash: crypto,
+          nextTempName: () => `tmp-mixed-${++mixedSeq}`,
+        });
+        const storeLower = createBlobStore({
+          fs: fsLower,
+          hash: crypto,
+          nextTempName: () => `tmp-lower-${++lowerSeq}`,
+        });
+
+        const exclusive = await storeMixed.acquireExclusiveRestore();
+        let lowerFinished = false;
+        const lowerPut = storeLower
+          .putBlob({ chunks: [new TextEncoder().encode("OggS-case-lock")] })
+          .then((res) => {
+            lowerFinished = true;
+            return res;
+          });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(lowerFinished).toBe(false);
+        exclusive.release();
+        const putRes = await lowerPut;
+        expect(putRes.ok).toBe(true);
+      }
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not report a false wait-for cycle when a prior cross-handle write hands off the file lock to a transaction", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-handoff-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const sqlA = createBunSqliteAdapter(dbPath);
+      const sqlB = createBunSqliteAdapter(dbPath);
+      try {
+        const repoA = createVaultRepository(sqlA);
+        expect((await repoA.initialize()).ok).toBe(true);
+        expect(
+          (
+            await sqlA.exec(
+              "CREATE TABLE kv (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);",
+            )
+          ).ok,
+        ).toBe(true);
+        expect(
+          (await sqlA.run("INSERT INTO kv (id, n) VALUES (1, 0)")).ok,
+        ).toBe(true);
+
+        for (let i = 1; i <= 10; i += 1) {
+          const [writeRes, getTxRes] = await Promise.all([
+            sqlB.run("UPDATE kv SET n = ? WHERE id = 1", [i]),
+            sqlA.transaction(async () => sqlB.get("SELECT 1 AS x")),
+          ]);
+          expect(writeRes.ok).toBe(true);
+          expect(getTxRes).toEqual(ok({ x: 1 }));
+
+          const [writeRes2, execTxRes] = await Promise.all([
+            sqlB.run("UPDATE kv SET n = ? WHERE id = 1", [i + 100]),
+            sqlA.transaction(async () => sqlB.exec("SELECT 1")),
+          ]);
+          expect(writeRes2.ok).toBe(true);
+          expect(execTxRes).toEqual(ok(undefined));
+        }
+      } finally {
+        sqlA.close();
+        sqlB.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -153,21 +153,33 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     fileKey: string | undefined,
     task: () => Promise<T>,
   ): Promise<T> {
+    let decremented = false;
+    const decrement = (): void => {
+      if (decremented || fileKey === undefined) {
+        return;
+      }
+      decremented = true;
+      const remaining = (queuedFileWrites.get(fileKey) ?? 1) - 1;
+      if (remaining <= 0) {
+        queuedFileWrites.delete(fileKey);
+      } else {
+        queuedFileWrites.set(fileKey, remaining);
+      }
+    };
     if (fileKey !== undefined) {
       queuedFileWrites.set(fileKey, (queuedFileWrites.get(fileKey) ?? 0) + 1);
     }
     return enqueueAdapter(async () => {
       try {
-        return await withScopedWriteLock(fileKey, task);
-      } finally {
-        if (fileKey !== undefined) {
-          const remaining = (queuedFileWrites.get(fileKey) ?? 1) - 1;
-          if (remaining <= 0) {
-            queuedFileWrites.delete(fileKey);
-          } else {
-            queuedFileWrites.set(fileKey, remaining);
+        return await withScopedWriteLock(fileKey, async () => {
+          try {
+            return await task();
+          } finally {
+            decrement();
           }
-        }
+        });
+      } finally {
+        decrement();
       }
     });
   }

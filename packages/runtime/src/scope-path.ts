@@ -3,10 +3,16 @@ import { dirname } from "node:path";
 
 const MAX_SYMLINK_HOPS = 40;
 
+function realpathNative(target: string): string {
+  return typeof realpathSync.native === "function"
+    ? realpathSync.native(target)
+    : realpathSync(target);
+}
+
 function canonicalBaseDir(): string {
   const cwd = process.cwd();
   try {
-    return realpathSync(cwd);
+    return realpathNative(cwd);
   } catch {
     return cwd;
   }
@@ -27,13 +33,17 @@ export function canonicalScopePath(targetPath: string): string {
       continue;
     }
     const candidate = resolved === "/" ? `/${seg}` : `${resolved}/${seg}`;
-    let isSymlink = false;
+    let stat: ReturnType<typeof lstatSync> | undefined;
     try {
-      isSymlink = lstatSync(candidate).isSymbolicLink();
+      stat = lstatSync(candidate);
     } catch {
-      isSymlink = false;
+      stat = undefined;
     }
-    if (isSymlink && hops < MAX_SYMLINK_HOPS) {
+    if (
+      stat !== undefined &&
+      stat.isSymbolicLink() &&
+      hops < MAX_SYMLINK_HOPS
+    ) {
       try {
         const rawLink = readlinkSync(candidate);
         hops += 1;
@@ -41,6 +51,15 @@ export function canonicalScopePath(targetPath: string): string {
           resolved = "/";
         }
         queue.unshift(...rawLink.split("/"));
+        continue;
+      } catch {
+        resolved = candidate;
+        continue;
+      }
+    }
+    if (stat !== undefined && !stat.isSymbolicLink()) {
+      try {
+        resolved = realpathNative(candidate);
         continue;
       } catch {
         resolved = candidate;
