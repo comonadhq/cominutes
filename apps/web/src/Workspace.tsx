@@ -1,6 +1,5 @@
 import { CoMinutesWordmark, formatAudioOffsetMs as clock } from "@cominutes/ui";
 import {
-  memo,
   useEffect,
   useImperativeHandle,
   useRef,
@@ -9,6 +8,7 @@ import {
 } from "react";
 import { Icon } from "./Icon";
 import { duration, position, search, turns, type Posting } from "./meeting";
+import { TrackWave } from "./Scenes";
 
 function usePlayback() {
   const [seconds, setTime] = useState(5);
@@ -145,44 +145,23 @@ function usePlayback() {
   };
 }
 
-const Signal = memo(function Signal({ mic }: { mic: boolean }) {
-  return (
-    <svg viewBox="0 0 960 34" preserveAspectRatio="none" aria-hidden="true">
-      {Array.from({ length: 320 }, (_, i) => {
-        const loud = (Math.floor(i / 80) % 2 === 0) === mic;
-        const scale =
-          Math.abs(Math.sin(i * 78.233 + Number(mic)) * 438.5453) % 1;
-        const h =
-          1 +
-          scale * (loud ? 15 : 3) * (0.3 + 0.7 * Math.abs(Math.sin(i * 0.114)));
-        return (
-          <path
-            key={i}
-            d={`M${i * 3 + 1} ${17 - h}v${h * 2}`}
-            strokeWidth="1.9"
-            strokeLinecap="round"
-            stroke="currentColor"
-          />
-        );
-      })}
-    </svg>
-  );
-});
-
 export function Workspace({
   index,
   cloud,
   onToggle,
+  onPlaying,
   ref,
 }: {
   ref?: Ref<() => void>;
   index: readonly Posting[];
   cloud: boolean;
   onToggle: () => void;
+  onPlaying?: (isPlaying: boolean) => void;
 }) {
   const player = usePlayback();
   const { seconds, playing, play } = player;
   useImperativeHandle(ref, () => () => jump(0));
+  useEffect(() => onPlaying?.(playing), [onPlaying, playing]);
   const active = position(seconds);
   const input = useRef<HTMLInputElement>(null);
   const [query, filter] = useState("");
@@ -239,7 +218,7 @@ export function Workspace({
       </div>
       <div className="deck">
         <div className="flex items-center justify-between gap-3">
-          <h2>Product sync</h2>
+          <h3 className="meeting-title">Product sync</h3>
           <span className="meta">Mac Dual-Track · 48 kHz</span>
         </div>
         <div className="player">
@@ -254,8 +233,7 @@ export function Workspace({
             </span>
           </div>
           <div className="waves">
-            <Signal mic />
-            <Signal mic={false} />
+            <TrackWave isPlaying={playing} progress={seconds / duration} />
             <div
               className="future"
               style={{ left: (seconds / duration) * 100 + "%" }}
@@ -300,10 +278,10 @@ export function Workspace({
       </div>
       <div className="panes">
         <section>
-          <h3>
+          <h4 className="pane-title">
             <Icon name="wave" />
             Transcript{searching && <small>{hits.length} results</small>}
-          </h3>
+          </h4>
           {turns
             .filter((line) => !searching || hits.includes(line.start))
             .map((line) => (
@@ -337,16 +315,16 @@ export function Workspace({
           {searching && !hits.length && <p>No matching words. Try “Friday”.</p>}
         </section>
         <section className="minutes">
-          <h3>
+          <h4 className="pane-title">
             <Icon name="note" />
             Minutes
-          </h3>
+          </h4>
           {turns.map(({ start, minute }) => {
             if (!minute) return null;
             const label = clock(start * 1000);
             return (
               <div key={start}>
-                <h4>{minute.kind}</h4>
+                <h5>{minute.kind}</h5>
                 <p>
                   {minute.summary}{" "}
                   <button

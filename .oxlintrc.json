@@ -3,6 +3,8 @@
   "ignorePatterns": [
     "**/node_modules/**",
     "**/dist/**",
+    "**/.next/**",
+    "**/next-env.d.ts",
     "**/.expo/**",
     ".cursor/astack/**",
     ".cursor/skills/**"

@@ -1,37 +1,43 @@
 import { useState } from "react";
 import { Icon } from "./Icon";
+import { Status } from "./Status";
 
 const query = { text: "launch", limit: 5 };
 const operation = "searchTranscripts";
 const doors = [
   {
     name: "Desktop",
+    release: "first",
     owner: true,
     tip: "On Mac, press ⌘ K and enter “launch”. Select a hit to jump to its audio.",
     sample: JSON.stringify({ operation, query }, null, 2),
   },
   {
     name: "Mobile",
+    release: "planned",
     owner: true,
-    tip: "Native Expo preview. Search for “launch” and tap a result to play that moment.",
+    tip: "Mobile app preview. Search for “launch” and tap a result to play that moment.",
     sample: JSON.stringify({ operation, query }, null, 2),
   },
   {
     name: "CLI",
+    release: "first",
     owner: true,
     tip: "Run the local CLI against your vault. Use JSON output in a script.",
     sample: `cominutes search "${query.text}" --limit ${query.limit} --json`,
   },
   {
     name: "HTTP /v1",
+    release: "planned",
     owner: false,
-    tip: "Scoped API preview. The search request body uses the same text and limit fields.",
+    tip: "Web API preview. The search request uses the same text and limit fields.",
     sample: JSON.stringify(query, null, 2),
   },
   {
     name: "OAuth 2.1 MCP",
+    release: "planned",
     owner: false,
-    tip: "Tool call preview for OpenAI, Anthropic and Cursor via /mcp. OAuth 2.1 with PKCE grants scoped access.",
+    tip: "Preview for AI assistants such as OpenAI, Anthropic and Cursor. You sign in with OAuth 2.1 and grant limited access.",
     sample: JSON.stringify(
       {
         jsonrpc: "2.0",
@@ -58,6 +64,7 @@ function Example({ door }: { door: Door }) {
   return (
     <div className="split">
       <div className="blockpad">
+        <Status release={door.release} />
         <h3>{door.name}</h3>
         <p>{door.tip}</p>
         <h4 className="mt-6">
@@ -66,12 +73,12 @@ function Example({ door }: { door: Door }) {
         <p>
           {door.owner
             ? "The vault owner can delete recordings, change policies and export the vault."
-            : "Read-only by default. No delete, secret, voiceprint or privacy downgrade tools."}
+            : "Read-only by default. It can’t delete recordings, read secrets or voiceprints, or loosen privacy settings."}
         </p>
       </div>
       <div className="blockpad codebox">
         <div className="flex items-center justify-between gap-2">
-          <code>vault:read</code>
+          <code>CapabilityContract · vault:read</code>
           <button onClick={copy}>
             <Icon name="copy" size={14} />
             {label}

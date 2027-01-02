@@ -54,7 +54,11 @@
     "apps/web/tests/deploy.test.ts",
     "tests/b10-s1.test.ts",
     "tests/b07-s1.test.ts",
-    "tests/b06-s1.test.ts"
+    "tests/b06-s1.test.ts",
+    "apps/web/tests/site.test.tsx",
+    "apps/web/tests/shell.test.tsx",
+    "apps/web/tests/stage.test.tsx",
+    "apps/web/tests/gpu.test.ts"
   ],
   "links": [
     {
@@ -268,6 +272,40 @@
     {
       "criterion": "I4.3",
       "controls": ["b06-recovery"]
+    },
+    {
+      "criterion": "WEB-SITE-1",
+      "controls": [
+        "web-prerender",
+        "web-schema",
+        "web-404",
+        "web-crawl",
+        "web-article"
+      ]
+    },
+    {
+      "criterion": "WEB-CONTENT-1",
+      "controls": ["web-legal", "web-voice", "web-status"]
+    },
+    {
+      "criterion": "WEB-SHELL-1",
+      "controls": ["web-focus", "web-theme", "web-analytics"]
+    },
+    {
+      "criterion": "WEB-ROUTE-1",
+      "controls": ["web-vercel", "web-noindex", "web-csp"]
+    },
+    {
+      "criterion": "WEB-GPU-1",
+      "controls": [
+        "web-gpu-static",
+        "web-gpu-gate",
+        "web-gpu-pause",
+        "web-gpu-fallback",
+        "web-gpu-motion",
+        "web-gpu-contrast",
+        "web-gpu-render"
+      ]
     }
   ],
   "exemptions": [

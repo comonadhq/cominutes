@@ -7,6 +7,8 @@ import {
   type PointerEvent,
 } from "react";
 import { Icon } from "./Icon";
+import { LiveWave } from "./Scenes";
+import { StatusRow } from "./Status";
 
 const tools = ["Pen", "Arrow", "Highlight", "Rectangle"] as const;
 type Tool = (typeof tools)[number];
@@ -314,17 +316,27 @@ export function Recorder() {
   const [tool, select] = useState<Tool>("Arrow");
   const [strokes, edit] = useState<readonly Stroke[]>([]);
   const [hidden, hide] = useState(false);
-  const [started] = useState(() => Date.now());
   const [now, tick] = useState(0);
+  const [isRecording, setRecording] = useState(true);
+  const elapsed = useRef(0);
+  const since = useRef<number | null>(null);
   const [events, log] = useState<Entry[]>([
     { at: 0, label: "You · Let’s look at weekly adoption." },
   ]);
+  const recorded = () =>
+    elapsed.current + (since.current === null ? 0 : Date.now() - since.current);
   useEffect(() => {
-    const id = window.setInterval(() => tick(Date.now() - started), 1000);
-    return () => window.clearInterval(id);
-  }, [started]);
+    if (!isRecording) return;
+    since.current = Date.now();
+    const id = window.setInterval(() => tick(recorded()), 1000);
+    return () => {
+      window.clearInterval(id);
+      elapsed.current = recorded();
+      since.current = null;
+    };
+  }, [isRecording]);
   function pin(label: string, slide?: readonly Stroke[]) {
-    const at = Date.now() - started;
+    const at = recorded();
     const event = slide ? { label, at, slide } : { label, at };
     log((items) => [event, ...items]);
     open("idle");
@@ -337,13 +349,19 @@ export function Recorder() {
   return (
     <div className="recorder card">
       <div className="stage">
+        <div className="status-list">
+          <StatusRow release="first">Two-track recording</StatusRow>
+          <StatusRow release="planned">
+            Screenshots, drawing and bookmarks
+          </StatusRow>
+        </div>
         <div className="relative">
           <Slide
             strokes={strokes}
             draw={drawing ? { tool, save: addStroke } : undefined}
           />
           <div className={drawing ? "hud parked" : "hud"}>
-            <time>
+            <time className={isRecording ? undefined : "held"}>
               <i />
               {formatAudioOffsetMs(now)}
             </time>
@@ -394,6 +412,29 @@ export function Recorder() {
               <Icon name="hide" />
             </button>
           </div>
+        </div>
+        <div className={isRecording ? "capture" : "capture held"}>
+          <div className="tracks">
+            <span>
+              <Icon name="mic" size={15} />
+              Local Mic
+            </span>
+            <span>
+              <Icon name="screen" size={15} />
+              System Audio
+            </span>
+          </div>
+          <LiveWave isRecording={isRecording} />
+          <button
+            aria-label={isRecording ? "Hold recording" : "Resume recording"}
+            title={isRecording ? "Hold recording" : "Resume recording"}
+            onClick={() => {
+              tick(recorded());
+              setRecording(!isRecording);
+            }}
+          >
+            <Icon name={isRecording ? "pause" : "play"} size={14} />
+          </button>
         </div>
         {drawing ? (
           <div className="controls">

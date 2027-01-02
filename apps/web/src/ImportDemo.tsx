@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Icon } from "./Icon";
+import { Status } from "./Status";
 
 const digest =
   "28352458e89d7adc9ee1a6c1a2e14475d13c88e98568abba4169bbe048420ade";
@@ -43,8 +44,9 @@ function Transfer({ ble }: { ble: boolean }) {
         <Icon name="wave" size={31} />
         <div>
           <strong>
-            {ble ? "Plaud Note · ProtocolV20" : "Plaud Export Importer"}
+            {ble ? "Plaud Note over Bluetooth" : "Plaud export archive"}
           </strong>
+          {ble && <code className="ident">ProtocolV20</code>}
           <p aria-live="polite">{messages[stage]}</p>
         </div>
       </div>
@@ -69,6 +71,7 @@ function Transfer({ ble }: { ble: boolean }) {
               </button>
             )}
             <button
+              className="guarded"
               disabled={stage !== "receipt"}
               onClick={() => set("confirm")}
             >
@@ -84,10 +87,12 @@ export function ImportDemo() {
   const [ble, select] = useState(true);
   return (
     <div className="card blockpad">
+      <Status release="first" />
       <h3>Bring recordings home.</h3>
       <p>
-        Pull a Plaud Note recording over BLE or import a ZIP. Only a verified
-        backup and its matching pull receipt unlock device deletion.
+        Pulling a recording leaves the original on the device. You can only
+        delete it there after you confirm, and only with a verified backup and
+        its matching receipt.
       </p>
       <div className="controls">
         <button aria-pressed={ble} onClick={() => select(true)}>

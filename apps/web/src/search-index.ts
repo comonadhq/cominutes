@@ -1,4 +1,4 @@
-import { turns, type Posting } from "./src/meeting.ts";
+import { turns, type Posting } from "./meeting";
 
 interface IndexDatabase {
   exec(sql: string): unknown;

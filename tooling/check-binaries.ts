@@ -1,6 +1,11 @@
 import { spawnSync } from "node:child_process";
 
-const EXEMPT = [/^LICENSE$/, /^\.cursor\/astack\//, /^\.cursor\/skills\//];
+const EXEMPT = [
+  /^LICENSE$/,
+  /^\.cursor\/astack\//,
+  /^\.cursor\/skills\//,
+  /^apps\/web\/public\/(?:og-image\.png|favicon\.ico)$/,
+];
 
 function trackedFiles(): string[] {
   const listed = spawnSync("git", ["ls-files", "-z"], { encoding: "buffer" });
@@ -13,22 +18,36 @@ function trackedFiles(): string[] {
     .filter((path) => path !== "");
 }
 
-function isBinary(path: string): boolean {
-  const probed = spawnSync("file", ["--mime", path], { encoding: "utf8" });
-  return probed.stdout.includes("charset=binary");
+const BATCH = 100;
+
+function findBinaries(paths: string[]): string[] {
+  const probed = spawnSync("file", ["--mime", "--brief", "--", ...paths], {
+    encoding: "utf8",
+  });
+  if (probed.status !== 0) {
+    throw new Error("file --mime failed");
+  }
+  const types = probed.stdout.trimEnd().split("\n");
+  if (types.length !== paths.length) {
+    throw new Error("file --mime returned an unexpected number of results");
+  }
+  return paths.filter((_, i) => types[i]?.includes("charset=binary"));
 }
 
 function main(): number {
-  let failed = 0;
-  for (const path of trackedFiles()) {
-    if (EXEMPT.some((pattern) => pattern.test(path))) continue;
-    if (isBinary(path)) {
-      process.stderr.write(`binary file not allowed: ${path}\n`);
-      failed = 1;
-    }
+  const paths = trackedFiles().filter(
+    (path) => !EXEMPT.some((pattern) => pattern.test(path)),
+  );
+  const binaries: string[] = [];
+  for (let i = 0; i < paths.length; i += BATCH) {
+    binaries.push(...findBinaries(paths.slice(i, i + BATCH)));
   }
-  if (failed === 0) process.stdout.write("binaries: 0 tracked binary files\n");
-  return failed;
+  for (const path of binaries) {
+    process.stderr.write(`binary file not allowed: ${path}\n`);
+  }
+  if (binaries.length > 0) return 1;
+  process.stdout.write("binaries: 0 tracked binary files\n");
+  return 0;
 }
 
 if (import.meta.main) {

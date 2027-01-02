@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { buildIndex } from "../search-index";
+import { buildIndex } from "../src/search-index";
 import { search, position } from "../src/meeting";
 
 test("[control:web-search] FTS5 terms intersect within one speaker turn and resolve to its audio offset", () => {

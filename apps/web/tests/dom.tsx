@@ -2,7 +2,10 @@ import { onTestFinished } from "bun:test";
 import { Window } from "happy-dom";
 import { act, type ReactElement } from "react";
 
-export async function mount(node: ReactElement) {
+export async function mount(
+  node: ReactElement,
+  prepare: () => void = () => {},
+) {
   const win = new Window({ url: "http://localhost/" });
   const saved = new Map<string, PropertyDescriptor | undefined>();
   for (const [key, value] of Object.entries({
@@ -29,6 +32,7 @@ export async function mount(node: ReactElement) {
     }
     await win.happyDOM.close();
   });
+  prepare();
   await act(async () => root.render(node));
   return () => act(() => root.render(null));
 }

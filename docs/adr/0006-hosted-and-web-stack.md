@@ -25,6 +25,12 @@ This repository does not add production deploy workflows until the control plane
 
 Later `apps/web`, `apps/connect`, `apps/mirror`, `packages/domain`, `packages/db` and `packages/supabase` stay in this Bun workspace and keep Effect out of the web client.
 
+> Amended 2027-01-02: `apps/web` uses the Next.js App Router with React 19, TypeScript and Tailwind CSS 4. `next build` generates each public page as static HTML. The Next.js Metadata API writes the search and social tags. A route handler serves the waitlist endpoint. `apps/web/next.config.ts` holds the analytics rewrites and the response headers.
+>
+> `apps/web` imports no Effect and no workspace package that uses Effect. `tooling/boundaries.ts` enforces this rule.
+>
+> Next.js replaces Vite and its custom pre-render step. Static Next.js pages contain inline hydration scripts. The content security policy therefore allows inline scripts.
+
 ## Domain and effects
 
 Terms. Mode 1, Mode 2, Vault Hub.

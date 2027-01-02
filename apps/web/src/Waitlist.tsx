@@ -1,3 +1,5 @@
+"use client";
+
 import { useState, type FormEvent } from "react";
 import { CoMinutesLogo } from "@cominutes/ui";
 import { Icon } from "./Icon";
@@ -14,7 +16,13 @@ async function register(email: string, website: string) {
 }
 
 type State = "ready" | "pending" | "accepted" | "invalid" | "unavailable";
-export function Waitlist({ submit = register }: { submit?: typeof register }) {
+export function Waitlist({
+  submit = register,
+  onClose,
+}: {
+  submit?: typeof register;
+  onClose?: () => void;
+}) {
   const [state, set] = useState<State>("ready");
   async function join(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -43,11 +51,7 @@ export function Waitlist({ submit = register }: { submit?: typeof register }) {
   }
   return (
     <div className="signup">
-      <button
-        className="dismiss"
-        aria-label="Close waitlist"
-        onClick={(event) => event.currentTarget.closest("dialog")?.close()}
-      >
+      <button className="dismiss" aria-label="Close waitlist" onClick={onClose}>
         <Icon name="close" size={20} />
       </button>
       <CoMinutesLogo size={38} />
@@ -56,12 +60,7 @@ export function Waitlist({ submit = register }: { submit?: typeof register }) {
           <>
             <h2 id="signup-title">You’re on the waitlist.</h2>
             <p>We’ll email you when CoMinutes for Mac is ready.</p>
-            <button
-              className="primary"
-              onClick={(event) =>
-                event.currentTarget.closest("dialog")?.close()
-              }
-            >
+            <button className="primary" onClick={onClose}>
               Done
             </button>
           </>
@@ -95,7 +94,11 @@ export function Waitlist({ submit = register }: { submit?: typeof register }) {
               </button>
               <small id="signup-policy">
                 We store your email with Resend for this release only. No
-                meeting data is collected.
+                meeting data is collected. Read our{" "}
+                <a className="inline-link" href="/privacy">
+                  privacy policy
+                </a>
+                .
               </small>
             </form>
           </>

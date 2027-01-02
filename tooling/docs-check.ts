@@ -12,11 +12,17 @@ const FORBIDDEN = [
   "Vetro",
 ];
 
+const PUBLIC_CONTACTS = [
+  ["hello", "cominutes.com"],
+  ["privacy", "plaud.ai"],
+].map((parts) => parts.join("@"));
+
 const SKIP = new Set([
   "node_modules",
   ".git",
   ".cursor",
   "dist",
+  ".next",
   ".turbo",
   "pack-stage",
   "release",
@@ -32,7 +38,8 @@ function walk(dir: string, files: string[]): void {
       continue;
     }
     if (path.endsWith("tooling/docs-check.ts")) continue;
-    if (/\.(?:md|ts|tsx|json|yml|yaml|toml)$/.test(entry)) files.push(path);
+    if (/\.(?:md|ts|tsx|json|yml|yaml|toml|txt|xml|html)$/.test(entry))
+      files.push(path);
   }
 }
 
@@ -62,7 +69,9 @@ function main(): number {
         failed = 1;
       }
     }
-    if (/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i.test(text)) {
+    const addresses =
+      text.match(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi) ?? [];
+    if (addresses.some((address) => !PUBLIC_CONTACTS.includes(address))) {
       if (!file.endsWith("LICENSE") && !file.includes("docs/adr/")) {
         process.stderr.write(`docs: email-like string in ${file}\n`);
         failed = 1;

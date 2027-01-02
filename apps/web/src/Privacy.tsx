@@ -1,10 +1,12 @@
-import { describeVisibilityTier } from "@cominutes/ui";
 import { useState } from "react";
 import { Icon } from "./Icon";
+import { formal } from "./links";
+import { Status } from "./Status";
 
 export type TextPolicy = { cloud: boolean; onToggle: () => void };
 export type Model = {
   name: string;
+  title: string;
   meaning: string;
   source: string;
   rules: readonly string[];
@@ -16,15 +18,33 @@ const tiers = [
   "CloudMirrorPlaintext",
 ] as const;
 type Tier = (typeof tiers)[number];
+const visibility: Record<Tier, { label: string; summary: string }> = {
+  LocalOnly: {
+    label: "Private",
+    summary:
+      "Stays on your devices and your own hub. AI assistants can’t read it and nothing is copied to the cloud.",
+  },
+  HubMcpOnly: {
+    label: "Through my hub",
+    summary:
+      "Assistants you’ve approved can read it through your own hub. Nothing is copied to the cloud.",
+  },
+  CloudMirrorEncrypted: {
+    label: "Encrypted copy",
+    summary:
+      "An encrypted copy goes to the cloud. Only your devices, or a connector you run, can decrypt it.",
+  },
+  CloudMirrorPlaintext: {
+    label: "Readable copy",
+    summary:
+      "A readable copy of the text goes to the cloud. Approved assistants can read it while your hub is off.",
+  },
+};
 function nextTier(current: Tier) {
   return tiers[tiers.indexOf(current) + 1] ?? "LocalOnly";
 }
 
-export function Privacy({
-  cloud,
-  onToggle,
-  models,
-}: TextPolicy & { models: readonly Model[] }) {
+export function Privacy({ cloud, onToggle }: TextPolicy) {
   const [audio, allow] = useState(false);
   const [tier, change] = useState<Tier>("LocalOnly");
   const mirror =
@@ -33,9 +53,10 @@ export function Privacy({
     <div className="card">
       <div className="split">
         <div className="blockpad">
+          <Status release="first" />
           <h3>
             <Icon name="lock" />
-            Recording policies
+            Where AI runs
           </h3>
           {[
             {
@@ -54,11 +75,17 @@ export function Privacy({
             >
               {row.label}
               <span>
-                {row.active ? "CloudAllowed" : "LocalOnly"}
+                <b>
+                  {row.active ? "Cloud allowed" : "On this Mac"}
+                  <code>{row.active ? "CloudAllowed" : "LocalOnly"}</code>
+                </b>
                 <i />
               </span>
             </button>
           ))}
+          <div className="later">
+            <Status release="planned" />
+          </div>
           <button
             className="policy"
             aria-label="MCP Visibility"
@@ -66,11 +93,14 @@ export function Privacy({
           >
             <span>MCP Visibility</span>
             <span>
-              {tier}
+              <b>
+                {visibility[tier].label}
+                <code>{tier}</code>
+              </b>
               <Icon name="arrow" size={14} />
             </span>
           </button>
-          <p aria-live="polite">{describeVisibilityTier(tier).summary}</p>
+          <p aria-live="polite">{visibility[tier].summary}</p>
         </div>
         <div className="blockpad meter" aria-live="polite">
           <h3>
@@ -102,34 +132,43 @@ export function Privacy({
           ))}
           <p>
             {audio
-              ? "Cloud speech workers can receive audio."
-              : "Cloud speech workers are blocked."}{" "}
+              ? "Cloud speech services can receive audio."
+              : "Cloud speech services are blocked."}{" "}
             {cloud
-              ? "Text can use a cloud model."
-              : "Text inference stays local."}
+              ? "Text can go to a cloud model."
+              : "Text stays on your Mac."}
           </p>
         </div>
       </div>
-      <div className="models">
-        <h3>
-          <Icon name="shield" />
-          Safety checks in TLA+
-        </h3>
-        <p>
-          TLC checks these invariants within bounded models. Open a model to
-          inspect the rules and the transitions they cover.
-        </p>
-        {models.map((model) => (
-          <details key={model.name}>
-            <summary>
-              {model.name}
-              <span>{model.rules.join(" · ")}</span>
-            </summary>
-            <p>{model.meaning}</p>
-            <pre tabIndex={0}>{model.source}</pre>
-          </details>
-        ))}
-      </div>
+    </div>
+  );
+}
+
+export function Models({ models }: { models: readonly Model[] }) {
+  return (
+    <div className="card models">
+      <h3>
+        <Icon name="shield" />
+        Safety checks in TLA+
+      </h3>
+      <p>
+        The TLC model checker tests these rules. Open a model to read its
+        source, or{" "}
+        <a className="inline-link" href={formal}>
+          browse all the formal models
+        </a>
+        .
+      </p>
+      {models.map((model) => (
+        <details key={model.name}>
+          <summary>
+            {model.title}
+            <span>{[model.name, ...model.rules].join(" · ")}</span>
+          </summary>
+          <p>{model.meaning}</p>
+          <pre tabIndex={0}>{model.source}</pre>
+        </details>
+      ))}
     </div>
   );
 }

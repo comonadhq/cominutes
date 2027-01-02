@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Icon } from "./Icon";
+import { Status } from "./Status";
 const requests = [
   {
     prompt: "Draft in Gmail",
@@ -41,10 +42,12 @@ export function Assistant() {
   }
   return (
     <div className="card blockpad">
+      <Status release="planned" />
       <h3>Review every handoff.</h3>
       <p>
-        The meeting assistant cites its sources. ExternalMcp asks before a
-        draft, invite or issue sends meeting details outside your vault.
+        The meeting assistant cites its sources. It asks before a draft, invite
+        or issue sends meeting details outside your vault.{" "}
+        <code className="ident">ExternalMcp</code>
       </p>
       <div className="controls">
         {requests.map((r) => (

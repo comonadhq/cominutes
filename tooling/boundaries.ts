@@ -146,6 +146,7 @@ export function findForbiddenImports(source: string): string[] {
 const SKIP_DIRS = new Set([
   "node_modules",
   "dist",
+  ".next",
   "tests",
   "__tests__",
   ".turbo",
@@ -259,11 +260,15 @@ export function scanZeroEffect(root: string): BoundaryFinding[] {
     FORBIDDEN_CONTRACT_DEPS,
   ];
   const uiPatterns = [FORBIDDEN_EFFECT, FORBIDDEN_RUNTIME];
+  const webDir = join(root, "apps", "web");
+  const webPatterns = [FORBIDDEN_EFFECT, FORBIDDEN_CONTRACT_DEPS];
   return [
     ...scanPackageSources(root, contractsDir, contractsPatterns),
     ...scanPackageManifest(root, contractsDir, contractsPatterns),
     ...scanPackageSources(root, uiDir, uiPatterns),
     ...scanPackageManifest(root, uiDir, uiPatterns),
+    ...scanPackageSources(root, webDir, webPatterns),
+    ...scanPackageManifest(root, webDir, webPatterns),
   ];
 }
 
@@ -297,7 +302,7 @@ function main(): number {
   const findings = scanWorkspaceBoundaries(process.cwd());
   if (findings.length === 0) {
     process.stdout.write(
-      "boundaries: 0 forbidden imports across core, contracts, ui and ui-sdk seam\n",
+      "boundaries: 0 forbidden imports across core, contracts, ui, web and ui-sdk seam\n",
     );
     return 0;
   }

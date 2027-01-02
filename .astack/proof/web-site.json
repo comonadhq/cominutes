@@ -1,0 +1,325 @@
+{
+  "version": 1,
+  "change": "web-site",
+  "base": "d9667c0976afb7af08cca5b55043036c6473cac9",
+  "scope": [
+    {
+      "path": "apps/web/**",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": ".astack/proof-coverage.json",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": "docs/web-spec.md",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": ".astack/proof/b06-s1-mobile-capture.json",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": ".astack/proof/web-site.json",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": "tooling/check-binaries.test.ts",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": "tooling/check-binaries.ts",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": "apps/web/src/content/**",
+      "obligation": "WEB-CONTENT-1"
+    },
+    {
+      "path": "tooling/docs-check.ts",
+      "obligation": "WEB-CONTENT-1"
+    },
+    {
+      "path": "apps/web/src/Shell.tsx",
+      "obligation": "WEB-SHELL-1"
+    },
+    {
+      "path": "apps/web/tests/shell.test.tsx",
+      "obligation": "WEB-SHELL-1"
+    },
+    {
+      "path": "vercel.json",
+      "obligation": "WEB-ROUTE-1"
+    },
+    {
+      "path": "apps/web/tests/deploy.test.ts",
+      "obligation": "WEB-ROUTE-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/gpu/**",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/lifecycle.ts",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/Stage.tsx",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/src/Scenes.tsx",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/tests/stage.test.tsx",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "apps/web/tests/gpu.test.ts",
+      "obligation": "WEB-GPU-1"
+    },
+    {
+      "path": "api/**",
+      "obligation": "WEB-WAITLIST-1"
+    },
+    {
+      "path": "apps/web/src/subscribe.ts",
+      "obligation": "WEB-WAITLIST-1"
+    },
+    {
+      "path": "apps/web/src/app/api/**",
+      "obligation": "WEB-WAITLIST-1"
+    },
+    {
+      "path": "apps/web/tests/waitlist.test.tsx",
+      "obligation": "WEB-WAITLIST-1"
+    },
+    {
+      "path": "apps/web/next.config.ts",
+      "obligation": "WEB-ROUTE-1"
+    },
+    {
+      "path": "apps/web/vercel.json",
+      "obligation": "WEB-ROUTE-1"
+    },
+    {
+      "path": "apps/web/ignore-build.sh",
+      "obligation": "WEB-DEPLOY-1"
+    },
+    {
+      "path": "docs/adr/0006-hosted-and-web-stack.md",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": ".gitignore",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": ".oxlintrc.json",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": "tooling/boundaries.ts",
+      "obligation": "WEB-SITE-1"
+    },
+    {
+      "path": "tooling/boundaries.test.ts",
+      "obligation": "WEB-SITE-1"
+    }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/web/src/App.tsx",
+      "symbol": "App"
+    },
+    "terms": [
+      "Minutes",
+      "LocalOnly",
+      "InferencePolicy",
+      "McpVisibility",
+      "DesignTokens"
+    ],
+    "invariants": [
+      {
+        "name": "A LocalOnly recording blocks dispatch to cloud audio workers.",
+        "modelRef": "NoPostDowngradeDispatch"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0006-hosted-and-web-stack.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": [
+        "WEB-SITE-1",
+        "WEB-CONTENT-1",
+        "WEB-SHELL-1",
+        "WEB-ROUTE-1",
+        "WEB-GPU-1",
+        "WEB-WAITLIST-1",
+        "WEB-DEPLOY-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "Seconds",
+        "link": {
+          "path": "apps/web/tests/meeting.test.ts",
+          "symbol": "Seconds"
+        }
+      },
+      {
+        "name": "Cursor",
+        "link": {
+          "path": "apps/web/tests/meeting.test.ts",
+          "symbol": "Cursor"
+        }
+      },
+      {
+        "name": "SpokenWord",
+        "link": {
+          "path": "apps/web/tests/meeting.test.ts",
+          "symbol": "SpokenWord"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "position",
+        "from": "Seconds",
+        "to": "Cursor",
+        "link": {
+          "path": "apps/web/src/meeting.ts",
+          "symbol": "position"
+        },
+        "effects": []
+      },
+      {
+        "name": "spokenWord",
+        "from": "Cursor",
+        "to": "SpokenWord",
+        "link": {
+          "path": "apps/web/tests/meeting.test.ts",
+          "symbol": "spokenWord"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["spokenWord", "position"],
+        "op": "o"
+      }
+    ],
+    "equality": "Equal offsets produce structurally equal transcript positions and identical active words.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:web-cursor"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:web-cursor"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:web-cursor"
+      }
+    ],
+    "typedWitness": "apps/web/tests/meeting.test.ts"
+  },
+  "abstraction": {
+    "hides": "The sample player maps elapsed seconds to a speaker turn and word boundary.",
+    "callersKnow": [
+      "Citations and search results supply seconds in the synthetic recording.",
+      "The privacy meter simulates dispatch. Live writes are the waitlist signup and production analytics events."
+    ],
+    "deletionTest": "Without one shared cursor, search and playback can highlight different words at the same offset.",
+    "alternatives": [
+      {
+        "name": "Upload a recording for visitors to try",
+        "rejectedBecause": "A synthetic meeting keeps visitor audio off the server."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "apps/web/src/Privacy.tsx",
+          "symbol": "Privacy"
+        },
+        "modelAction": "SendCloudAudio"
+      }
+    ],
+    "omitted": [
+      "The simulator displays whether the policy permits dispatch. It runs no cloud jobs or cancellation queues."
+    ]
+  },
+  "model": {
+    "module": "formal/LocalOnlyBarrier.tla",
+    "config": "formal/LocalOnlyBarrier.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two stage policies for audio and text across generations 1 to 3",
+      "Four visibility values",
+      "In-flight cloud dispatches and weak-fairness downgrade draining"
+    ],
+    "fairness": [
+      "WF_vars(CancelInFlightCloudLease)",
+      "WF_vars(MirrorApplyTombstone)"
+    ],
+    "invariants": [
+      "TypeOK",
+      "NoForbiddenAudioCommit",
+      "NoForbiddenTextCommit",
+      "NoPostDowngradeDispatch",
+      "LocalOnlyAudioNeverInCloud",
+      "LocalOnlyTextNeverInCloud",
+      "LocalOnlyOrHubMcpNeverMirrored",
+      "PendingDowngradeConsistent",
+      "LocalOnlyBarrier"
+    ],
+    "properties": ["TombstoneEventuallyDrains", "CloudCancelEventuallyDrains"]
+  },
+  "negative": {
+    "file": "formal/LocalOnlyBarrier.tla",
+    "action": "SendCloudAudio",
+    "original": "/\\ audioPolicy = \"CloudAllowed\"",
+    "replacement": "/\\ TRUE",
+    "defect": "LocalOnly audio can dispatch to a cloud worker.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoPostDowngradeDispatch"
+    }
+  },
+  "limits": [
+    "TLC checks the bounded LocalOnly model shown in the demo. It does not verify the browser, Next.js, Vercel, Resend or Plausible.",
+    "The cursor witnesses cover sample timestamps. Interaction tests cover the rendered controls.",
+    "GPU tests use a mock device. They do not compare rendered pixels."
+  ]
+}

@@ -5,24 +5,26 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "lint": "oxlint --deny-warnings src tests"
+    "lint": "oxlint --deny-warnings src tests next.config.ts",
+    "shaders:check": "for f in ambient particles tracks live; do vgpu check src/gpu/$f.wgsl --require-validation || exit 1; done"
   },
   "dependencies": {
     "@cominutes/ui": "workspace:*",
+    "next": "16.5.3",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "vgpu": "0.7.1"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "catalog:",
+    "@tailwindcss/turbopack": "4.3.5",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
-    "@vitejs/plugin-react": "catalog:",
+    "@vgpu/wgsl": "0.7.1",
     "happy-dom": "catalog:",
-    "tailwindcss": "catalog:",
-    "vite": "catalog:"
+    "tailwindcss": "catalog:"
   }
 }
