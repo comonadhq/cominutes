@@ -2188,7 +2188,9 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
         expect(res.ok).toBe(false);
         if (!res.ok) {
           expect(res.error.kind).toBe("storage-error");
-          expect(res.error.message).toContain("EEXIST");
+          if (res.error.kind === "storage-error") {
+            expect(res.error.message).toContain("EEXIST");
+          }
         }
         expect(supervisor.getState()).toEqual({ status: "Idle" });
 
