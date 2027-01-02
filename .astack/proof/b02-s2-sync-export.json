@@ -1,7 +1,7 @@
 {
   "version": 1,
   "change": "b02-s2-sync-export",
-  "base": "9f5a63ebbd4483f6fd84ce10c1354ad4aa88fe98",
+  "base": "2826c240b40c504c79f3cb96b0de75ef7eb82493",
   "scope": [
     { "path": "packages/core/src/sync/**", "obligation": "SYNC-1" },
     { "path": "packages/core/tests/sync.test.ts", "obligation": "SYNC-1" },
