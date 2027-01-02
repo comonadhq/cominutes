@@ -629,6 +629,11 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
         [blobA.value.blobId, blobB.value.blobId],
       );
       expect(mutatePk.ok).toBe(false);
+      const nullPk = await sql.run(
+        `UPDATE blobs SET blob_id = NULL WHERE blob_id = ?`,
+        [blobA.value.blobId],
+      );
+      expect(nullPk.ok).toBe(false);
 
       // Zero-byte corruption invalidates cleanly with byte_length = 0
       const zeroInv = await repo.invalidateCorruptBlob(

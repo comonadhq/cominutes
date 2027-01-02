@@ -84,10 +84,10 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
       findForbiddenImports(
         'import type { Database } from "bun:sqlite";\nexport * from "electron";\nconst mod = require("expo-av");\nconst dyn = import("cloudflare:workers");\n',
       ),
-    ).toEqual(["electron", "expo-av", "cloudflare:workers", "bun:sqlite"]);
+    ).toEqual(["bun:sqlite", "electron", "expo-av", "cloudflare:workers"]);
   });
 
-  test("handles import.meta, regex literals, JSX apostrophes and inline type imports", () => {
+  test("handles import.meta, regex literals, JSX apostrophes, generics, import types and nested templates", () => {
     expect(
       findForbiddenImports(
         'if (import.meta.main) { const mod = await import("bun:sqlite"); }',
@@ -103,7 +103,12 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
     ).toEqual(["electron"]);
     expect(
       findForbiddenImports(
-        'import { type Database } from "bun:sqlite";\nconst tpl = `\nimport type { X } from "electron";\n`;',
+        'import type { Database } from\n"bun:sqlite";\nexport type App = import("electron").App;\nconst identity = <T>(value: T) => value;\n',
+      ),
+    ).toEqual(["bun:sqlite", "electron"]);
+    expect(
+      findForbiddenImports(
+        'import { type Database } from "bun:sqlite";\nconst tpl = `outer ${`inner\nimport type { X } from "electron";\n`}`;',
       ),
     ).toEqual(["bun:sqlite"]);
   });

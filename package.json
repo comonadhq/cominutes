@@ -13,6 +13,7 @@
       "tooling"
     ],
     "catalog": {
+      "@babel/parser": "7.29.21",
       "@manypkg/cli": "0.25.1",
       "@types/bun": "1.4.5",
       "@types/node": "22.19.1",
@@ -48,6 +49,7 @@
     "check": "bun tooling/gates.ts \"format=bun run format:check\" \"lint=bun run lint\" \"typecheck=bun run typecheck\" \"boundaries=bun run boundaries:check\" \"licenses=bun run licenses:check\" \"schema-drift=bun run schema:drift\" \"parity=bun run parity:doors\" \"docs=bun run docs:check\" \"binaries=bun run binaries:check\" \"test=bun run test\" \"build=bun run build\""
   },
   "devDependencies": {
+    "@babel/parser": "catalog:",
     "@manypkg/cli": "catalog:",
     "@types/bun": "catalog:",
     "@types/node": "catalog:",

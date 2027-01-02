@@ -5,6 +5,7 @@
     "": {
       "name": "cominutes",
       "devDependencies": {
+        "@babel/parser": "catalog:",
         "@manypkg/cli": "catalog:",
         "@types/bun": "catalog:",
         "@types/node": "catalog:",
@@ -108,6 +109,7 @@
     },
   },
   "catalog": {
+    "@babel/parser": "7.29.21",
     "@manypkg/cli": "0.25.1",
     "@types/bun": "1.4.5",
     "@types/node": "22.19.1",

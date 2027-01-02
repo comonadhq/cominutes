@@ -38,7 +38,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
   "PRAGMA synchronous = FULL;",
   "PRAGMA foreign_keys = ON;",
   `CREATE TABLE IF NOT EXISTS blobs (
-    blob_id TEXT PRIMARY KEY CHECK(length(blob_id) = 64),
+    blob_id TEXT PRIMARY KEY NOT NULL CHECK(length(blob_id) = 64),
     status TEXT NOT NULL CHECK(status IN ('Verified', 'Referenced', 'Quarantined')),
     byte_length INTEGER NOT NULL CHECK(
       (status = 'Quarantined' AND byte_length >= 0) OR
@@ -49,7 +49,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
   );`,
   `CREATE TABLE IF NOT EXISTS recordings (
-    recording_id TEXT PRIMARY KEY CHECK(length(recording_id) > 0),
+    recording_id TEXT PRIMARY KEY NOT NULL CHECK(length(recording_id) > 0),
     title TEXT NOT NULL,
     source TEXT NOT NULL CHECK(source IN (
       'desktop_macos',
@@ -97,7 +97,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     END;`,
   `CREATE TRIGGER IF NOT EXISTS forbid_blob_id_mutation
     BEFORE UPDATE OF blob_id ON blobs
-    WHEN NEW.blob_id != OLD.blob_id
+    WHEN NEW.blob_id IS NOT OLD.blob_id
     BEGIN
       SELECT RAISE(ABORT, 'blob_id is immutable');
     END;`,
@@ -126,7 +126,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     END;`,
   `CREATE TRIGGER IF NOT EXISTS demote_unreferenced_blob_after_track_update
     AFTER UPDATE OF blob_id ON recording_tracks
-    WHEN OLD.blob_id != NEW.blob_id
+    WHEN OLD.blob_id IS NOT NEW.blob_id
       AND NOT EXISTS (SELECT 1 FROM recording_tracks WHERE blob_id = OLD.blob_id)
     BEGIN
       UPDATE blobs SET status = 'Verified' WHERE blob_id = OLD.blob_id AND status = 'Referenced';
@@ -141,7 +141,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms >= 0)
   );`,
   `CREATE TABLE IF NOT EXISTS transcript_segments (
-    segment_id TEXT PRIMARY KEY CHECK(length(segment_id) > 0),
+    segment_id TEXT PRIMARY KEY NOT NULL CHECK(length(segment_id) > 0),
     recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
     track_role TEXT NOT NULL CHECK(track_role IN ('local_mic', 'system_audio', 'plaud_mixed')),
     speaker_label TEXT,
@@ -184,7 +184,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
       VALUES (NEW.rowid, NEW.text, NEW.recording_id, NEW.segment_id, NEW.track_role, NEW.start_ms, NEW.end_ms);
     END;`,
   `CREATE TABLE IF NOT EXISTS devices (
-    device_id TEXT PRIMARY KEY CHECK(length(device_id) = 36),
+    device_id TEXT PRIMARY KEY NOT NULL CHECK(length(device_id) = 36),
     label TEXT NOT NULL CHECK(length(label) > 0),
     public_key_hex TEXT NOT NULL UNIQUE CHECK(length(public_key_hex) = 64),
     status TEXT NOT NULL CHECK(status IN ('Paired', 'Revoked')),

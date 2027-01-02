@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { parse, type ParserPlugin } from "@babel/parser";
 
 export type BoundaryFinding = {
   readonly file: string;
@@ -16,104 +17,126 @@ const FORBIDDEN_RAW_UI_SDK = /^@ui-sdk(?:\/|$)/;
 const FORBIDDEN_CONTRACT_DEPS =
   /^(?:@cominutes\/(?:core|runtime|hub|worker|mcp|db|supabase)(?:\/|$))/;
 
-const TSX_TRANSPILER = new Bun.Transpiler({ loader: "tsx" });
-
-function stripBlockAndLineComments(source: string): string {
-  let out = "";
-  let i = 0;
-  while (i < source.length) {
-    const ch = source[i] ?? "";
-    const next = source[i + 1] ?? "";
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < source.length && source[i] !== "\n") i += 1;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (
-        i + 1 < source.length &&
-        !(source[i] === "*" && source[i + 1] === "/")
-      ) {
-        if (source[i] === "\n") out += "\n";
-        i += 1;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === "`") {
-      out += " ";
-      i += 1;
-      while (i < source.length) {
-        const t = source[i] ?? "";
-        if (t === "\\") {
-          i += 2;
-          continue;
-        }
-        if (t === "\n") {
-          out += "\n";
-        }
-        if (t === "`") {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      out += ch;
-      i += 1;
-      while (i < source.length) {
-        const q = source[i] ?? "";
-        if (q === "\\") {
-          out += q + (source[i + 1] ?? "");
-          i += 2;
-          continue;
-        }
-        out += q;
-        i += 1;
-        if (q === ch || q === "\n") break;
-      }
-      continue;
-    }
-    out += ch;
-    i += 1;
-  }
-  return out;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const TYPE_ONLY_IMPORT_EXPORT_RE =
-  /^[ \t]*(?:import|export)[ \t]+(?:type[ \t]+[\s\S]*?|\{[^}]*\btype\b[^}]*\})[ \t]+from[ \t]*["']([^"']+)["']/gm;
-
-function extractImportSpecifiers(source: string): string[] {
-  const specifiers: string[] = [];
-  const seen = new Set<string>();
-
-  const add = (spec: string): void => {
-    if (!seen.has(spec)) {
-      seen.add(spec);
-      specifiers.push(spec);
+function readStringLiteral(node: unknown): string | undefined {
+  if (!isRecord(node)) return undefined;
+  if (node["type"] === "StringLiteral" && typeof node["value"] === "string") {
+    return node["value"];
+  }
+  if (
+    node["type"] === "TemplateLiteral" &&
+    Array.isArray(node["expressions"]) &&
+    node["expressions"].length === 0 &&
+    Array.isArray(node["quasis"]) &&
+    node["quasis"].length === 1
+  ) {
+    const quasi = node["quasis"][0];
+    if (
+      isRecord(quasi) &&
+      isRecord(quasi["value"]) &&
+      typeof quasi["value"]["cooked"] === "string"
+    ) {
+      return quasi["value"]["cooked"];
     }
+  }
+  return undefined;
+}
+
+function parseModuleAst(source: string, fileName?: string): unknown {
+  const tsPlugins: ParserPlugin[] = ["typescript", "decorators-legacy"];
+  const tsxPlugins: ParserPlugin[] = ["typescript", "jsx", "decorators-legacy"];
+  const opts = {
+    sourceType: "unambiguous" as const,
+    allowReturnOutsideFunction: true,
+    errorRecovery: false,
   };
 
-  for (const imp of TSX_TRANSPILER.scanImports(source)) {
-    add(imp.path);
+  if (fileName !== undefined) {
+    const isJsx = /\.(?:tsx|jsx)$/.test(fileName);
+    return parse(source, { ...opts, plugins: isJsx ? tsxPlugins : tsPlugins });
   }
 
-  const withoutComments = stripBlockAndLineComments(source);
-  for (const match of withoutComments.matchAll(TYPE_ONLY_IMPORT_EXPORT_RE)) {
-    const spec = match[1];
-    if (spec !== undefined) {
-      add(spec);
+  try {
+    return parse(source, { ...opts, plugins: tsPlugins });
+  } catch {
+    return parse(source, { ...opts, plugins: tsxPlugins });
+  }
+}
+
+function extractImportSpecifiers(source: string, fileName?: string): string[] {
+  const ast = parseModuleAst(source, fileName);
+  const specifiers: string[] = [];
+
+  function visit(node: unknown): void {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (!isRecord(node)) return;
+
+    const nodeType = node["type"];
+    if (
+      nodeType === "ImportDeclaration" ||
+      nodeType === "ExportNamedDeclaration" ||
+      nodeType === "ExportAllDeclaration"
+    ) {
+      const spec = readStringLiteral(node["source"]);
+      if (spec !== undefined) specifiers.push(spec);
+    } else if (nodeType === "TSExternalModuleReference") {
+      const spec = readStringLiteral(node["expression"]);
+      if (spec !== undefined) specifiers.push(spec);
+    } else if (nodeType === "TSImportType") {
+      const spec = readStringLiteral(node["argument"]);
+      if (spec !== undefined) specifiers.push(spec);
+    } else if (nodeType === "ImportExpression") {
+      const spec = readStringLiteral(node["source"]);
+      if (spec !== undefined) specifiers.push(spec);
+    } else if (nodeType === "CallExpression") {
+      const callee = node["callee"];
+      const args = node["arguments"];
+      const isImportCall = isRecord(callee) && callee["type"] === "Import";
+      const isRequireCall =
+        isRecord(callee) &&
+        callee["type"] === "Identifier" &&
+        callee["name"] === "require";
+      if ((isImportCall || isRequireCall) && Array.isArray(args)) {
+        const spec = readStringLiteral(args[0]);
+        if (spec !== undefined) specifiers.push(spec);
+      }
+    }
+
+    for (const [key, value] of Object.entries(node)) {
+      if (
+        key === "loc" ||
+        key === "start" ||
+        key === "end" ||
+        key === "tokens" ||
+        key === "comments" ||
+        key === "extra"
+      ) {
+        continue;
+      }
+      if (typeof value === "object" && value !== null) {
+        visit(value);
+      }
     }
   }
 
+  visit(ast);
   return specifiers;
 }
 
-function matchSpecifiers(source: string, pattern: RegExp): string[] {
-  return extractImportSpecifiers(source).filter((spec) => pattern.test(spec));
+function matchSpecifiers(
+  source: string,
+  pattern: RegExp,
+  fileName?: string,
+): string[] {
+  return extractImportSpecifiers(source, fileName).filter((spec) =>
+    pattern.test(spec),
+  );
 }
 
 export function findForbiddenImports(source: string): string[] {
@@ -164,7 +187,7 @@ function scanPackageSources(
   const findings: BoundaryFinding[] = [];
   for (const file of files) {
     const source = readFileSync(file, "utf8");
-    const specifiers = extractImportSpecifiers(source);
+    const specifiers = extractImportSpecifiers(source, file);
     for (const pattern of patterns) {
       for (const specifier of specifiers) {
         if (pattern.test(specifier)) {
@@ -174,10 +197,6 @@ function scanPackageSources(
     }
   }
   return findings;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function scanPackageManifest(
