@@ -799,6 +799,7 @@ export function createPlaudExportImporter(
           let recordingAlreadyExists = false;
           let existingVerifiedBlobId: BlobId | undefined;
           let existingVerifiedAudioDurationMs = 0;
+          let existingTranscriptDurationMs = 0;
           let existingDurationMs = 0;
           let existingSegmentCount = 0;
 
@@ -846,6 +847,11 @@ export function createPlaudExportImporter(
               continue;
             }
             existingSegmentCount = segsRes.value.length;
+            for (const seg of segsRes.value) {
+              if (seg.endMs > existingTranscriptDurationMs) {
+                existingTranscriptDurationMs = seg.endMs;
+              }
+            }
           } else if (existing.error.kind !== "not-found") {
             errors.push({
               meetingKey: bucket.key,
@@ -857,12 +863,20 @@ export function createPlaudExportImporter(
           const needsAudio =
             existingVerifiedBlobId === undefined &&
             bucketCanAttachAudioNow(bucket, deps.audioTranscoder !== undefined);
-          const needsDurationRepair =
+          const needsAudioDurationRepair =
             recordingAlreadyExists &&
             existingVerifiedBlobId !== undefined &&
             existingVerifiedAudioDurationMs > 0 &&
             existingDurationMs !== existingVerifiedAudioDurationMs &&
             deps.updateRecordingDurationMs !== undefined;
+          const needsTranscriptDurationRepair =
+            recordingAlreadyExists &&
+            existingVerifiedBlobId === undefined &&
+            existingDurationMs === 0 &&
+            existingTranscriptDurationMs > 0 &&
+            deps.updateRecordingDurationMs !== undefined;
+          const needsDurationRepair =
+            needsAudioDurationRepair || needsTranscriptDurationRepair;
 
           let transcriptReadFailed = false;
           const rawTranscriptTexts: string[] = [];
@@ -1019,7 +1033,11 @@ export function createPlaudExportImporter(
           let audioDurationMs =
             existingVerifiedAudioDurationMs > 0
               ? existingVerifiedAudioDurationMs
-              : existingDurationMs;
+              : existingDurationMs > 0
+                ? existingDurationMs
+                : existingVerifiedBlobId === undefined
+                  ? existingTranscriptDurationMs
+                  : 0;
           let audioPeaks: WaveformPeaks | undefined;
           let reassembledSplit = false;
           let meetingAudioFailed = false;
@@ -1295,26 +1313,6 @@ export function createPlaudExportImporter(
               }
             }
 
-            if (
-              recordingAlreadyExists &&
-              audioDurationMs > 0 &&
-              existingDurationMs !== audioDurationMs &&
-              (newlyAttachedAudio || needsDurationRepair) &&
-              deps.updateRecordingDurationMs !== undefined
-            ) {
-              const updatedDuration = await deps.updateRecordingDurationMs(
-                recordingId,
-                audioDurationMs,
-              );
-              if (!updatedDuration.ok) {
-                errors.push({
-                  meetingKey: bucket.key,
-                  message: `Failed to update recording duration: ${updatedDuration.error}`,
-                });
-                continue;
-              }
-            }
-
             if (allSegments.length > 0) {
               const upserted = await deps.vault.upsertTranscriptSegments(
                 recordingId,
@@ -1328,6 +1326,34 @@ export function createPlaudExportImporter(
                 continue;
               }
               transcriptsImported += 1;
+            }
+
+            const newlyEstimatedTranscriptDuration =
+              recordingAlreadyExists &&
+              audioBlobId === undefined &&
+              existingDurationMs === 0 &&
+              allSegments.length > 0 &&
+              audioDurationMs > 0;
+            if (
+              recordingAlreadyExists &&
+              audioDurationMs > 0 &&
+              existingDurationMs !== audioDurationMs &&
+              (newlyAttachedAudio ||
+                needsDurationRepair ||
+                newlyEstimatedTranscriptDuration) &&
+              deps.updateRecordingDurationMs !== undefined
+            ) {
+              const updatedDuration = await deps.updateRecordingDurationMs(
+                recordingId,
+                audioDurationMs,
+              );
+              if (!updatedDuration.ok) {
+                errors.push({
+                  meetingKey: bucket.key,
+                  message: `Failed to update recording duration: ${updatedDuration.error}`,
+                });
+                continue;
+              }
             }
 
             let summaryPersistFailed = false;

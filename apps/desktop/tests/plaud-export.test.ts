@@ -1427,6 +1427,225 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
     }
   });
 
+  test("persists transcript-estimated duration when adding transcripts without audio, repairs interrupted updates, and preserves verified audio duration", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-tx-dur-"));
+    const exportDir = join(workDir, "export");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    const transcript31s = [
+      "00:00:00 Speaker 1",
+      "Opening note before audio arrives.",
+      "00:00:30 Speaker 2",
+      "Closing remark thirty seconds into the meeting.",
+    ].join("\n");
+
+    try {
+      const metadata = createDesktopMetadataStore(fixture.sql);
+      expect((await metadata.initialize()).ok).toBe(true);
+
+      const summaryThenTxDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-19 Summary Then Transcript",
+      );
+      await mkdir(summaryThenTxDir, { recursive: true });
+      await writeFile(
+        join(summaryThenTxDir, "summary.txt"),
+        "Initial summary imported before transcript arrives.",
+      );
+
+      const retryTxDurDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-20 Summary Then Interrupted Transcript Duration",
+      );
+      await mkdir(retryTxDurDir, { recursive: true });
+      await writeFile(
+        join(retryTxDurDir, "summary.txt"),
+        "Initial summary waiting for transcript and duration repair.",
+      );
+
+      const audioThenTxDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-21 Audio Then Longer Transcript",
+      );
+      await mkdir(audioThenTxDir, { recursive: true });
+      const ogg10000ms = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 500,
+        serial: 0x977,
+      });
+      const verified10s = verifyOggOpusBytes(ogg10000ms);
+      expect(verified10s.ok).toBe(true);
+      if (verified10s.ok) {
+        expect(verified10s.value.durationMs).toBe(10_000);
+      }
+      await writeFile(join(audioThenTxDir, "recording.ogg"), ogg10000ms);
+
+      const summaryRecId = plaudExportRecordingId(
+        "Recordings/2027-01-19 Summary Then Transcript",
+      );
+      const retryRecId = plaudExportRecordingId(
+        "Recordings/2027-01-20 Summary Then Interrupted Transcript Duration",
+      );
+      const audioRecId = plaudExportRecordingId(
+        "Recordings/2027-01-21 Audio Then Longer Transcript",
+      );
+
+      const durationUpdateCalls: Array<{
+        readonly recordingId: string;
+        readonly durationMs: number;
+      }> = [];
+      let failRetryOnce = true;
+
+      const importer = createPlaudExportImporter({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        tempRootDir: join(workDir, "tmp"),
+        hasSummary: async (id) => {
+          const r = await metadata.hasSummary(id);
+          return r.ok ? ok(r.value) : err(r.error.message);
+        },
+        hasSummaryFile: async (id, fileName) => {
+          const r = await metadata.hasSummaryFile(id, fileName);
+          return r.ok ? ok(r.value) : err(r.error.message);
+        },
+        onSummaryImported: async (summary) => {
+          const r = await metadata.upsertSummary(summary, 1_000);
+          return r.ok ? ok(undefined) : err(r.error.message);
+        },
+        updateRecordingDurationMs: async (recordingId, durationMs) => {
+          durationUpdateCalls.push({ recordingId, durationMs });
+          if (failRetryOnce && recordingId === retryRecId) {
+            failRetryOnce = false;
+            return err("simulated transcript duration update failure");
+          }
+          const r = await metadata.updateRecordingDurationMs(
+            recordingId,
+            durationMs,
+          );
+          return r.ok ? ok(undefined) : err(r.error.message);
+        },
+      });
+
+      const pass1 = await importer.importExport({ sourcePath: exportDir });
+      expect(pass1.ok).toBe(true);
+      if (!pass1.ok) return;
+      expect(pass1.value.errors).toEqual([]);
+      expect(pass1.value.imported).toBe(3);
+      expect(durationUpdateCalls).toEqual([]);
+
+      const summaryAfterPass1 = await fixture.vault.getRecording(summaryRecId);
+      const retryAfterPass1 = await fixture.vault.getRecording(retryRecId);
+      const audioAfterPass1 = await fixture.vault.getRecording(audioRecId);
+      expect(summaryAfterPass1.ok).toBe(true);
+      expect(retryAfterPass1.ok).toBe(true);
+      expect(audioAfterPass1.ok).toBe(true);
+      if (summaryAfterPass1.ok) {
+        expect(summaryAfterPass1.value.durationMs).toBe(0);
+        expect(summaryAfterPass1.value.tracks).toHaveLength(0);
+      }
+      if (retryAfterPass1.ok) {
+        expect(retryAfterPass1.value.durationMs).toBe(0);
+        expect(retryAfterPass1.value.tracks).toHaveLength(0);
+      }
+      if (audioAfterPass1.ok) {
+        expect(audioAfterPass1.value.durationMs).toBe(10_000);
+        expect(audioAfterPass1.value.tracks).toHaveLength(1);
+      }
+
+      await writeFile(join(summaryThenTxDir, "transcript.txt"), transcript31s);
+      await writeFile(join(retryTxDurDir, "transcript.txt"), transcript31s);
+      await writeFile(join(audioThenTxDir, "transcript.txt"), transcript31s);
+
+      const pass2 = await importer.importExport({ sourcePath: exportDir });
+      expect(pass2.ok).toBe(true);
+      if (!pass2.ok) return;
+      expect(pass2.value.imported).toBe(2);
+      expect(pass2.value.errors).toHaveLength(1);
+      expect(pass2.value.errors[0]?.meetingKey).toBe(
+        "Recordings/2027-01-20 Summary Then Interrupted Transcript Duration",
+      );
+
+      const summaryAfterPass2 = await fixture.vault.getRecording(summaryRecId);
+      const summarySegs =
+        await fixture.vault.listTranscriptSegments(summaryRecId);
+      expect(summaryAfterPass2.ok).toBe(true);
+      expect(summarySegs.ok).toBe(true);
+      if (summaryAfterPass2.ok) {
+        expect(summaryAfterPass2.value.durationMs).toBe(31_000);
+      }
+      if (summarySegs.ok) {
+        expect(summarySegs.value).toHaveLength(2);
+      }
+
+      const retryAfterPass2 = await fixture.vault.getRecording(retryRecId);
+      const retrySegsAfterPass2 =
+        await fixture.vault.listTranscriptSegments(retryRecId);
+      expect(retryAfterPass2.ok).toBe(true);
+      expect(retrySegsAfterPass2.ok).toBe(true);
+      if (retryAfterPass2.ok) {
+        expect(retryAfterPass2.value.durationMs).toBe(0);
+      }
+      if (retrySegsAfterPass2.ok) {
+        expect(retrySegsAfterPass2.value).toHaveLength(2);
+      }
+
+      const audioAfterPass2 = await fixture.vault.getRecording(audioRecId);
+      const audioSegs = await fixture.vault.listTranscriptSegments(audioRecId);
+      expect(audioAfterPass2.ok).toBe(true);
+      expect(audioSegs.ok).toBe(true);
+      if (audioAfterPass2.ok) {
+        expect(audioAfterPass2.value.durationMs).toBe(10_000);
+      }
+      if (audioSegs.ok) {
+        expect(audioSegs.value).toHaveLength(2);
+      }
+
+      expect(durationUpdateCalls).toEqual([
+        { recordingId: summaryRecId, durationMs: 31_000 },
+        { recordingId: retryRecId, durationMs: 31_000 },
+      ]);
+
+      const pass3 = await importer.importExport({ sourcePath: exportDir });
+      expect(pass3.ok).toBe(true);
+      if (!pass3.ok) return;
+      expect(pass3.value.errors).toEqual([]);
+      expect(pass3.value.imported).toBe(1);
+      expect(pass3.value.skipped).toBe(2);
+
+      const retryAfterPass3 = await fixture.vault.getRecording(retryRecId);
+      expect(retryAfterPass3.ok).toBe(true);
+      if (retryAfterPass3.ok) {
+        expect(retryAfterPass3.value.durationMs).toBe(31_000);
+      }
+      expect(durationUpdateCalls).toEqual([
+        { recordingId: summaryRecId, durationMs: 31_000 },
+        { recordingId: retryRecId, durationMs: 31_000 },
+        { recordingId: retryRecId, durationMs: 31_000 },
+      ]);
+
+      const pass4 = await importer.importExport({ sourcePath: exportDir });
+      expect(pass4.ok).toBe(true);
+      if (!pass4.ok) return;
+      expect(pass4.value.errors).toEqual([]);
+      expect(pass4.value.imported).toBe(0);
+      expect(pass4.value.skipped).toBe(3);
+      expect(durationUpdateCalls).toHaveLength(3);
+
+      const audioAfterPass4 = await fixture.vault.getRecording(audioRecId);
+      expect(audioAfterPass4.ok).toBe(true);
+      if (audioAfterPass4.ok) {
+        expect(audioAfterPass4.value.durationMs).toBe(10_000);
+      }
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("normalizeSafeArchivePath and plaudExportRecordingId satisfy exact structural equality [control:plaud-export-import]", () => {
     expect(
       normalizeSafeArchivePath("Recordings\\2027-01-02 Sync/audio.ogg"),
