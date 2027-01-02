@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Icon } from "./Icon";
+import { Status } from "./Status";
 
 export function Hub() {
   const [epoch, advance] = useState(1);
@@ -8,10 +9,12 @@ export function Hub() {
   const hub = "Hub · Epoch " + epoch;
   return (
     <div className="card blockpad">
-      <h3>Choose your Vault Hub.</h3>
+      <Status release="planned" />
+      <h3>Choose which device runs your hub.</h3>
       <p>
-        Activate one verified device in Electron or run cominutes-hubd. Pair
-        peers by QR with Ed25519 keys.
+        One trusted device coordinates the rest. Run the hub inside the desktop
+        app or on its own, and pair other devices with a QR code.{" "}
+        <code className="ident">cominutes-hubd</code>
       </p>
       <div className="network" aria-live="polite">
         <div className={!linux ? "success" : ""}>
@@ -29,11 +32,11 @@ export function Hub() {
       </div>
       <p>
         {epoch > 1
-          ? "I2.5 · The previous epoch can no longer commit."
-          : "I2.5 · Handover advances the fencing epoch."}{" "}
+          ? "The previous hub can no longer save changes."
+          : "Each handover locks out the previous hub."}{" "}
         {revoked
-          ? "I2.10 · Sync, blob transfers and leases denied."
-          : "Revoke the iPhone to deny access immediately."}
+          ? "The iPhone can’t sync or fetch files any more."
+          : "Revoke the iPhone to cut off its access."}
       </p>
       <div className="controls">
         <button onClick={() => advance(epoch + 1)}>Handover Hub</button>

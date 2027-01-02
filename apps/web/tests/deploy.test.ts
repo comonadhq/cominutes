@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -83,4 +89,53 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+type Rule = {
+  source: string;
+  destination?: string;
+  has?: { type: string; value: string }[];
+  headers?: { key: string; value: string }[];
+};
+const vercel: {
+  buildCommand: string;
+  outputDirectory: string;
+  ignoreCommand: string;
+  cleanUrls: boolean;
+  trailingSlash: boolean;
+  rewrites: Rule[];
+  headers: Rule[];
+} = JSON.parse(
+  readFileSync(join(import.meta.dir, "../../../vercel.json"), "utf8"),
+);
+
+test("[control:web-vercel] Vercel serves clean static routes and proxies only Plausible", () => {
+  expect(vercel.buildCommand).toBe("bun run --cwd apps/web build");
+  expect(vercel.outputDirectory).toBe("apps/web/dist");
+  expect(vercel.ignoreCommand).toBe("sh apps/web/ignore-build.sh");
+  expect([vercel.cleanUrls, vercel.trailingSlash]).toEqual([true, false]);
+  expect(vercel.rewrites).toEqual([
+    {
+      source: "/js/script.js",
+      destination:
+        "https://plausible.io/js/script.outbound-links.file-downloads.js",
+    },
+    { source: "/api/event", destination: "https://plausible.io/api/event" },
+  ]);
+});
+
+test("[control:web-noindex] only vercel.app hosts receive the noindex header", () => {
+  const robots = (host: string) =>
+    vercel.headers
+      .filter((rule) =>
+        (rule.has ?? []).every(
+          (c) => c.type === "host" && new RegExp(`^(?:${c.value})$`).test(host),
+        ),
+      )
+      .flatMap((rule) => rule.headers ?? [])
+      .filter((h) => h.key === "X-Robots-Tag")
+      .map((h) => h.value);
+  expect(robots("cominutes.vercel.app")).toEqual(["noindex, nofollow"]);
+  expect(robots("cominutes.com")).toEqual([]);
+  expect(robots("cominutesxvercel.app")).toEqual([]);
 });

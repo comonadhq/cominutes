@@ -1,67 +1,55 @@
 {
   "version": 1,
-  "change": "web",
-  "base": "2931891973557857464f3e45f0fc236bb9dc0a92",
+  "change": "web-site",
+  "base": "020d9795f8715a1bde49207786ed657e5f4cfe91",
   "scope": [
     {
       "path": "apps/web/**",
-      "obligation": "WEB-DEMO-1"
-    },
-    {
-      "path": "bun.lock",
-      "obligation": "WEB-DEMO-1"
+      "obligation": "WEB-SITE-1"
     },
     {
       "path": ".astack/proof-coverage.json",
-      "obligation": "WEB-DEMO-1"
+      "obligation": "WEB-SITE-1"
     },
     {
       "path": "docs/web-spec.md",
-      "obligation": "WEB-DEMO-1"
-    },
-    {
-      "path": ".astack/proof/b03-s1-vault-hub.json",
-      "obligation": "WEB-DEMO-1"
+      "obligation": "WEB-SITE-1"
     },
     {
       "path": ".astack/proof/web.json",
-      "obligation": "WEB-DEMO-1"
+      "obligation": "WEB-SITE-1"
     },
     {
-      "path": "apps/web/src/Privacy.tsx",
-      "obligation": "WEB-POLICY-1"
+      "path": ".astack/proof/web-site.json",
+      "obligation": "WEB-SITE-1"
     },
     {
-      "path": ".env.example",
-      "obligation": "WEB-WAITLIST-1"
+      "path": "tooling/check-binaries.ts",
+      "obligation": "WEB-SITE-1"
     },
     {
-      "path": "apps/web/src/Waitlist.tsx",
-      "obligation": "WEB-WAITLIST-1"
+      "path": "apps/web/src/content/**",
+      "obligation": "WEB-CONTENT-1"
     },
     {
-      "path": "apps/web/tests/waitlist.test.tsx",
-      "obligation": "WEB-WAITLIST-1"
+      "path": "tooling/docs-check.ts",
+      "obligation": "WEB-CONTENT-1"
     },
     {
-      "path": "apps/web/ignore-build.sh",
-      "obligation": "WEB-DEPLOY-1"
+      "path": "apps/web/src/Shell.tsx",
+      "obligation": "WEB-SHELL-1"
+    },
+    {
+      "path": "apps/web/tests/shell.test.tsx",
+      "obligation": "WEB-SHELL-1"
     },
     {
       "path": "vercel.json",
-      "obligation": "WEB-DEPLOY-1"
-    },
-    {
-      "path": "api/waitlist.ts",
-      "obligation": "WEB-WAITLIST-1"
-    },
-    {
-      "path": "api/tsconfig.json",
-      "obligation": "WEB-DEPLOY-1"
+      "obligation": "WEB-ROUTE-1"
     },
     {
       "path": "apps/web/tests/deploy.test.ts",
-      "obligation": "WEB-DEPLOY-1"
+      "obligation": "WEB-ROUTE-1"
     }
   ],
   "domain": {
@@ -96,12 +84,7 @@
     ],
     "controls": {
       "matrix": ".astack/proof-coverage.json",
-      "criteria": [
-        "WEB-DEMO-1",
-        "WEB-POLICY-1",
-        "WEB-WAITLIST-1",
-        "WEB-DEPLOY-1"
-      ]
+      "criteria": ["WEB-SITE-1", "WEB-CONTENT-1", "WEB-SHELL-1", "WEB-ROUTE-1"]
     }
   },
   "category": {
@@ -183,7 +166,7 @@
     "hides": "The sample player maps elapsed seconds to a speaker turn and word boundary.",
     "callersKnow": [
       "Citations and search results supply seconds in the synthetic recording.",
-      "The privacy meter simulates dispatch. The only live write registers the release email."
+      "The privacy meter simulates dispatch. Live writes are the waitlist signup and production analytics events."
     ],
     "deletionTest": "Without one shared cursor, search and playback can highlight different words at the same offset.",
     "alternatives": [
@@ -243,7 +226,7 @@
     }
   },
   "limits": [
-    "TLC checks the bounded LocalOnly model shown in the demo. It does not verify the browser, Vercel or Resend.",
+    "TLC checks the bounded LocalOnly model shown in the demo. It does not verify the browser, Vercel, Resend or Plausible.",
     "The cursor witnesses cover sample timestamps. Interaction tests cover the rendered controls."
   ]
 }

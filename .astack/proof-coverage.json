@@ -48,7 +48,9 @@
     "apps/web/tests/meeting.test.ts",
     "apps/web/tests/demos.test.tsx",
     "apps/web/tests/waitlist.test.tsx",
-    "apps/web/tests/deploy.test.ts"
+    "apps/web/tests/deploy.test.ts",
+    "apps/web/tests/site.test.tsx",
+    "apps/web/tests/shell.test.tsx"
   ],
   "links": [
     {
@@ -214,6 +216,28 @@
     {
       "criterion": "WEB-DEPLOY-1",
       "controls": ["web-deploy"]
+    },
+    {
+      "criterion": "WEB-SITE-1",
+      "controls": [
+        "web-prerender",
+        "web-schema",
+        "web-404",
+        "web-crawl",
+        "web-article"
+      ]
+    },
+    {
+      "criterion": "WEB-CONTENT-1",
+      "controls": ["web-legal", "web-voice", "web-status"]
+    },
+    {
+      "criterion": "WEB-SHELL-1",
+      "controls": ["web-focus", "web-theme", "web-analytics"]
+    },
+    {
+      "criterion": "WEB-ROUTE-1",
+      "controls": ["web-vercel", "web-noindex"]
     }
   ],
   "exemptions": [

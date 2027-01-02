@@ -158,7 +158,7 @@ const Signal = memo(function Signal({ mic }: { mic: boolean }) {
         return (
           <path
             key={i}
-            d={`M${i * 3 + 1} ${17 - h}v${h * 2}`}
+            d={`M${i * 3 + 1} ${(17 - h).toFixed(1)}v${(h * 2).toFixed(1)}`}
             strokeWidth="1.9"
             strokeLinecap="round"
             stroke="currentColor"
@@ -239,7 +239,7 @@ export function Workspace({
       </div>
       <div className="deck">
         <div className="flex items-center justify-between gap-3">
-          <h2>Product sync</h2>
+          <h3 className="meeting-title">Product sync</h3>
           <span className="meta">Mac Dual-Track · 48 kHz</span>
         </div>
         <div className="player">
@@ -300,10 +300,10 @@ export function Workspace({
       </div>
       <div className="panes">
         <section>
-          <h3>
+          <h4 className="pane-title">
             <Icon name="wave" />
             Transcript{searching && <small>{hits.length} results</small>}
-          </h3>
+          </h4>
           {turns
             .filter((line) => !searching || hits.includes(line.start))
             .map((line) => (
@@ -337,16 +337,16 @@ export function Workspace({
           {searching && !hits.length && <p>No matching words. Try “Friday”.</p>}
         </section>
         <section className="minutes">
-          <h3>
+          <h4 className="pane-title">
             <Icon name="note" />
             Minutes
-          </h3>
+          </h4>
           {turns.map(({ start, minute }) => {
             if (!minute) return null;
             const label = clock(start * 1000);
             return (
               <div key={start}>
-                <h4>{minute.kind}</h4>
+                <h5>{minute.kind}</h5>
                 <p>
                   {minute.summary}{" "}
                   <button

@@ -1,6 +1,11 @@
 import { spawnSync } from "node:child_process";
 
-const EXEMPT = [/^LICENSE$/, /^\.cursor\/astack\//, /^\.cursor\/skills\//];
+const EXEMPT = [
+  /^LICENSE$/,
+  /^\.cursor\/astack\//,
+  /^\.cursor\/skills\//,
+  /^apps\/web\/public\/(?:og-image\.png|favicon\.ico)$/,
+];
 
 function trackedFiles(): string[] {
   const listed = spawnSync("git", ["ls-files", "-z"], { encoding: "buffer" });

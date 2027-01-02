@@ -46,7 +46,7 @@ test("[control:web-hud] the HUD pins the slide, logs share changes and offers dr
 
 function Simulator() {
   const [cloud, toggle] = useState(false);
-  return <Privacy models={[]} cloud={cloud} onToggle={() => toggle(!cloud)} />;
+  return <Privacy cloud={cloud} onToggle={() => toggle(!cloud)} />;
 }
 test("[control:web-policy] mirroring and text never grant audio egress", async () => {
   await mount(<Simulator />);

@@ -7,6 +7,7 @@ import {
   type PointerEvent,
 } from "react";
 import { Icon } from "./Icon";
+import { StatusRow } from "./Status";
 
 const tools = ["Pen", "Arrow", "Highlight", "Rectangle"] as const;
 type Tool = (typeof tools)[number];
@@ -337,6 +338,12 @@ export function Recorder() {
   return (
     <div className="recorder card">
       <div className="stage">
+        <div className="status-list">
+          <StatusRow release="first">Two-track recording</StatusRow>
+          <StatusRow release="planned">
+            Screenshots, drawing and bookmarks
+          </StatusRow>
+        </div>
         <div className="relative">
           <Slide
             strokes={strokes}

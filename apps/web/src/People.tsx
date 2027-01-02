@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Status } from "./Status";
 type Speaker =
   { samples: 1 | 2; name: "Maya" } | { samples: 0; name: "Maya" | "Speaker 2" };
 const initial: Speaker = { samples: 1, name: "Maya" };
@@ -8,11 +9,12 @@ export function People() {
   const { name, samples } = speaker;
   return (
     <div className="card blockpad">
+      <Status release="planned" />
       <h3>Remember a voice, or forget it.</h3>
       <p>
-        Confirm two samples before automatic labels begin. Voiceprints stay on
-        your devices and self-hosted hub. Rule I4.2 excludes them from cloud
-        data.
+        Confirm two samples before names are filled in automatically.
+        Voiceprints stay on your devices and your own hub. They’re excluded from
+        anything sent to the cloud.
       </p>
       <div className="instrument">
         <span className="avatar blue">{name[0]}</span>
@@ -20,7 +22,7 @@ export function People() {
           <strong>{name}</strong>
           <p aria-live="polite">
             {samples === 0
-              ? "0 embeddings · DeleteVoiceprints synced"
+              ? "0 embeddings · Deletion synced"
               : samples === 1
                 ? "1 confirmed sample · Suggest only"
                 : "2 confirmed samples · Auto-label enabled"}
