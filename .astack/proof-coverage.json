@@ -4,16 +4,25 @@
     "docs/bootstrap-spec.md",
     "docs/b02-s1-spec.md",
     "docs/b02-s2-spec.md",
-    "docs/b05-spec.md"
+    "docs/b05-spec.md",
+    "docs/b08-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
+    "tooling/parity-doors.test.ts",
     "packages/core/tests/invariants.test.ts",
     "packages/core/tests/policy.test.ts",
     "packages/core/tests/blobs.test.ts",
     "packages/core/tests/sync.test.ts",
     "packages/core/tests/export.test.ts",
     "packages/core/tests/queue.test.ts",
+    "packages/contracts/tests/contracts.test.ts",
+    "packages/ui/tests/shell.test.ts",
+    "packages/ui/tests/tokens.test.ts",
+    "packages/ui/tests/agent-bridge.test.ts",
+    "packages/ui/tests/brand.test.ts",
+    "packages/ui/tests/components.test.ts",
+    "packages/cli/tests/cli.test.ts",
     "packages/worker/tests/runner.test.ts",
     "packages/worker/tests/providers.test.ts",
     "packages/worker/tests/minutes.test.ts",
@@ -77,6 +86,30 @@
     {
       "criterion": "MINUTES-1",
       "controls": ["minutes-citations"]
+    },
+    {
+      "criterion": "UI-SEAM-1",
+      "controls": ["ui-public-seam", "ui-domain-components"]
+    },
+    {
+      "criterion": "UI-TOKENS-1",
+      "controls": ["ui-tokens-zero-dom"]
+    },
+    {
+      "criterion": "AGENT-BRIDGE-1",
+      "controls": ["agent-confirm-gate"]
+    },
+    {
+      "criterion": "BRAND-1",
+      "controls": ["brand-ditto-svg"]
+    },
+    {
+      "criterion": "CLI-DOOR-1",
+      "controls": ["cli-door-contract"]
+    },
+    {
+      "criterion": "DOORS-1",
+      "controls": ["five-doors-parity", "contracts-capability-parsers"]
     }
   ],
   "exemptions": [

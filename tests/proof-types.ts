@@ -1,4 +1,14 @@
 import {
+  parseCliArgs,
+  parseOggOpusStream,
+  parseOpusPacketSamples,
+} from "../packages/cli/src/index";
+import {
+  parseSearchQuery,
+  parseWireDoor,
+  parseWireRecordingPolicy,
+} from "../packages/contracts/src/index";
+import {
   advanceHubEpoch,
   applySyncOps,
   authoritativeProviderLocality,
@@ -26,6 +36,7 @@ import {
   type JobStage,
   type QueueError,
   type QueueState,
+  type RecordingPolicy,
   type Result,
   type SyncOp,
   type TranscriptSegment,
@@ -33,6 +44,13 @@ import {
   type WorkerId,
   type WorkerLocality,
 } from "../packages/core/src/index";
+import {
+  accentForInferencePolicy,
+  accentForVisibility,
+  describeVisibilityTier,
+  resolvePalette,
+  type VisibilityTierInfo,
+} from "../packages/ui/src/index";
 import {
   mergeDualTrackSegments,
   validateCloudEndpoint,
@@ -102,6 +120,13 @@ export const b05Arrows = {
   ) => EndpointValidationResult,
 };
 
+export const policyToVisibilityAccent = (policy: RecordingPolicy): string =>
+  accentForVisibility(recordingVisibility(policy));
+
+export const policyToVisibilityTier = (
+  policy: RecordingPolicy,
+): VisibilityTierInfo => describeVisibilityTier(recordingVisibility(policy));
+
 export const arrows = {
   scanCore,
   scanWorkspaceBoundaries,
@@ -128,4 +153,16 @@ export const arrows = {
   advanceHubEpochTwice,
   normalizeForQuoteMatchTwice,
   mergeDualTrackSegmentsTwice,
+  accentForVisibility,
+  describeVisibilityTier,
+  accentForInferencePolicy,
+  resolvePalette,
+  parseWireRecordingPolicy,
+  parseSearchQuery,
+  parseWireDoor,
+  parseCliArgs,
+  parseOggOpusStream,
+  parseOpusPacketSamples,
+  policyToVisibilityAccent,
+  policyToVisibilityTier,
 };

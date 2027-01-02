@@ -1,0 +1,23 @@
+{
+  "name": "@cominutes/cli",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "bin": {
+    "cominutes": "./src/bin.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "oxlint --deny-warnings src tests"
+  },
+  "dependencies": {
+    "@cominutes/contracts": "workspace:*",
+    "@cominutes/core": "workspace:*",
+    "@cominutes/runtime": "workspace:*"
+  }
+}

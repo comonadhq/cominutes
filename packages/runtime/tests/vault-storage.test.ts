@@ -690,4 +690,200 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("sets busy_timeout=5000 and cleanly deletes recordings with FTS5 cleanup and blob demotion on migrated vaults", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-migrated-delete-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const crypto = createNodeCryptoAdapter();
+      const unsharedId = parseBlobId("1".repeat(64));
+      const sharedId = parseBlobId("2".repeat(64));
+      expect(unsharedId.ok && sharedId.ok).toBe(true);
+      if (!unsharedId.ok || !sharedId.ok) return;
+
+      const legacySql = createBunSqliteAdapter(dbPath);
+      const legacyDdl = [
+        "PRAGMA foreign_keys = ON;",
+        `CREATE TABLE blobs (
+          blob_id TEXT PRIMARY KEY NOT NULL CHECK(length(blob_id) = 64),
+          status TEXT NOT NULL CHECK(status IN ('Verified', 'Referenced', 'Quarantined')),
+          byte_length INTEGER NOT NULL,
+          relative_path TEXT NOT NULL,
+          format TEXT NOT NULL DEFAULT 'ogg_opus_48k',
+          created_at_ms INTEGER NOT NULL
+        );`,
+        `CREATE TABLE recordings (
+          recording_id TEXT PRIMARY KEY NOT NULL,
+          title TEXT NOT NULL,
+          source TEXT NOT NULL,
+          audio_inference_policy TEXT NOT NULL DEFAULT 'LocalOnly',
+          text_inference_policy TEXT NOT NULL DEFAULT 'LocalOnly',
+          mcp_visibility TEXT NOT NULL DEFAULT 'LocalOnly',
+          duration_ms INTEGER NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );`,
+        `CREATE TABLE recording_tracks (
+          recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
+          track_role TEXT NOT NULL,
+          blob_id TEXT NOT NULL REFERENCES blobs(blob_id),
+          waveform_peaks_json TEXT,
+          PRIMARY KEY (recording_id, track_role)
+        );`,
+        `CREATE TABLE transcript_segments (
+          segment_id TEXT PRIMARY KEY NOT NULL,
+          recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
+          track_role TEXT NOT NULL,
+          speaker_label TEXT,
+          start_ms INTEGER NOT NULL,
+          end_ms INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          revision INTEGER NOT NULL DEFAULT 1
+        );`,
+        `CREATE VIRTUAL TABLE transcript_fts USING fts5(
+          text,
+          recording_id UNINDEXED,
+          segment_id UNINDEXED,
+          track_role UNINDEXED,
+          start_ms UNINDEXED,
+          end_ms UNINDEXED,
+          tokenize = 'porter unicode61'
+        );`,
+      ];
+      for (const stmt of legacyDdl) {
+        expect((await legacySql.exec(stmt)).ok).toBe(true);
+      }
+      expect(
+        (
+          await legacySql.run(
+            `INSERT INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
+             VALUES (?, 'Referenced', 64, 'blobs/sha256/11/' || ?, 'ogg_opus_48k', 1000),
+                    (?, 'Referenced', 64, 'blobs/sha256/22/' || ?, 'ogg_opus_48k', 1000)`,
+            [
+              unsharedId.value,
+              unsharedId.value,
+              sharedId.value,
+              sharedId.value,
+            ],
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await legacySql.run(
+            `INSERT INTO recordings (recording_id, title, source, duration_ms, created_at_ms, updated_at_ms)
+             VALUES ('rec-old-1', 'Legacy One', 'desktop_macos', 5000, 1000, 1000),
+                    ('rec-old-2', 'Legacy Two', 'desktop_macos', 5000, 1000, 1000)`,
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await legacySql.run(
+            `INSERT INTO recording_tracks (recording_id, track_role, blob_id)
+             VALUES ('rec-old-1', 'local_mic', ?),
+                    ('rec-old-1', 'system_audio', ?),
+                    ('rec-old-2', 'system_audio', ?)`,
+            [unsharedId.value, sharedId.value, sharedId.value],
+          )
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await legacySql.run(
+            `INSERT INTO transcript_segments (segment_id, recording_id, track_role, speaker_label, start_ms, end_ms, text, revision)
+             VALUES ('seg-old-1', 'rec-old-1', 'local_mic', 'Owner', 0, 1000, 'migrated alpha roadmap', 1),
+                    ('seg-old-2', 'rec-old-2', 'system_audio', 'Guest', 0, 1000, 'migrated beta roadmap', 1)`,
+          )
+        ).ok,
+      ).toBe(true);
+      legacySql.close();
+
+      const rawSql = createBunSqliteAdapter(dbPath);
+      let inTx = false;
+      const strictSql: typeof rawSql = {
+        ...rawSql,
+        async run(statement, params) {
+          if (inTx) {
+            return {
+              ok: false,
+              error: {
+                kind: "sql-error",
+                message: "outer sql.run called inside sql.transaction",
+              },
+            };
+          }
+          return rawSql.run(statement, params);
+        },
+        async transaction(fn) {
+          return rawSql.transaction(async (tx) => {
+            inTx = true;
+            try {
+              return await fn(tx);
+            } finally {
+              inTx = false;
+            }
+          });
+        },
+      };
+      const repo = createVaultRepository(strictSql, { hash: crypto });
+      expect((await repo.initialize()).ok).toBe(true);
+
+      const busyTimeout = await rawSql.get(`PRAGMA busy_timeout;`);
+      expect(busyTimeout).toEqual({ ok: true, value: { timeout: 5000 } });
+
+      const hitsBefore = await repo.searchTranscripts({
+        text: "migrated",
+        limit: 10,
+      });
+      expect(hitsBefore.ok).toBe(true);
+      if (hitsBefore.ok) {
+        expect(hitsBefore.value.map((h) => h.recordingId)).toEqual([
+          "rec-old-1",
+          "rec-old-2",
+        ]);
+      }
+
+      const delOk = await repo.deleteRecording("rec-old-1");
+      expect(delOk).toEqual({ ok: true, value: undefined });
+
+      const delMissing = await repo.deleteRecording("rec-old-1");
+      expect(delMissing).toEqual({
+        ok: false,
+        error: { kind: "not-found", entity: "recording", id: "rec-old-1" },
+      });
+
+      const hitsAfter = await repo.searchTranscripts({
+        text: "migrated",
+        limit: 10,
+      });
+      expect(hitsAfter.ok).toBe(true);
+      if (hitsAfter.ok) {
+        expect(hitsAfter.value.map((h) => h.recordingId)).toEqual([
+          "rec-old-2",
+        ]);
+      }
+
+      const unsharedAfter = await rawSql.get(
+        `SELECT status FROM blobs WHERE blob_id = ?`,
+        [unsharedId.value],
+      );
+      const sharedAfter = await rawSql.get(
+        `SELECT status FROM blobs WHERE blob_id = ?`,
+        [sharedId.value],
+      );
+      expect(unsharedAfter).toEqual({
+        ok: true,
+        value: { status: "Verified" },
+      });
+      expect(sharedAfter).toEqual({
+        ok: true,
+        value: { status: "Referenced" },
+      });
+
+      rawSql.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
