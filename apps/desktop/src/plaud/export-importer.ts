@@ -1394,11 +1394,16 @@ export function createPlaudExportImporter(
                 continue;
               }
               const refreshed = await deps.vault.getRecording(recordingId);
-              if (refreshed.ok) {
-                reportedDurationMs = normalizeDurationMs(
-                  refreshed.value.durationMs,
-                );
+              if (!refreshed.ok) {
+                errors.push({
+                  meetingKey: bucket.key,
+                  message: `Failed to verify persisted recording duration: ${refreshed.error.kind}`,
+                });
+                continue;
               }
+              reportedDurationMs = normalizeDurationMs(
+                refreshed.value.durationMs,
+              );
             }
 
             let summaryPersistFailed = false;
