@@ -519,6 +519,28 @@ async function streamSourceEntryToHandle(
   }
 }
 
+async function measureVerifiedOggDurationMs(
+  oggBytes: Uint8Array,
+  nativeDurationMs: number,
+  verifyOggWasm?: PlaudWasmVerifier,
+): Promise<Result<number, string>> {
+  let durationMs = nativeDurationMs;
+  if (verifyOggWasm !== undefined) {
+    const wasmRes = await verifyOggWasm(oggBytes);
+    if (!wasmRes.ok) {
+      return err(wasmRes.error);
+    }
+    if (
+      wasmRes.value.durationMs !== undefined &&
+      Number.isFinite(wasmRes.value.durationMs) &&
+      wasmRes.value.durationMs > durationMs
+    ) {
+      durationMs = wasmRes.value.durationMs;
+    }
+  }
+  return ok(durationMs);
+}
+
 async function computeOptionalPcmPeaks(
   oggBytes: Uint8Array,
   pcmDecoder?: PlaudPcmDecoder,
@@ -791,12 +813,25 @@ export function createPlaudExportImporter(
                 existingTrack.blobId,
               );
               if (verifiedBlob.ok) {
-                existingVerifiedBlobId = existingTrack.blobId;
-                if (deps.updateRecordingDurationMs !== undefined) {
-                  const verifiedOgg = verifyOggOpusBytes(verifiedBlob.value);
-                  if (verifiedOgg.ok) {
-                    existingVerifiedAudioDurationMs =
-                      verifiedOgg.value.durationMs;
+                const verifiedExistingOgg = verifyOggOpusBytes(
+                  verifiedBlob.value,
+                );
+                if (verifiedExistingOgg.ok) {
+                  existingVerifiedBlobId = existingTrack.blobId;
+                  if (deps.updateRecordingDurationMs !== undefined) {
+                    const measured = await measureVerifiedOggDurationMs(
+                      verifiedBlob.value,
+                      verifiedExistingOgg.value.durationMs,
+                      deps.verifyOggWasm,
+                    );
+                    if (!measured.ok) {
+                      errors.push({
+                        meetingKey: bucket.key,
+                        message: `plaud-wasm verification failed: ${measured.error}`,
+                      });
+                      continue;
+                    }
+                    existingVerifiedAudioDurationMs = measured.value;
                   }
                 }
               }
@@ -1155,25 +1190,20 @@ export function createPlaudExportImporter(
                   continue;
                 }
                 const sealedOggBytes = normalizedOgg.value.bytes;
-                audioDurationMs =
-                  normalizedOgg.value.info.durationMs > 0
-                    ? normalizedOgg.value.info.durationMs
-                    : audioDurationMs;
-                if (deps.verifyOggWasm !== undefined) {
-                  const wasmRes = await deps.verifyOggWasm(sealedOggBytes);
-                  if (!wasmRes.ok) {
-                    errors.push({
-                      meetingKey: bucket.key,
-                      message: `plaud-wasm verification failed: ${wasmRes.error}`,
-                    });
-                    continue;
-                  }
-                  if (
-                    wasmRes.value.durationMs !== undefined &&
-                    wasmRes.value.durationMs > audioDurationMs
-                  ) {
-                    audioDurationMs = wasmRes.value.durationMs;
-                  }
+                const measured = await measureVerifiedOggDurationMs(
+                  sealedOggBytes,
+                  normalizedOgg.value.info.durationMs,
+                  deps.verifyOggWasm,
+                );
+                if (!measured.ok) {
+                  errors.push({
+                    meetingKey: bucket.key,
+                    message: `plaud-wasm verification failed: ${measured.error}`,
+                  });
+                  continue;
+                }
+                if (measured.value > 0) {
+                  audioDurationMs = measured.value;
                 }
                 const putRes = await deps.blobStore.putBlob({
                   chunks: [sealedOggBytes],
