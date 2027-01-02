@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { CaptureTelemetryEvent } from "./capture/types";
 import {
+  createBeforeQuitFlushLifecycle,
   IPC_CHANNELS,
   type DesktopIpcChannelMap,
   type DesktopIpcInvokeChannel,
@@ -17,6 +18,7 @@ function invokeTyped<K extends DesktopIpcInvokeChannel>(
 }
 
 const desktopApi: DesktopPreloadApi = {
+  lifecycle: createBeforeQuitFlushLifecycle(ipcRenderer),
   version: "0.1.0",
   capture: {
     getState: () => invokeTyped(IPC_CHANNELS.captureGetState),

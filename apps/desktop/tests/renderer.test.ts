@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,10 @@ import {
 } from "../src/capture/index";
 import type { SafeStorageAdapter } from "../src/credentials/index";
 import { createInProcessPreloadApi } from "../src/in-process-api";
+import {
+  createBeforeQuitFlushLifecycle,
+  IPC_CHANNELS,
+} from "../src/ipc-contract";
 import { DesktopApp } from "../src/renderer/App";
 import { resolveRendererPreloadApi } from "../src/renderer/bootstrap";
 import { PlaudDrawer } from "../src/renderer/components/PlaudDrawer";
@@ -5734,4 +5739,339 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       });
     });
   });
+
+  test("beforeunload starts the pending save and quit waits for the edit queued behind it", async () => {
+    const userDataDir = await mkdtemp(join(tmpdir(), "cominutes-unload-"));
+    const services = await createDesktopServices({
+      userDataDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+    });
+    const gate = Promise.withResolvers<void>();
+    try {
+      const recordingId = "rec-unload";
+      await services.vault.createRecording({
+        recordingId,
+        title: "Unload Meeting",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_200_000_000,
+      });
+      const bridge = createInProcessPreloadApi(services);
+      const saves: string[] = [];
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("unload-root");
+        await slot.render(
+          createElement(DesktopApp, {
+            api: {
+              ...bridge.api,
+              recordings: {
+                ...bridge.api.recordings,
+                async saveScratchpad(payload) {
+                  saves.push(payload.markdownText);
+                  await gate.promise;
+                  return bridge.api.recordings.saveScratchpad(payload);
+                },
+              },
+            },
+          }),
+        );
+        const pad = () =>
+          slot.container.querySelector('[aria-label="Owner scratchpad"]');
+        await dom.waitFor(() => pad() !== null, "scratchpad loaded");
+        await dom.flush(() => {
+          setControlValue(dom.window, pad(), "First draft");
+          dom.window.dispatchEvent(new dom.window.Event("beforeunload"));
+        });
+        expect(saves).toEqual(["First draft"]);
+        await dom.flush(() =>
+          setControlValue(dom.window, pad(), "Latest draft"),
+        );
+        await dom.flush(async () => {
+          const pending = bridge.flushBeforeQuit();
+          gate.resolve();
+          await pending;
+          expect(saves).toEqual(["First draft", "Latest draft"]);
+          const saved = await services.metadata.getScratchpad(recordingId);
+          expect(saved.ok && saved.value?.markdownText).toBe("Latest draft");
+        });
+      });
+    } finally {
+      gate.resolve();
+      services.close();
+      await rm(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("preload validates quit requests and acknowledges only after the handler settles", async () => {
+    const sent: unknown[] = [];
+    const renderer = Object.assign(new EventEmitter(), {
+      send(channel: string, payload?: unknown) {
+        sent.push([channel, payload]);
+      },
+    });
+    const lifecycle = createBeforeQuitFlushLifecycle(renderer);
+    const gate = Promise.withResolvers<void>();
+    let calls = 0;
+    const unsubscribe = lifecycle.onBeforeQuitFlush(async () => {
+      calls += 1;
+      await gate.promise;
+    });
+    const request = (payload: unknown) =>
+      renderer.emit(IPC_CHANNELS.beforeQuitFlushRequest, {}, payload);
+    for (const invalid of [
+      null,
+      {},
+      { requestId: 1 },
+      { requestId: "" },
+      { requestId: "  " },
+    ]) {
+      request(invalid);
+    }
+    expect(calls).toBe(0);
+    request({ requestId: "quit-1" });
+    expect(calls).toBe(1);
+    expect(sent).toEqual([[IPC_CHANNELS.beforeQuitFlushReady, undefined]]);
+    gate.resolve();
+    await gate.promise;
+    await Promise.resolve();
+    unsubscribe();
+    expect(request({ requestId: "quit-2" })).toBe(false);
+    expect(sent).toEqual([
+      [IPC_CHANNELS.beforeQuitFlushReady, undefined],
+      [IPC_CHANNELS.beforeQuitFlushAck, { requestId: "quit-1" }],
+      [IPC_CHANNELS.beforeQuitFlushUnready, undefined],
+    ]);
+  });
+
+  test.each(["idle", "hidden", "two recordings"])(
+    "bootDesktopApp flushes debounced scratchpad edits from DesktopApp before closing SQLite on before-quit (%s)",
+    async (scenario) => {
+      const userDataDir = await mkdtemp(
+        join(tmpdir(), "cominutes-quit-scratchpad-e2e-"),
+      );
+      const { bootDesktopApp } = await import("../src/boot");
+      const appEvents = new EventEmitter();
+      const windowEvents = new EventEmitter();
+      const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
+      const renderer = new EventEmitter();
+      const events: string[] = [];
+      const quitDone = Promise.withResolvers<void>();
+      const firstSave = Promise.withResolvers<void>();
+      const secondSaved = Promise.withResolvers<void>();
+      const dispatch = (target: EventEmitter, event: string) => {
+        let prevented = false;
+        target.emit(event, {
+          preventDefault() {
+            prevented = true;
+          },
+        });
+        return { prevented };
+      };
+      let visible = true;
+      const webContents = Object.assign(new EventEmitter(), {
+        isDestroyed: () => false,
+        send(channel: string, payload: unknown) {
+          renderer.emit(channel, {}, payload);
+        },
+      });
+      const lifecycle = createBeforeQuitFlushLifecycle(
+        Object.assign(renderer, {
+          send(channel: string, payload?: unknown) {
+            if (channel === IPC_CHANNELS.beforeQuitFlushAck) events.push("ack");
+            ipcMain.emit(channel, { sender: webContents }, payload);
+          },
+        }),
+      );
+      const windowMethods = {
+        isDestroyed: () => false,
+        isMinimized: () => false,
+        restore() {},
+        focus() {},
+        async loadFile() {},
+        async loadURL() {},
+      };
+      const serviceOptions = {
+        userDataDir,
+        safeStorage: makeFakeSafeStorage(),
+        platform: "darwin",
+        disableFfmpeg: true,
+      } satisfies Parameters<typeof createDesktopServices>[0];
+      try {
+        const booted = await bootDesktopApp({
+          app: Object.assign(appEvents, {
+            requestSingleInstanceLock: () => true,
+            quit() {
+              events.push("app:quit");
+              dispatch(appEvents, "before-quit");
+              quitDone.resolve();
+            },
+            async whenReady() {},
+            getPath: () => userDataDir,
+          }),
+          ipcMain,
+          safeStorage: serviceOptions.safeStorage,
+          resourcesPath: join(userDataDir, "empty-resources"),
+          rendererHtmlPath: join(userDataDir, "index.html"),
+          createMainWindow: () =>
+            Object.assign(windowEvents, {
+              ...windowMethods,
+              isVisible: () => visible,
+              hide() {
+                visible = false;
+              },
+              webContents,
+            }),
+          createMiniRecorderWindow: () =>
+            Object.assign(new EventEmitter(), {
+              ...windowMethods,
+              webContents: { isDestroyed: () => false, send() {}, on() {} },
+            }),
+          async createServices(options) {
+            const inner = await createDesktopServices({
+              ...options,
+              ...serviceOptions,
+            });
+            return {
+              ...inner,
+              close() {
+                events.push("vault:close");
+                inner.close();
+              },
+            };
+          },
+        });
+        if (booted.status !== "started")
+          throw new Error("Expected desktop boot to start");
+        const recordings = [
+          {
+            recordingId: "rec-quit-pad-1",
+            title: "Meeting Alpha",
+            notes: "Unsaved debounced notes before idle quit",
+          },
+          {
+            recordingId: "rec-quit-pad-2",
+            title: "Meeting Beta",
+            notes: "Second meeting notes",
+          },
+        ].slice(0, scenario === "two recordings" ? 2 : 1);
+        for (const [index, recording] of recordings.entries()) {
+          const created = await booted.services.vault.createRecording({
+            recordingId: recording.recordingId,
+            title: recording.title,
+            source: "desktop_macos",
+            durationMs: 10_000,
+            createdAtMs: 1_760_200_000_000 - index,
+          });
+          expect(created.ok).toBe(true);
+        }
+        const { api } = createInProcessPreloadApi(booted.services);
+        await withRendererDom("http://localhost:3000/", async (dom) => {
+          const slot = dom.createSlot("quit-scratchpad-root");
+          await slot.render(
+            createElement(DesktopApp, {
+              api: {
+                ...api,
+                lifecycle,
+                recordings: {
+                  ...api.recordings,
+                  async saveScratchpad(payload) {
+                    if (
+                      scenario === "two recordings" &&
+                      payload.recordingId === "rec-quit-pad-1"
+                    ) {
+                      await firstSave.promise;
+                    }
+                    const result = await api.recordings.saveScratchpad(payload);
+                    events.push(payload.recordingId);
+                    if (payload.recordingId === "rec-quit-pad-2")
+                      secondSaved.resolve();
+                    return result;
+                  },
+                },
+              },
+              initialView: "workspace",
+            }),
+          );
+          for (const [index, recording] of recordings.entries()) {
+            if (index > 0) {
+              await dom.flush(() => {
+                slot.container
+                  .querySelector('[aria-label="Open meeting Meeting Beta"]')
+                  ?.dispatchEvent(
+                    new dom.window.MouseEvent("click", { bubbles: true }),
+                  );
+              });
+            }
+            await dom.waitFor(
+              () =>
+                Reflect.get(
+                  slot.container.querySelector(
+                    '[aria-label="Meeting title"]',
+                  ) ?? {},
+                  "value",
+                ) === recording.title,
+              recording.title,
+            );
+            await dom.flush(() => {
+              setControlValue(
+                dom.window,
+                slot.container.querySelector('[aria-label="Owner scratchpad"]'),
+                recording.notes,
+              );
+            });
+          }
+          if (scenario === "hidden") {
+            expect(dispatch(windowEvents, "close").prevented).toBe(true);
+            expect(visible).toBe(false);
+          }
+          for (const recording of recordings) {
+            expect(
+              await booted.services.metadata.getScratchpad(
+                recording.recordingId,
+              ),
+            ).toEqual({ ok: true, value: undefined });
+          }
+          expect(events).toEqual([]);
+          await dom.flush(async () => {
+            const firstQuit = dispatch(appEvents, "before-quit");
+            expect(firstQuit.prevented).toBe(true);
+            if (scenario === "two recordings") {
+              await secondSaved.promise;
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              expect(events).toEqual(["rec-quit-pad-2"]);
+              firstSave.resolve();
+            }
+            await quitDone.promise;
+          });
+          expect(events).toEqual([
+            ...(scenario === "two recordings" ? ["rec-quit-pad-2"] : []),
+            "rec-quit-pad-1",
+            "ack",
+            "vault:close",
+            "app:quit",
+          ]);
+        });
+        expect(ipcMain.eventNames()).toEqual([]);
+        expect(renderer.eventNames()).toEqual([]);
+        const reopened = await createDesktopServices(serviceOptions);
+        try {
+          for (const recording of recordings) {
+            const saved = await reopened.metadata.getScratchpad(
+              recording.recordingId,
+            );
+            expect(saved.ok).toBe(true);
+            if (saved.ok)
+              expect(saved.value?.markdownText).toBe(recording.notes);
+          }
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        firstSave.resolve();
+        await rm(userDataDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

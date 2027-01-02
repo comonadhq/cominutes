@@ -8,6 +8,7 @@ import {
 
 export type InProcessDesktopBridge = {
   readonly api: DesktopPreloadApi;
+  readonly flushBeforeQuit: () => Promise<void>;
   readonly emitTelemetry: (event: CaptureTelemetryEvent) => void;
 };
 
@@ -15,11 +16,20 @@ export function createInProcessPreloadApi(
   services: DesktopIpcServices,
 ): InProcessDesktopBridge {
   const table = createDesktopIpcHandlerTable(services);
+  const quitHandlers = new Set<() => Promise<void>>();
   const telemetryListeners = new Set<(event: CaptureTelemetryEvent) => void>();
 
   return {
     api: {
       version: "0.1.0",
+      lifecycle: {
+        onBeforeQuitFlush(handler) {
+          quitHandlers.add(handler);
+          return () => {
+            quitHandlers.delete(handler);
+          };
+        },
+      },
       capture: {
         getState: () =>
           Promise.resolve(table[IPC_CHANNELS.captureGetState](undefined)),
@@ -115,6 +125,11 @@ export function createInProcessPreloadApi(
         openWorkspace: () =>
           Promise.resolve(table[IPC_CHANNELS.windowOpenWorkspace](undefined)),
       },
+    },
+    async flushBeforeQuit() {
+      await Promise.allSettled(
+        Array.from(quitHandlers, (handler) => handler()),
+      );
     },
     emitTelemetry(event) {
       for (const listener of telemetryListeners) {

@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import {
   chmod,
   mkdir,
@@ -1333,10 +1334,10 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => destroyed,
           send(_channel, payload) {
-            sentTelemetry.push(payload);
+            if ("type" in payload) sentTelemetry.push(payload);
           },
-          on(_event, listener) {
-            didFinishListeners.push(listener);
+          on(event, listener) {
+            if (event === "did-finish-load") didFinishListeners.push(listener);
           },
         },
       };
@@ -1553,6 +1554,154 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test.each([
+    "timeout",
+    "destroyed",
+    "closed",
+    "ack",
+    "unready",
+    "early quit",
+    "quit during window creation",
+  ])(
+    "before-quit releases the workspace and all quit listeners on %s",
+    async (scenario) => {
+      const userDataDir = await mkdtemp(
+        join(tmpdir(), "cominutes-flush-quit-"),
+      );
+      const nextTurn = setImmediate;
+      const app = new EventEmitter();
+      const ipcMain = Object.assign(new EventEmitter(), { handle() {} });
+      const events: string[] = [];
+      let destroyed = false;
+      let closed = false;
+      let request: unknown;
+      const webContents = Object.assign(new EventEmitter(), {
+        isDestroyed: () => destroyed,
+        send(channel: string, payload: unknown) {
+          if (channel === IPC_CHANNELS.beforeQuitFlushRequest)
+            request = payload;
+        },
+      });
+      const win = Object.assign(new EventEmitter(), {
+        isDestroyed: () => closed,
+        isMinimized: () => false,
+        restore() {},
+        focus() {},
+        async loadFile() {},
+        async loadURL() {},
+        webContents,
+      });
+      const quit = () => {
+        let prevented = false;
+        app.emit("before-quit", {
+          preventDefault() {
+            prevented = true;
+          },
+        });
+        return prevented;
+      };
+      try {
+        const booted = await bootDesktopApp({
+          app: Object.assign(app, {
+            requestSingleInstanceLock: () => true,
+            quit() {
+              events.push("app:quit");
+            },
+            async whenReady() {
+              if (scenario === "early quit") expect(quit()).toBe(false);
+            },
+            getPath: () => userDataDir,
+          }),
+          ipcMain,
+          beforeQuitFlushTimeoutMs: 40,
+          safeStorage: fakeSafeStorage,
+          resourcesPath: userDataDir,
+          rendererHtmlPath: join(userDataDir, "index.html"),
+          createMainWindow: () => {
+            if (scenario === "quit during window creation")
+              expect(quit()).toBe(false);
+            return win;
+          },
+          async createServices(options) {
+            const services = await createDesktopServices({
+              ...options,
+              platform: "linux",
+              disableFfmpeg: true,
+            });
+            return {
+              ...services,
+              close() {
+                events.push("vault:close");
+                services.close();
+              },
+            };
+          },
+        });
+        jest.useFakeTimers();
+        const sender = { sender: webContents };
+        if (
+          scenario === "early quit" ||
+          scenario === "quit during window creation"
+        ) {
+          expect(booted.status).toBe("quitting");
+          expect(events).toEqual([]);
+        } else {
+          expect(booted.status).toBe("started");
+          ipcMain.emit(IPC_CHANNELS.beforeQuitFlushReady, sender);
+          if (scenario === "unready") {
+            ipcMain.emit(IPC_CHANNELS.beforeQuitFlushUnready, sender);
+            expect(quit()).toBe(false);
+            expect(request).toBeUndefined();
+            expect(events).toEqual(["vault:close"]);
+          } else {
+            expect(quit()).toBe(true);
+            expect(quit()).toBe(true);
+            expect(
+              typeof request === "object" &&
+                request !== null &&
+                "requestId" in request &&
+                typeof request.requestId === "string" &&
+                request.requestId.length > 0,
+            ).toBe(true);
+            ipcMain.emit(
+              IPC_CHANNELS.beforeQuitFlushAck,
+              { sender: {} },
+              request,
+            );
+            ipcMain.emit(IPC_CHANNELS.beforeQuitFlushAck, sender, {
+              requestId: "wrong",
+            });
+            ipcMain.emit(IPC_CHANNELS.beforeQuitFlushAck, sender, null);
+            jest.advanceTimersByTime(39);
+            await new Promise<void>((resolve) => nextTurn(resolve));
+            expect(events).toEqual([]);
+            if (scenario === "timeout") {
+              jest.advanceTimersByTime(1);
+            } else if (scenario === "destroyed") {
+              destroyed = true;
+              webContents.emit("destroyed");
+            } else if (scenario === "closed") {
+              closed = true;
+              win.emit("closed");
+            } else {
+              ipcMain.emit(IPC_CHANNELS.beforeQuitFlushAck, sender, request);
+            }
+            await new Promise<void>((resolve) => nextTurn(resolve));
+            expect(events).toEqual(["vault:close", "app:quit"]);
+            expect(quit()).toBe(false);
+          }
+        }
+        expect(jest.getTimerCount()).toBe(0);
+        expect(ipcMain.eventNames()).toEqual([]);
+        expect(webContents.listenerCount("destroyed")).toBe(0);
+        expect(win.listenerCount("closed")).toBe(0);
+      } finally {
+        jest.useRealTimers();
+        await rm(userDataDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("bootDesktopApp defers before-quit to seal Recording, Starting, and in-flight stopRecording captures before closing SQLite once", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "cominutes-boot-quit-"));
@@ -2032,7 +2181,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => false,
           send(_channel, payload) {
-            telemetry.push(payload);
+            if ("type" in payload) telemetry.push(payload);
           },
           on() {},
         },
@@ -2219,7 +2368,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => destroyed,
           send(_channel, payload) {
-            telemetry.push(payload);
+            if ("type" in payload) telemetry.push(payload);
           },
           on() {},
         },
@@ -2441,7 +2590,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         webContents: {
           isDestroyed: () => destroyed,
           send(_channel, payload) {
-            telemetry.push(payload);
+            if ("type" in payload) telemetry.push(payload);
           },
           on(event, listener) {
             if (event === "did-finish-load") {

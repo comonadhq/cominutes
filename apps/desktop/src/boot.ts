@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import type { CaptureTelemetryEvent } from "./capture/types";
 import type { SafeStorageAdapter } from "./credentials/index";
 import {
   IPC_CHANNELS,
@@ -7,6 +9,10 @@ import {
   type PlaudPickExportSourceOutcome,
 } from "./ipc";
 import {
+  parseBeforeQuitFlushPayload,
+  type BeforeQuitFlushIpcPayload,
+} from "./ipc-contract";
+import {
   MEDIA_PROTOCOL_SCHEME,
   handleMediaProtocolRequest,
 } from "./media-protocol";
@@ -14,7 +20,6 @@ import {
   bindStartupRecoveryTelemetry,
   createDesktopServices,
   type DesktopRuntimeServices,
-  type StartupRecoveryWebContentsLike,
 } from "./runtime-services";
 import { MINI_RECORDER_SHORTCUT, type TrayController } from "./tray";
 
@@ -38,7 +43,19 @@ export interface DesktopAppLike {
   ): unknown;
 }
 
+export interface DesktopWebContentsLike {
+  isDestroyed(): boolean;
+  send(
+    channel: string,
+    payload: CaptureTelemetryEvent | BeforeQuitFlushIpcPayload,
+  ): void;
+  on(event: "did-finish-load" | "destroyed", listener: () => void): unknown;
+  removeListener?(event: "destroyed", listener: () => void): unknown;
+}
+
 export interface DesktopWindowLike {
+  once?(event: "closed", listener: () => void): unknown;
+  removeListener?(event: "closed", listener: () => void): unknown;
   isDestroyed(): boolean;
   isMinimized(): boolean;
   restore(): void;
@@ -52,7 +69,7 @@ export interface DesktopWindowLike {
     options?: { readonly query?: Record<string, string> },
   ): Promise<void>;
   loadURL(url: string): Promise<void>;
-  readonly webContents: StartupRecoveryWebContentsLike;
+  readonly webContents: DesktopWebContentsLike;
 }
 
 export interface MiniRecorderWindowLike extends DesktopWindowLike {
@@ -92,6 +109,7 @@ export type DesktopBootDeps = {
   readonly rendererHtmlExists?: (filePath: string) => boolean;
   readonly onError?: (message: string) => void;
   readonly quitShutdownTimeoutMs?: number;
+  readonly beforeQuitFlushTimeoutMs?: number;
 };
 
 type QuitShutdownState = "idle" | "shutting-down" | "done";
@@ -105,6 +123,38 @@ export type DesktopBootResult =
       readonly miniWindow?: MiniRecorderWindowLike;
       readonly services: DesktopRuntimeServices;
     };
+
+async function flushRendererBeforeQuit(
+  ipcMain: IpcMainLike,
+  win: DesktopWindowLike,
+  timeoutMs: number,
+): Promise<void> {
+  if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+  const contents = win.webContents;
+  const requestId = randomUUID();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const onAck = (event: { readonly sender: object }, payload: unknown) => {
+    if (
+      event.sender === contents &&
+      parseBeforeQuitFlushPayload(payload)?.requestId === requestId
+    ) {
+      resolve();
+    }
+  };
+  const timeout = setTimeout(resolve, timeoutMs);
+  try {
+    ipcMain.on?.(IPC_CHANNELS.beforeQuitFlushAck, onAck);
+    contents.on("destroyed", resolve);
+    win.once?.("closed", resolve);
+    contents.send(IPC_CHANNELS.beforeQuitFlushRequest, { requestId });
+    await promise;
+  } finally {
+    clearTimeout(timeout);
+    ipcMain.removeListener?.(IPC_CHANNELS.beforeQuitFlushAck, onAck);
+    contents.removeListener?.("destroyed", resolve);
+    win.removeListener?.("closed", resolve);
+  }
+}
 
 export async function bootDesktopApp(
   deps: DesktopBootDeps,
@@ -137,9 +187,37 @@ export async function bootDesktopApp(
   let initialRendererLoaded = false;
   let pendingFocus = false;
 
+  const readyFlushWebContents = new WeakSet<object>();
+  let removeFlushListeners: (() => void) | undefined;
+
+  const bindFlushListeners = (contents: DesktopWebContentsLike): void => {
+    removeFlushListeners?.();
+    const { ipcMain } = deps;
+    if (ipcMain.on === undefined || ipcMain.removeListener === undefined)
+      return;
+    const onReady = (event: { readonly sender: object }) => {
+      if (event.sender === contents) readyFlushWebContents.add(contents);
+    };
+    const onUnready = (event: { readonly sender: object }) => {
+      if (event.sender === contents) readyFlushWebContents.delete(contents);
+    };
+    const dispose = () => {
+      readyFlushWebContents.delete(contents);
+      contents.removeListener?.("destroyed", dispose);
+      ipcMain.removeListener?.(IPC_CHANNELS.beforeQuitFlushReady, onReady);
+      ipcMain.removeListener?.(IPC_CHANNELS.beforeQuitFlushUnready, onUnready);
+      removeFlushListeners = undefined;
+    };
+    ipcMain.on(IPC_CHANNELS.beforeQuitFlushReady, onReady);
+    ipcMain.on(IPC_CHANNELS.beforeQuitFlushUnready, onUnready);
+    contents.on("destroyed", dispose);
+    removeFlushListeners = dispose;
+  };
+
   const disposeShellChrome = (): void => {
     if (chromeDisposed) return;
     chromeDisposed = true;
+    removeFlushListeners?.();
     trayController?.dispose();
     if (deps.globalShortcut !== undefined) {
       try {
@@ -172,7 +250,16 @@ export async function bootDesktopApp(
       case "idle": {
         if (activeServices !== undefined) {
           const servicesRef = activeServices;
-          if (!servicesRef.capture.hasActiveOrPendingCapture()) {
+          const win = mainWindow;
+          const needsRendererFlush =
+            win !== undefined &&
+            !win.isDestroyed() &&
+            !win.webContents.isDestroyed() &&
+            readyFlushWebContents.has(win.webContents);
+          if (
+            !needsRendererFlush &&
+            !servicesRef.capture.hasActiveOrPendingCapture()
+          ) {
             shutdownState = "done";
             disposeShellChrome();
             void servicesRef.capture.shutdownForQuit();
@@ -182,6 +269,15 @@ export async function bootDesktopApp(
           event.preventDefault();
           shutdownState = "shutting-down";
           shutdownPromise = (async () => {
+            const rendererFlush = needsRendererFlush
+              ? flushRendererBeforeQuit(
+                  deps.ipcMain,
+                  win,
+                  deps.beforeQuitFlushTimeoutMs ?? 2_000,
+                ).catch(() => {
+                  logError("[cominutes:desktop] renderer flush on quit failed");
+                })
+              : undefined;
             try {
               await servicesRef.capture.shutdownForQuit(
                 deps.quitShutdownTimeoutMs,
@@ -191,8 +287,9 @@ export async function bootDesktopApp(
                 `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
               );
             } finally {
-              disposeShellChrome();
+              await rendererFlush;
               closeServicesOnce(servicesRef);
+              disposeShellChrome();
               shutdownState = "done";
               deps.app.quit();
             }
@@ -257,6 +354,8 @@ export async function bootDesktopApp(
     deps.createMiniRecorderWindow !== undefined || trayController !== undefined;
 
   const bindMainWindow = (win: DesktopWindowLike): void => {
+    if (isQuitting()) return;
+    bindFlushListeners(win.webContents);
     if (win.on === undefined) return;
     win.on("close", (event) => {
       if (isQuitting() || !hasBackgroundShell() || win.hide === undefined) {

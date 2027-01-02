@@ -133,7 +133,14 @@ export function createSecureWebPreferences(
   };
 }
 
+type IpcMainListener = (
+  event: { readonly sender: object },
+  payload: unknown,
+) => void;
+
 export type IpcMainLike = {
+  on?(channel: string, listener: IpcMainListener): unknown;
+  removeListener?(channel: string, listener: IpcMainListener): unknown;
   readonly handle: (
     channel: string,
     listener: (event: unknown, ...args: unknown[]) => unknown,

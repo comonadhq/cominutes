@@ -522,20 +522,33 @@ export function DesktopApp({
     [drainScratchpadQueue, getOrCreateScratchpadEntry],
   );
 
+  const flushAllPendingScratchpads = useCallback(async (): Promise<void> => {
+    const recordingIds = Array.from(scratchpadQueueRef.current.keys());
+    await Promise.allSettled(recordingIds.map(flushAndAwaitScratchpad));
+  }, [flushAndAwaitScratchpad]);
+
   useEffect(() => {
     mountedRef.current = true;
-    const queueMap = scratchpadQueueRef.current;
     return () => {
       mountedRef.current = false;
-      for (const [recordingId, entry] of queueMap.entries()) {
-        if (entry.debounceTimer !== undefined) {
-          clearTimeout(entry.debounceTimer);
-          entry.debounceTimer = undefined;
-        }
-        drainScratchpadQueue(recordingId);
-      }
+      void flushAllPendingScratchpads();
     };
-  }, [drainScratchpadQueue]);
+  }, [flushAllPendingScratchpads]);
+
+  useEffect(() => {
+    if (initialView !== "workspace") return;
+    const unsubscribe = api.lifecycle?.onBeforeQuitFlush(
+      flushAllPendingScratchpads,
+    );
+    const onBeforeUnload = () => {
+      void flushAllPendingScratchpads();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      unsubscribe?.();
+    };
+  }, [api.lifecycle, flushAllPendingScratchpads, initialView]);
 
   const loadRecordingDetail = useCallback(
     async (recordingId: string, seekMs?: number): Promise<void> => {

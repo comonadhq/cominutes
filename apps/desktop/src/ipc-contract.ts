@@ -74,6 +74,10 @@ function err<E>(error: E): Result<never, E> {
 }
 
 export const IPC_CHANNELS = {
+  beforeQuitFlushReady: "cominutes:lifecycle:before-quit-flush-ready",
+  beforeQuitFlushUnready: "cominutes:lifecycle:before-quit-flush-unready",
+  beforeQuitFlushRequest: "cominutes:lifecycle:before-quit-flush-request",
+  beforeQuitFlushAck: "cominutes:lifecycle:before-quit-flush-ack",
   captureGetState: "cominutes:capture:get-state",
   captureGetStartupRecovery: "cominutes:capture:get-startup-recovery",
   captureStart: "cominutes:capture:start",
@@ -1316,7 +1320,55 @@ export function parseCredentialClearPayload(
   return ok({ providerId: providerRes.value });
 }
 
+export type BeforeQuitFlushIpcPayload = { readonly requestId: string };
+
+export function parseBeforeQuitFlushPayload(
+  input: unknown,
+): BeforeQuitFlushIpcPayload | undefined {
+  if (!isRecord(input)) return undefined;
+  const requestId = input["requestId"];
+  return typeof requestId === "string" && requestId.trim().length > 0
+    ? { requestId }
+    : undefined;
+}
+
+type DesktopLifecycle = {
+  readonly onBeforeQuitFlush: (handler: () => Promise<void>) => () => void;
+};
+
+type QuitRequestListener = (event: unknown, payload: unknown) => void;
+
+export function createBeforeQuitFlushLifecycle(ipcRenderer: {
+  on(channel: string, listener: QuitRequestListener): unknown;
+  removeListener(channel: string, listener: QuitRequestListener): unknown;
+  send(channel: string, payload?: BeforeQuitFlushIpcPayload): void;
+}): DesktopLifecycle {
+  return {
+    onBeforeQuitFlush(handler) {
+      const onRequest = async (_event: unknown, input: unknown) => {
+        const payload = parseBeforeQuitFlushPayload(input);
+        if (payload === undefined) return;
+        try {
+          await handler();
+        } finally {
+          ipcRenderer.send(IPC_CHANNELS.beforeQuitFlushAck, payload);
+        }
+      };
+      ipcRenderer.on(IPC_CHANNELS.beforeQuitFlushRequest, onRequest);
+      ipcRenderer.send(IPC_CHANNELS.beforeQuitFlushReady);
+      return () => {
+        ipcRenderer.removeListener(
+          IPC_CHANNELS.beforeQuitFlushRequest,
+          onRequest,
+        );
+        ipcRenderer.send(IPC_CHANNELS.beforeQuitFlushUnready);
+      };
+    },
+  };
+}
+
 export type DesktopPreloadApi = {
+  readonly lifecycle?: DesktopLifecycle;
   readonly version: string;
   readonly capture: {
     readonly getState: () => Promise<
