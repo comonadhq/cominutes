@@ -1,4 +1,4 @@
-import { request as httpRequest } from "node:http";
+import { request as httpRequest, type ClientRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { err, ok, redactErrorMessage, type Result } from "@cominutes/core";
 
@@ -28,6 +28,9 @@ export type McpHttpTransportError =
 export type McpHttpTransport = (
   request: McpHttpRequest,
 ) => Promise<Result<McpHttpResponse, McpHttpTransportError>>;
+
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE = /^[\t\x20-\x7e]*$/;
 
 function normalizeHeaders(
   raw: Readonly<Record<string, string | string[] | undefined>>,
@@ -95,102 +98,123 @@ export const defaultMcpHttpTransport: McpHttpTransport = (
         resolve(result);
       };
 
-      const req = transport(
-        parsedUrl.toString(),
-        {
-          method: request.method,
-          headers: { ...request.headers },
-        },
-        (res) => {
-          const status = res.statusCode ?? 0;
-          const headers = normalizeHeaders(res.headers);
-
-          if (status >= 300 && status < 400) {
-            res.resume();
-            req.destroy();
-            finish(
+      let req: ClientRequest;
+      try {
+        const headers = { ...request.headers };
+        for (const [name, value] of Object.entries(headers)) {
+          if (!HEADER_NAME.test(name) || !HEADER_VALUE.test(value)) {
+            resolve(
               err({
                 kind: "transport-error",
-                message: "HTTP redirects are forbidden",
+                message: "Invalid HTTP request header",
               }),
             );
             return;
           }
+        }
+        req = transport(parsedUrl.toString(), {
+          method: request.method,
+          headers,
+        });
+      } catch {
+        resolve(
+          err({
+            kind: "transport-error",
+            message: "HTTP request construction failed",
+          }),
+        );
+        return;
+      }
 
-          const declaredLength = headers["content-length"];
-          if (declaredLength !== undefined) {
-            const parsedLength = Number(declaredLength);
-            if (
-              Number.isFinite(parsedLength) &&
-              parsedLength > maxResponseBytes
-            ) {
-              res.destroy();
-              req.destroy();
-              finish(
-                err({
-                  kind: "response-too-large",
-                  message: `HTTP response exceeded ${maxResponseBytes} bytes`,
-                }),
-              );
-              return;
-            }
-          }
+      req.on("response", (res) => {
+        const status = res.statusCode ?? 0;
+        const headers = normalizeHeaders(res.headers);
 
-          const consume =
-            status >= 200 &&
-            status < 300 &&
-            headers["content-type"]?.toLowerCase().includes("text/event-stream")
-              ? request.onEventStreamChunk
-              : undefined;
-          const decoder = new TextDecoder();
-          const chunks: Buffer[] = [];
-          let totalBytes = 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          req.destroy();
+          finish(
+            err({
+              kind: "transport-error",
+              message: "HTTP redirects are forbidden",
+            }),
+          );
+          return;
+        }
 
-          res.on("data", (chunk: Buffer) => {
-            if (settled) return;
-            totalBytes += chunk.byteLength;
-            if (totalBytes > maxResponseBytes) {
-              res.destroy();
-              req.destroy();
-              finish(
-                err({
-                  kind: "response-too-large",
-                  message: `HTTP response stream exceeded ${maxResponseBytes} bytes`,
-                }),
-              );
-              return;
-            }
-            if (consume === undefined) {
-              chunks.push(chunk);
-            } else if (consume(decoder.decode(chunk, { stream: true }))) {
-              finish(ok({ status, headers, bodyText: "" }));
-              res.destroy();
-              req.destroy();
-            }
-          });
-
-          res.on("end", () => {
-            finish(
-              ok({
-                status,
-                headers,
-                bodyText: Buffer.concat(chunks).toString("utf8"),
-              }),
-            );
-          });
-
-          res.on("error", (cause) => {
+        const declaredLength = headers["content-length"];
+        if (declaredLength !== undefined) {
+          const parsedLength = Number(declaredLength);
+          if (
+            Number.isFinite(parsedLength) &&
+            parsedLength > maxResponseBytes
+          ) {
+            res.destroy();
+            req.destroy();
             finish(
               err({
-                kind: "transport-error",
-                message: redactErrorMessage(
-                  `HTTP response stream failed: ${cause.message}`,
-                ),
+                kind: "response-too-large",
+                message: `HTTP response exceeded ${maxResponseBytes} bytes`,
               }),
             );
-          });
-        },
-      );
+            return;
+          }
+        }
+
+        const consume =
+          status >= 200 &&
+          status < 300 &&
+          headers["content-type"]?.toLowerCase().includes("text/event-stream")
+            ? request.onEventStreamChunk
+            : undefined;
+        const decoder = new TextDecoder();
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        res.on("data", (chunk: Buffer) => {
+          if (settled) return;
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxResponseBytes) {
+            res.destroy();
+            req.destroy();
+            finish(
+              err({
+                kind: "response-too-large",
+                message: `HTTP response stream exceeded ${maxResponseBytes} bytes`,
+              }),
+            );
+            return;
+          }
+          if (consume === undefined) {
+            chunks.push(chunk);
+          } else if (consume(decoder.decode(chunk, { stream: true }))) {
+            finish(ok({ status, headers, bodyText: "" }));
+            res.destroy();
+            req.destroy();
+          }
+        });
+
+        res.on("end", () => {
+          finish(
+            ok({
+              status,
+              headers,
+              bodyText: Buffer.concat(chunks).toString("utf8"),
+            }),
+          );
+        });
+
+        res.on("error", (cause) => {
+          finish(
+            err({
+              kind: "transport-error",
+              message: redactErrorMessage(
+                `HTTP response stream failed: ${cause.message}`,
+              ),
+            }),
+          );
+        });
+      });
 
       const onAbort = (): void => {
         req.destroy();
@@ -227,10 +251,14 @@ export const defaultMcpHttpTransport: McpHttpTransport = (
         );
       });
 
-      if (request.body !== undefined) {
-        req.write(request.body);
+      try {
+        req.end(request.body);
+      } catch {
+        finish(
+          err({ kind: "transport-error", message: "HTTP request send failed" }),
+        );
+        req.destroy();
       }
-      req.end();
     },
   );
 };

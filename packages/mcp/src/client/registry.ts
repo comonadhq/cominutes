@@ -217,74 +217,73 @@ export function createExternalMcpRegistry(
           kind: "server-not-connected",
           serverId,
         });
-      if (previous !== undefined) {
-        await previous.close();
+      const failed = async (error: ExternalMcpClientError) => {
         if (generation.signal.aborted) return cancelled();
-      }
-      const client = makeClient(entry.config);
-      entry.client = client;
-      const connectionSignal =
-        signal === undefined
-          ? generation.signal
-          : AbortSignal.any([signal, generation.signal]);
-      const initRes = await client.connect(connectionSignal);
-      if (generation.signal.aborted) return cancelled();
-      if (!initRes.ok) {
+        const client = entry.client;
         entry.client = undefined;
-        await client.close();
+        entry.tools.clear();
+        let cause = error;
+        try {
+          await client?.close();
+        } catch {
+          cause = {
+            kind: "transport-error",
+            message: "MCP client cleanup failed",
+          };
+        }
         if (generation.signal.aborted) return cancelled();
         entry.status = {
           state: "Error",
           serverId,
-          errorCode: initRes.error.kind,
+          errorCode: cause.kind,
           errorMessage: redactErrorMessage(
-            "message" in initRes.error
-              ? initRes.error.message
-              : initRes.error.reason,
+            "message" in cause ? cause.message : cause.reason,
           ),
         };
-        return err({
+        return err<ExternalMcpRegistryError>({
           kind: "client-error",
           serverId,
-          cause: initRes.error,
+          cause,
         });
-      }
-
-      const toolsRes = await client.listTools(connectionSignal);
-      if (generation.signal.aborted) return cancelled();
-      if (!toolsRes.ok) {
-        entry.client = undefined;
-        await client.close();
-        if (generation.signal.aborted) return cancelled();
-        entry.status = {
-          state: "Error",
-          serverId,
-          errorCode: toolsRes.error.kind,
-          errorMessage: redactErrorMessage(
-            "message" in toolsRes.error
-              ? toolsRes.error.message
-              : toolsRes.error.reason,
-          ),
-        };
-        return err({
-          kind: "client-error",
-          serverId,
-          cause: toolsRes.error,
-        });
-      }
-
-      for (const tool of toolsRes.value) {
-        entry.tools.set(tool.name, tool);
-      }
-      entry.status = {
-        state: "Connected",
-        serverId,
-        protocolVersion: initRes.value.protocolVersion,
-        serverName: initRes.value.serverInfo.name,
-        toolCount: entry.tools.size,
-        connectedAtMs: nowMs(),
       };
-      return ok(entry.status);
+
+      try {
+        if (previous !== undefined) {
+          await previous.close();
+          if (generation.signal.aborted) return cancelled();
+        }
+        const client = makeClient(entry.config);
+        entry.client = client;
+        const connectionSignal =
+          signal === undefined
+            ? generation.signal
+            : AbortSignal.any([signal, generation.signal]);
+        const initRes = await client.connect(connectionSignal);
+        if (generation.signal.aborted) return cancelled();
+        if (!initRes.ok) return failed(initRes.error);
+
+        const toolsRes = await client.listTools(connectionSignal);
+        if (generation.signal.aborted) return cancelled();
+        if (!toolsRes.ok) return failed(toolsRes.error);
+
+        for (const tool of toolsRes.value) {
+          entry.tools.set(tool.name, tool);
+        }
+        entry.status = {
+          state: "Connected",
+          serverId,
+          protocolVersion: initRes.value.protocolVersion,
+          serverName: initRes.value.serverInfo.name,
+          toolCount: entry.tools.size,
+          connectedAtMs: nowMs(),
+        };
+        return ok(entry.status);
+      } catch {
+        return failed({
+          kind: "transport-error",
+          message: "MCP client connection failed",
+        });
+      }
     },
 
     async disconnect(serverId) {
