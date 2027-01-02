@@ -27,6 +27,7 @@ import {
   bootDesktopApp,
   type DesktopAppLike,
   type DesktopWindowLike,
+  type MiniRecorderWindowLike,
 } from "../src/boot";
 import { buildSyntheticOggOpus } from "../src/capture/ogg";
 import {
@@ -2005,7 +2006,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         readonly query?: Record<string, string>;
       }> = [];
       const telemetry: CaptureTelemetryEvent[] = [];
-      const win: DesktopWindowLike = {
+      const win: MiniRecorderWindowLike = {
         isDestroyed: () => false,
         isMinimized: () => false,
         restore() {},
@@ -2019,6 +2020,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           visible = false;
         },
         isVisible: () => visible,
+        on() {},
         async loadFile(filePath, options) {
           loaded.push({
             filePath,
@@ -2154,6 +2156,222 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       }
       expect(trayDisposeCalls).toBe(1);
       expect(unregisterAllCalls).toBe(1);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootDesktopApp hides Mini-Recorder on native close, recreates if destroyed, fans out telemetry to recreated window, and allows close on before-quit", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-mini-close-"));
+    const userDataDir = join(workDir, "user-data");
+    const rendererHtmlPath = join(workDir, "index.html");
+    await writeFile(
+      rendererHtmlPath,
+      "<!doctype html><title>CoMinutes</title>",
+    );
+
+    const beforeQuitListeners: Array<
+      (event: { preventDefault(): void }) => void
+    > = [];
+    let trayToggle: (() => void) | undefined;
+
+    const makeControlledWindow = (initialVisible: boolean) => {
+      let visible = initialVisible;
+      let destroyed = false;
+      let focusCalls = 0;
+      let hideCalls = 0;
+      const loaded: Array<{
+        readonly filePath: string;
+        readonly query?: Record<string, string>;
+      }> = [];
+      const telemetry: CaptureTelemetryEvent[] = [];
+      const closeListeners: Array<(event: { preventDefault(): void }) => void> =
+        [];
+
+      const win: MiniRecorderWindowLike = {
+        isDestroyed: () => destroyed,
+        isMinimized: () => false,
+        restore() {},
+        focus() {
+          focusCalls += 1;
+        },
+        show() {
+          visible = true;
+        },
+        hide() {
+          hideCalls += 1;
+          visible = false;
+        },
+        isVisible: () => visible,
+        on(event, listener) {
+          if (event === "close") {
+            closeListeners.push(listener);
+          }
+        },
+        async loadFile(filePath, options) {
+          loaded.push({
+            filePath,
+            ...(options?.query !== undefined ? { query: options.query } : {}),
+          });
+        },
+        async loadURL() {},
+        webContents: {
+          isDestroyed: () => destroyed,
+          send(_channel, payload) {
+            telemetry.push(payload);
+          },
+          on() {},
+        },
+      };
+
+      return {
+        win,
+        isVisible: () => visible,
+        isDestroyed: () => destroyed,
+        getFocusCalls: () => focusCalls,
+        getHideCalls: () => hideCalls,
+        loaded,
+        telemetry,
+        emitClose(): { readonly prevented: boolean } {
+          let prevented = false;
+          const ev = {
+            preventDefault() {
+              prevented = true;
+            },
+          };
+          for (const listener of closeListeners) {
+            listener(ev);
+          }
+          if (!prevented) {
+            destroyed = true;
+            visible = false;
+          }
+          return { prevented };
+        },
+        forceDestroy(): void {
+          destroyed = true;
+          visible = false;
+        },
+      };
+    };
+
+    const mainWin = makeControlledWindow(true);
+    const createdMiniWindows: Array<ReturnType<typeof makeControlledWindow>> =
+      [];
+
+    try {
+      const booted = await bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {},
+          async whenReady() {},
+          getPath: () => userDataDir,
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              beforeQuitListeners.push(listener);
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => mainWin.win,
+        createMiniRecorderWindow: () => {
+          const next = makeControlledWindow(false);
+          createdMiniWindows.push(next);
+          return next.win;
+        },
+        createTrayController: ({ onToggleMiniRecorder }) => {
+          trayToggle = onToggleMiniRecorder;
+          return {
+            setVariant() {},
+            getVariant: () => "idle",
+            handleTelemetry() {},
+            dispose() {},
+          };
+        },
+        createServices(options) {
+          return createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+            captureRunner: createSyntheticTestCaptureRunner(() => 60_000),
+          });
+        },
+      });
+
+      expect(booted.status).toBe("started");
+      if (booted.status !== "started") return;
+      expect(createdMiniWindows).toHaveLength(1);
+      const firstMini = createdMiniWindows[0];
+      expect(firstMini).toBeDefined();
+      if (firstMini === undefined) return;
+
+      trayToggle?.();
+      expect(firstMini.isVisible()).toBe(true);
+      expect(firstMini.getFocusCalls()).toBe(1);
+
+      const closeWhileRunning = firstMini.emitClose();
+      expect(closeWhileRunning.prevented).toBe(true);
+      expect(firstMini.isDestroyed()).toBe(false);
+      expect(firstMini.isVisible()).toBe(false);
+      expect(firstMini.getHideCalls()).toBe(1);
+
+      trayToggle?.();
+      expect(createdMiniWindows).toHaveLength(1);
+      expect(firstMini.isVisible()).toBe(true);
+      expect(firstMini.getFocusCalls()).toBe(2);
+
+      firstMini.forceDestroy();
+      expect(firstMini.isDestroyed()).toBe(true);
+
+      trayToggle?.();
+      expect(createdMiniWindows).toHaveLength(2);
+      const recreatedMini = createdMiniWindows[1];
+      expect(recreatedMini).toBeDefined();
+      if (recreatedMini === undefined) return;
+
+      expect(recreatedMini.isVisible()).toBe(true);
+      expect(recreatedMini.getFocusCalls()).toBe(1);
+      expect(recreatedMini.loaded).toEqual([
+        { filePath: rendererHtmlPath, query: { view: "menubar" } },
+      ]);
+
+      const recreatedCloseWhileRunning = recreatedMini.emitClose();
+      expect(recreatedCloseWhileRunning.prevented).toBe(true);
+      expect(recreatedMini.isDestroyed()).toBe(false);
+      expect(recreatedMini.isVisible()).toBe(false);
+
+      trayToggle?.();
+      expect(recreatedMini.isVisible()).toBe(true);
+
+      const started = await booted.services.capture.startRecording({
+        sessionId: "sess-recreated-mini",
+        title: "Recreated Mini Telemetry",
+        flushIntervalMs: 500,
+      });
+      expect(started.ok).toBe(true);
+      expect(recreatedMini.telemetry.some((ev) => ev.type === "ready")).toBe(
+        true,
+      );
+      expect(firstMini.telemetry).toEqual([]);
+
+      const stopped = await booted.services.capture.stopRecording();
+      expect(stopped.ok).toBe(true);
+
+      for (const listener of beforeQuitListeners) {
+        listener({ preventDefault() {} });
+      }
+      const closeDuringQuit = recreatedMini.emitClose();
+      expect(closeDuringQuit.prevented).toBe(false);
+      expect(recreatedMini.isDestroyed()).toBe(true);
+
+      trayToggle?.();
+      expect(createdMiniWindows).toHaveLength(2);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

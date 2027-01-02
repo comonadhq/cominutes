@@ -22,6 +22,10 @@ export interface BeforeQuitEventLike {
   preventDefault(): void;
 }
 
+export interface WindowCloseEventLike {
+  preventDefault(): void;
+}
+
 export interface DesktopAppLike {
   requestSingleInstanceLock(): boolean;
   quit(): void;
@@ -50,6 +54,10 @@ export interface DesktopWindowLike {
   readonly webContents: StartupRecoveryWebContentsLike;
 }
 
+export interface MiniRecorderWindowLike extends DesktopWindowLike {
+  on(event: "close", listener: (event: WindowCloseEventLike) => void): unknown;
+}
+
 export interface DesktopProtocolLike {
   handle(
     scheme: string,
@@ -69,7 +77,7 @@ export type DesktopBootDeps = {
   readonly resourcesPath: string;
   readonly rendererHtmlPath: string;
   readonly createMainWindow: () => DesktopWindowLike;
-  readonly createMiniRecorderWindow?: () => DesktopWindowLike;
+  readonly createMiniRecorderWindow?: () => MiniRecorderWindowLike;
   readonly protocol?: DesktopProtocolLike;
   readonly createTrayController?: (options: {
     readonly onToggleMiniRecorder: () => void;
@@ -92,7 +100,7 @@ export type DesktopBootResult =
   | {
       readonly status: "started";
       readonly window: DesktopWindowLike;
-      readonly miniWindow?: DesktopWindowLike;
+      readonly miniWindow?: MiniRecorderWindowLike;
       readonly services: DesktopRuntimeServices;
     };
 
@@ -130,7 +138,45 @@ export async function bootDesktopApp(
     pendingFocus = false;
     focusMainWindow(window);
   }
-  const miniWindow = deps.createMiniRecorderWindow?.();
+
+  const createServicesFn = deps.createServices ?? createDesktopServices;
+  const registerIpcFn = deps.registerIpcHandlers ?? registerDesktopIpcHandlers;
+  const rendererHtmlExistsFn = deps.rendererHtmlExists ?? existsSync;
+  const logError =
+    deps.onError ?? ((message: string) => console.error(message));
+  const pickPlaudExportSource = deps.pickPlaudExportSource;
+
+  let shutdownState: QuitShutdownState = "idle";
+  const isQuitting = (): boolean => shutdownState !== "idle";
+
+  const bindMiniRecorderWindow = (win: MiniRecorderWindowLike): void => {
+    win.on("close", (event) => {
+      if (isQuitting()) {
+        return;
+      }
+      event.preventDefault();
+      win.hide?.();
+    });
+  };
+
+  const loadMiniRecorderRenderer = (
+    win: MiniRecorderWindowLike,
+  ): Promise<void> => {
+    if (rendererHtmlExistsFn(deps.rendererHtmlPath)) {
+      return win.loadFile(deps.rendererHtmlPath, {
+        query: { view: "menubar" },
+      });
+    }
+    return win.loadURL(
+      "data:text/html,<title>CoMinutes Mini-Recorder</title><p>CoMinutes mini-recorder</p>",
+    );
+  };
+
+  let miniWindow: MiniRecorderWindowLike | undefined =
+    deps.createMiniRecorderWindow?.();
+  if (miniWindow !== undefined) {
+    bindMiniRecorderWindow(miniWindow);
+  }
   let trayController: TrayController | undefined;
 
   const showWorkspace = (): void => {
@@ -145,7 +191,23 @@ export async function bootDesktopApp(
   };
 
   const toggleMiniRecorder = (): void => {
-    if (miniWindow === undefined || miniWindow.isDestroyed()) return;
+    if (isQuitting()) return;
+    if (miniWindow === undefined || miniWindow.isDestroyed()) {
+      if (deps.createMiniRecorderWindow === undefined) return;
+      const recreated = deps.createMiniRecorderWindow();
+      bindMiniRecorderWindow(recreated);
+      miniWindow = recreated;
+      void loadMiniRecorderRenderer(recreated).catch((cause: unknown) => {
+        logError(
+          `[cominutes:desktop] mini-recorder reload failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        );
+      });
+      if (!recreated.isDestroyed()) {
+        recreated.show?.();
+        recreated.focus();
+      }
+      return;
+    }
     if (miniWindow.isVisible?.() === true) {
       miniWindow.hide?.();
     } else {
@@ -153,13 +215,6 @@ export async function bootDesktopApp(
       miniWindow.focus();
     }
   };
-
-  const createServicesFn = deps.createServices ?? createDesktopServices;
-  const registerIpcFn = deps.registerIpcHandlers ?? registerDesktopIpcHandlers;
-  const rendererHtmlExistsFn = deps.rendererHtmlExists ?? existsSync;
-  const logError =
-    deps.onError ?? ((message: string) => console.error(message));
-  const pickPlaudExportSource = deps.pickPlaudExportSource;
 
   const services = await createServicesFn({
     userDataDir: deps.app.getPath("userData"),
@@ -231,7 +286,6 @@ export async function bootDesktopApp(
     }
   };
 
-  let shutdownState: QuitShutdownState = "idle";
   deps.app.on("before-quit", (event) => {
     switch (shutdownState) {
       case "done":
@@ -295,15 +349,16 @@ export async function bootDesktopApp(
 
   if (rendererHtmlExistsFn(deps.rendererHtmlPath)) {
     await window.loadFile(deps.rendererHtmlPath);
-    if (miniWindow !== undefined) {
-      await miniWindow.loadFile(deps.rendererHtmlPath, {
-        query: { view: "menubar" },
-      });
+    if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
+      await loadMiniRecorderRenderer(miniWindow);
     }
   } else {
     await window.loadURL(
       "data:text/html,<title>CoMinutes</title><p>CoMinutes desktop shell</p>",
     );
+    if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
+      await loadMiniRecorderRenderer(miniWindow);
+    }
   }
 
   return {
