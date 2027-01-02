@@ -2408,6 +2408,359 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("excludes Starting and stopping captures from recoverInterruptedSessions so live staging directories stay intact until sealed", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-cap-starting-rec-"),
+    );
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    let signalSegmentsFlushed: (() => void) | undefined;
+    const segmentsFlushed = new Promise<void>((resolve) => {
+      signalSegmentsFlushed = resolve;
+    });
+    let releaseStart: (() => void) | undefined;
+    const allowStartToComplete = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+    let signalStopInFlight: (() => void) | undefined;
+    const stopInFlight = new Promise<void>((resolve) => {
+      signalStopInFlight = resolve;
+    });
+    let releaseStop: (() => void) | undefined;
+    const allowStopToComplete = new Promise<void>((resolve) => {
+      releaseStop = resolve;
+    });
+
+    let activeInnerHandle:
+      { readonly killAbruptly: () => Promise<void> } | undefined;
+
+    try {
+      const innerRunner = createSyntheticTestCaptureRunner(() => 10_000);
+      const deferredRunner: CaptureProcessRunner = {
+        async start(req) {
+          const handleRes = await innerRunner.start(req);
+          if (handleRes.ok) {
+            activeInnerHandle = handleRes.value;
+          }
+          signalSegmentsFlushed?.();
+          await allowStartToComplete;
+          if (!handleRes.ok) return handleRes;
+          const innerHandle = handleRes.value;
+          return ok({
+            async stopAndSeal() {
+              signalStopInFlight?.();
+              await allowStopToComplete;
+              return innerHandle.stopAndSeal();
+            },
+            async killAbruptly() {
+              return innerHandle.killAbruptly();
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return innerRunner.recover(sessionDir);
+        },
+      };
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: deferredRunner,
+        nowMs: () => 10_000,
+      });
+
+      const sessionId = "sess-starting-race";
+      const sessionDir = join(stagingDir, sessionId);
+      const startPromise = supervisor.startRecording({
+        sessionId,
+        title: "Live Starting Capture",
+        flushIntervalMs: 1_000,
+      });
+
+      await segmentsFlushed;
+      expect(supervisor.getState()).toEqual({
+        status: "Starting",
+        sessionId,
+      });
+      expect(
+        existsSync(
+          join(sessionDir, "segments", "local_mic", "seg-000001.json"),
+        ),
+      ).toBe(true);
+
+      const recoveryDuringStart = await supervisor.recoverInterruptedSessions();
+      expect(recoveryDuringStart).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(existsSync(sessionDir)).toBe(true);
+      expect(
+        existsSync(
+          join(sessionDir, "segments", "local_mic", "seg-000001.json"),
+        ),
+      ).toBe(true);
+
+      releaseStart?.();
+      const startRes = await startPromise;
+      expect(startRes.ok).toBe(true);
+      expect(supervisor.getState().status).toBe("Recording");
+
+      const stopPromise = supervisor.stopRecording();
+      await stopInFlight;
+
+      const recoveryDuringStop = await supervisor.recoverInterruptedSessions();
+      expect(recoveryDuringStop).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(existsSync(sessionDir)).toBe(true);
+
+      releaseStop?.();
+      const sealedRes = await stopPromise;
+      expect(sealedRes.ok).toBe(true);
+      if (!sealedRes.ok) return;
+      expect(sealedRes.value.sessionId).toBe(sessionId);
+      expect(sealedRes.value.recordingId).toBe(`capture:${sessionId}`);
+      expect(sealedRes.value.recovered).toBe(false);
+      expect(sealedRes.value.tracks.map((track) => track.trackRole)).toEqual([
+        "local_mic",
+        "system_audio",
+      ]);
+      expect(supervisor.getState().status).toBe("Sealed");
+      expect(existsSync(sessionDir)).toBe(false);
+
+      const stored = await fixture.vault.getRecording(`capture:${sessionId}`);
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+      expect(stored.value.title).toBe("Live Starting Capture");
+      expect(stored.value.tracks).toHaveLength(2);
+      for (const track of stored.value.tracks) {
+        const blob = await fixture.blobStore.getVerifiedBlob(track.blobId);
+        expect(blob.ok).toBe(true);
+        if (blob.ok) {
+          expect(verifyOggOpusBytes(blob.value).ok).toBe(true);
+        }
+      }
+    } finally {
+      releaseStart?.();
+      releaseStop?.();
+      await activeInnerHandle?.killAbruptly();
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects startRecording during active recovery of the same sessionId and still recovers Failed captures", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-rec-mutex-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    let signalRecoverStarted: (() => void) | undefined;
+    const recoverStarted = new Promise<void>((resolve) => {
+      signalRecoverStarted = resolve;
+    });
+    let releaseRecover: (() => void) | undefined;
+    const allowRecoverToComplete = new Promise<void>((resolve) => {
+      releaseRecover = resolve;
+    });
+    let gateNextRecover = true;
+    let startCalls = 0;
+    let recoverCalls = 0;
+    let emitToSupervisor: ((event: CaptureTelemetryEvent) => void) | undefined;
+    let emitTerminalDuringStart = false;
+    const handlesToCleanup: Array<{
+      readonly killAbruptly: () => Promise<void>;
+    }> = [];
+
+    try {
+      const innerRunner = createSyntheticTestCaptureRunner(() => 12_000);
+      const controlledRunner: CaptureProcessRunner = {
+        async start(req) {
+          startCalls += 1;
+          emitToSupervisor = req.onEvent;
+          const handleRes = await innerRunner.start(req);
+          if (handleRes.ok) {
+            handlesToCleanup.push(handleRes.value);
+          }
+          if (emitTerminalDuringStart) {
+            req.onEvent({
+              type: "error",
+              code: "io_error",
+              message: "Disk full during helper startup",
+              recoverable: false,
+              timestampMs: 12_500,
+            });
+          }
+          return handleRes;
+        },
+        async recover(sessionDir) {
+          recoverCalls += 1;
+          if (gateNextRecover) {
+            gateNextRecover = false;
+            signalRecoverStarted?.();
+            await allowRecoverToComplete;
+          }
+          return innerRunner.recover(sessionDir);
+        },
+      };
+
+      const stagedSessionId = "sess-recovering-race";
+      const stagedDir = join(stagingDir, stagedSessionId);
+      await mkdir(join(stagedDir, "segments", "local_mic"), {
+        recursive: true,
+      });
+      await mkdir(join(stagedDir, "segments", "system_audio"), {
+        recursive: true,
+      });
+      await writeFile(
+        join(stagedDir, "desktop-session.json"),
+        JSON.stringify({
+          sessionId: stagedSessionId,
+          title: "Crashed Before Restart",
+          platform: "linux",
+          startedAtMs: 9_000,
+        }),
+      );
+      await writeFile(
+        join(stagedDir, "segments", "local_mic", "seg-000001.json"),
+        JSON.stringify({
+          trackRole: "local_mic",
+          sequence: 1,
+          frameCount: 50,
+          peaks: [0.3, 0.5],
+        }),
+      );
+      await writeFile(
+        join(stagedDir, "segments", "system_audio", "seg-000001.json"),
+        JSON.stringify({
+          trackRole: "system_audio",
+          sequence: 1,
+          frameCount: 50,
+          peaks: [0.2, 0.4],
+        }),
+      );
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: controlledRunner,
+        nowMs: () => 12_000,
+      });
+
+      const recoverPromise = supervisor.recoverInterruptedSessions();
+      await recoverStarted;
+
+      const overlappingStartPromise = supervisor.startRecording({
+        sessionId: stagedSessionId,
+        title: "Concurrent Start During Recovery",
+        flushIntervalMs: 500,
+      });
+      expect(supervisor.getState()).toEqual({ status: "Idle" });
+      const overlappingStart = await overlappingStartPromise;
+      expect(overlappingStart.ok).toBe(false);
+      if (!overlappingStart.ok) {
+        expect(overlappingStart.error.kind).toBe("storage-error");
+      }
+      expect(startCalls).toBe(0);
+      expect(supervisor.getState()).toEqual({ status: "Idle" });
+
+      const overlappingRecover = await supervisor.recoverInterruptedSessions();
+      expect(overlappingRecover).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(recoverCalls).toBe(1);
+
+      releaseRecover?.();
+      const recoverRes = await recoverPromise;
+      expect(recoverRes.ok).toBe(true);
+      if (!recoverRes.ok) return;
+      expect(recoverRes.value.failed).toEqual([]);
+      expect(recoverRes.value.recovered).toHaveLength(1);
+      expect(recoverRes.value.recovered[0]?.recordingId).toBe(
+        `capture:${stagedSessionId}`,
+      );
+      expect(existsSync(stagedDir)).toBe(false);
+
+      const recoveredRec = await fixture.vault.getRecording(
+        `capture:${stagedSessionId}`,
+      );
+      expect(recoveredRec.ok).toBe(true);
+      if (!recoveredRec.ok) return;
+      expect(recoveredRec.value.title).toBe("Crashed Before Restart");
+      expect(recoveredRec.value.tracks).toHaveLength(2);
+
+      const failedStart = await supervisor.startRecording({
+        sessionId: "sess-failed-recoverable",
+        title: "Failed Mid-Recording",
+        flushIntervalMs: 1_000,
+      });
+      expect(failedStart.ok).toBe(true);
+
+      emitToSupervisor?.({
+        type: "error",
+        code: "io_error",
+        message: "Disk full during recording",
+        recoverable: false,
+        timestampMs: 12_100,
+      });
+      expect(supervisor.getState().status).toBe("Failed");
+
+      const recoverAfterFail = await supervisor.recoverInterruptedSessions();
+      expect(recoverAfterFail.ok).toBe(true);
+      if (!recoverAfterFail.ok) return;
+      expect(recoverAfterFail.value.failed).toEqual([]);
+      expect(recoverAfterFail.value.recovered).toHaveLength(1);
+      expect(recoverAfterFail.value.recovered[0]?.recordingId).toBe(
+        "capture:sess-failed-recoverable",
+      );
+      expect(existsSync(join(stagingDir, "sess-failed-recoverable"))).toBe(
+        false,
+      );
+
+      const recoveredFailedRec = await fixture.vault.getRecording(
+        "capture:sess-failed-recoverable",
+      );
+      expect(recoveredFailedRec.ok).toBe(true);
+      if (!recoveredFailedRec.ok) return;
+      expect(recoveredFailedRec.value.title).toBe("Failed Mid-Recording");
+      expect(recoveredFailedRec.value.tracks).toHaveLength(2);
+
+      emitTerminalDuringStart = true;
+      const failedDuringStart = await supervisor.startRecording({
+        sessionId: "sess-failed-starting",
+        title: "Failed During Startup",
+        flushIntervalMs: 1_000,
+      });
+      emitTerminalDuringStart = false;
+      expect(failedDuringStart.ok).toBe(false);
+      expect(supervisor.getState().status).toBe("Failed");
+
+      const recoverAfterStartFail =
+        await supervisor.recoverInterruptedSessions();
+      expect(recoverAfterStartFail.ok).toBe(true);
+      if (!recoverAfterStartFail.ok) return;
+      expect(recoverAfterStartFail.value.failed).toEqual([]);
+      expect(recoverAfterStartFail.value.recovered).toHaveLength(1);
+      expect(recoverAfterStartFail.value.recovered[0]?.recordingId).toBe(
+        "capture:sess-failed-starting",
+      );
+      expect(existsSync(join(stagingDir, "sess-failed-starting"))).toBe(false);
+    } finally {
+      releaseRecover?.();
+      for (const handle of handlesToCleanup) {
+        await handle.killAbruptly();
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 
