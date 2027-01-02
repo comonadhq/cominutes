@@ -309,12 +309,18 @@ export function createDesktopMetadataStore(
       recordingId: string,
       durationMs: number,
     ): Promise<Result<void, SqlError>> {
-      const normalized = Math.max(0, Math.round(durationMs));
+      if (!Number.isFinite(durationMs) || durationMs < 0) {
+        return err({
+          kind: "sql-error",
+          message: `Invalid recording durationMs: ${String(durationMs)}`,
+        });
+      }
+      const normalized = Math.round(durationMs);
       const res = await sql.run(
         `UPDATE recordings
          SET duration_ms = ?
-         WHERE recording_id = ? AND duration_ms = 0`,
-        [normalized, recordingId],
+         WHERE recording_id = ? AND (? > 0 OR duration_ms = 0)`,
+        [normalized, recordingId, normalized],
       );
       return res.ok ? ok(undefined) : res;
     },

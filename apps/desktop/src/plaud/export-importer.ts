@@ -792,10 +792,7 @@ export function createPlaudExportImporter(
               );
               if (verifiedBlob.ok) {
                 existingVerifiedBlobId = existingTrack.blobId;
-                if (
-                  existingDurationMs === 0 &&
-                  deps.updateRecordingDurationMs !== undefined
-                ) {
+                if (deps.updateRecordingDurationMs !== undefined) {
                   const verifiedOgg = verifyOggOpusBytes(verifiedBlob.value);
                   if (verifiedOgg.ok) {
                     existingVerifiedAudioDurationMs =
@@ -828,8 +825,8 @@ export function createPlaudExportImporter(
           const needsDurationRepair =
             recordingAlreadyExists &&
             existingVerifiedBlobId !== undefined &&
-            existingDurationMs === 0 &&
             existingVerifiedAudioDurationMs > 0 &&
+            existingDurationMs !== existingVerifiedAudioDurationMs &&
             deps.updateRecordingDurationMs !== undefined;
 
           let transcriptReadFailed = false;
@@ -984,10 +981,10 @@ export function createPlaudExportImporter(
           let audioStatus: ImportedPlaudAudioStatus =
             existingVerifiedBlobId !== undefined ? "attached" : "none";
           let audioBlobId: BlobId | undefined = existingVerifiedBlobId;
-          let audioDurationMs = Math.max(
-            existingDurationMs,
-            existingVerifiedAudioDurationMs,
-          );
+          let audioDurationMs =
+            existingVerifiedAudioDurationMs > 0
+              ? existingVerifiedAudioDurationMs
+              : existingDurationMs;
           let audioPeaks: WaveformPeaks | undefined;
           let reassembledSplit = false;
           let meetingAudioFailed = false;
@@ -1158,10 +1155,10 @@ export function createPlaudExportImporter(
                   continue;
                 }
                 const sealedOggBytes = normalizedOgg.value.bytes;
-                audioDurationMs = Math.max(
-                  audioDurationMs,
-                  normalizedOgg.value.info.durationMs,
-                );
+                audioDurationMs =
+                  normalizedOgg.value.info.durationMs > 0
+                    ? normalizedOgg.value.info.durationMs
+                    : audioDurationMs;
                 if (deps.verifyOggWasm !== undefined) {
                   const wasmRes = await deps.verifyOggWasm(sealedOggBytes);
                   if (!wasmRes.ok) {
@@ -1208,6 +1205,8 @@ export function createPlaudExportImporter(
               }
             }
 
+            const hasVerifiedAudioDuration =
+              audioBlobId !== undefined && audioDurationMs > 0;
             const allSegments: TranscriptSegmentInput[] = [];
             if (existingSegmentCount === 0 && rawTranscriptTexts.length > 0) {
               for (const text of rawTranscriptTexts) {
@@ -1217,7 +1216,10 @@ export function createPlaudExportImporter(
                   audioDurationMs,
                 );
                 for (const seg of parsed) {
-                  if (seg.endMs > audioDurationMs) {
+                  if (
+                    !hasVerifiedAudioDuration &&
+                    seg.endMs > audioDurationMs
+                  ) {
                     audioDurationMs = seg.endMs;
                   }
                   allSegments.push(seg);
@@ -1265,8 +1267,8 @@ export function createPlaudExportImporter(
 
             if (
               recordingAlreadyExists &&
-              existingDurationMs === 0 &&
               audioDurationMs > 0 &&
+              existingDurationMs !== audioDurationMs &&
               (newlyAttachedAudio || needsDurationRepair) &&
               deps.updateRecordingDurationMs !== undefined
             ) {

@@ -935,6 +935,208 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
     }
   });
 
+  test("replaces nonzero transcript duration estimates (shorter and longer) when deferred MP3 attaches and recovers interrupted duration repair", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-est-dur-"));
+    const exportDir = join(workDir, "export");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    try {
+      const metadata = createDesktopMetadataStore(fixture.sql);
+      expect((await metadata.initialize()).ok).toBe(true);
+
+      const underDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-14 Underestimated Deferred Audio",
+      );
+      await mkdir(underDir, { recursive: true });
+      await writeFile(
+        join(underDir, "transcript.txt"),
+        "00:00:00 Speaker 1\nShort transcript leaving a 1000ms estimate.",
+      );
+      await writeFile(
+        join(underDir, "recording.mp3"),
+        encoder.encode("SYNTHETIC-MP3-10S-UNDER"),
+      );
+
+      const overDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-15 Overestimated Deferred Audio",
+      );
+      await mkdir(overDir, { recursive: true });
+      await writeFile(
+        join(overDir, "transcript.txt"),
+        [
+          "00:00:00 Speaker 1",
+          "Opening remark.",
+          "00:00:14 Speaker 2",
+          "Timestamped past actual audio end for 15000ms estimate.",
+        ].join("\n"),
+      );
+      await writeFile(
+        join(overDir, "recording.mp3"),
+        encoder.encode("SYNTHETIC-MP3-10S-OVER"),
+      );
+
+      const interruptedDir = join(
+        exportDir,
+        "Recordings",
+        "2027-01-16 Interrupted Nonzero Duration Repair",
+      );
+      await mkdir(interruptedDir, { recursive: true });
+      await writeFile(
+        join(interruptedDir, "transcript.txt"),
+        "00:00:00 Speaker 1\nTranscript estimate before interrupted duration repair.",
+      );
+      await writeFile(
+        join(interruptedDir, "recording.mp3"),
+        encoder.encode("SYNTHETIC-MP3-10S-INTERRUPTED"),
+      );
+
+      const underRecId = plaudExportRecordingId(
+        "Recordings/2027-01-14 Underestimated Deferred Audio",
+      );
+      const overRecId = plaudExportRecordingId(
+        "Recordings/2027-01-15 Overestimated Deferred Audio",
+      );
+      const interruptedRecId = plaudExportRecordingId(
+        "Recordings/2027-01-16 Interrupted Nonzero Duration Repair",
+      );
+
+      const transcoded10000ms = buildSyntheticOggOpus({
+        trackRole: "plaud_mixed",
+        channelCount: 1,
+        frameCount: 500,
+        serial: 0x955,
+      });
+      const verified10s = verifyOggOpusBytes(transcoded10000ms);
+      expect(verified10s.ok).toBe(true);
+      if (verified10s.ok) {
+        expect(verified10s.value.durationMs).toBe(10_000);
+      }
+
+      const durationUpdateCalls: Array<{
+        readonly recordingId: string;
+        readonly durationMs: number;
+      }> = [];
+      let failInterruptedOnce = true;
+
+      const makeImporter = (withTranscoder: boolean) =>
+        createPlaudExportImporter({
+          blobStore: fixture.blobStore,
+          vault: fixture.vault,
+          tempRootDir: join(workDir, "tmp"),
+          ...(withTranscoder
+            ? { audioTranscoder: async () => ok(transcoded10000ms) }
+            : {}),
+          updateRecordingDurationMs: async (recordingId, durationMs) => {
+            durationUpdateCalls.push({ recordingId, durationMs });
+            if (failInterruptedOnce && recordingId === interruptedRecId) {
+              failInterruptedOnce = false;
+              return err("simulated duration update failure");
+            }
+            const r = await metadata.updateRecordingDurationMs(
+              recordingId,
+              durationMs,
+            );
+            return r.ok ? ok(undefined) : err(r.error.message);
+          },
+        });
+
+      const pass1 = await makeImporter(false).importExport({
+        sourcePath: exportDir,
+      });
+      expect(pass1.ok).toBe(true);
+      if (!pass1.ok) return;
+      expect(pass1.value.errors).toEqual([]);
+      expect(pass1.value.imported).toBe(3);
+
+      const underBefore = await fixture.vault.getRecording(underRecId);
+      const overBefore = await fixture.vault.getRecording(overRecId);
+      const interruptedBefore =
+        await fixture.vault.getRecording(interruptedRecId);
+      expect(underBefore.ok).toBe(true);
+      expect(overBefore.ok).toBe(true);
+      expect(interruptedBefore.ok).toBe(true);
+      if (underBefore.ok) {
+        expect(underBefore.value.durationMs).toBe(1_000);
+        expect(underBefore.value.tracks).toHaveLength(0);
+      }
+      if (overBefore.ok) {
+        expect(overBefore.value.durationMs).toBe(15_000);
+        expect(overBefore.value.tracks).toHaveLength(0);
+      }
+      if (interruptedBefore.ok) {
+        expect(interruptedBefore.value.durationMs).toBe(1_000);
+        expect(interruptedBefore.value.tracks).toHaveLength(0);
+      }
+
+      const pass2 = await makeImporter(true).importExport({
+        sourcePath: exportDir,
+      });
+      expect(pass2.ok).toBe(true);
+      if (!pass2.ok) return;
+      expect(pass2.value.imported).toBe(2);
+      expect(pass2.value.errors).toHaveLength(1);
+      expect(pass2.value.errors[0]?.meetingKey).toBe(
+        "Recordings/2027-01-16 Interrupted Nonzero Duration Repair",
+      );
+
+      const underAfterAttach = await fixture.vault.getRecording(underRecId);
+      const overAfterAttach = await fixture.vault.getRecording(overRecId);
+      const interruptedAfterFail =
+        await fixture.vault.getRecording(interruptedRecId);
+      expect(underAfterAttach.ok).toBe(true);
+      expect(overAfterAttach.ok).toBe(true);
+      expect(interruptedAfterFail.ok).toBe(true);
+      if (underAfterAttach.ok) {
+        expect(underAfterAttach.value.tracks).toHaveLength(1);
+        expect(underAfterAttach.value.durationMs).toBe(10_000);
+      }
+      if (overAfterAttach.ok) {
+        expect(overAfterAttach.value.tracks).toHaveLength(1);
+        expect(overAfterAttach.value.durationMs).toBe(10_000);
+      }
+      if (interruptedAfterFail.ok) {
+        expect(interruptedAfterFail.value.tracks).toHaveLength(1);
+        expect(interruptedAfterFail.value.durationMs).toBe(1_000);
+      }
+
+      const pass3 = await makeImporter(true).importExport({
+        sourcePath: exportDir,
+      });
+      expect(pass3.ok).toBe(true);
+      if (!pass3.ok) return;
+      expect(pass3.value.errors).toEqual([]);
+      expect(pass3.value.imported).toBe(1);
+      expect(pass3.value.skipped).toBe(2);
+
+      const interruptedRepaired =
+        await fixture.vault.getRecording(interruptedRecId);
+      expect(interruptedRepaired.ok).toBe(true);
+      if (interruptedRepaired.ok) {
+        expect(interruptedRepaired.value.durationMs).toBe(10_000);
+      }
+
+      const callsAfterRepair = durationUpdateCalls.length;
+      expect(callsAfterRepair).toBe(4);
+
+      const pass4 = await makeImporter(true).importExport({
+        sourcePath: exportDir,
+      });
+      expect(pass4.ok).toBe(true);
+      if (!pass4.ok) return;
+      expect(pass4.value.errors).toEqual([]);
+      expect(pass4.value.imported).toBe(0);
+      expect(pass4.value.skipped).toBe(3);
+      expect(durationUpdateCalls).toHaveLength(callsAfterRepair);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("imports Plaud firmware 0-byte EOS marker and unsealed PLAUD.AI Ogg files cleanly into strict vault blobs", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-quirks-"));
     const exportDir = join(workDir, "export");

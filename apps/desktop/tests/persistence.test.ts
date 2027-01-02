@@ -686,6 +686,105 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
     }
   });
 
+  test("DesktopMetadataStore.updateRecordingDurationMs replaces zero or stale nonzero durations with positive values, never clobbers positive with zero, and rejects invalid inputs", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-meta-duration-"));
+    const sql = createNodeSqliteAdapter(join(workDir, "vault.sqlite"));
+    const hash = createNodeSha256Adapter();
+    const vault = createVaultRepository(sql, { hash });
+    const meta = createDesktopMetadataStore(sql);
+
+    try {
+      expect((await vault.initialize()).ok).toBe(true);
+      expect((await meta.initialize()).ok).toBe(true);
+
+      expect(
+        (
+          await vault.createRecording({
+            recordingId: "rec-dur-0",
+            title: "Zero Initial",
+            source: "plaud_note",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 0,
+            createdAtMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await vault.createRecording({
+            recordingId: "rec-dur-under",
+            title: "Underestimated Initial",
+            source: "plaud_note",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 1_000,
+            createdAtMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await vault.createRecording({
+            recordingId: "rec-dur-over",
+            title: "Overestimated Initial",
+            source: "plaud_note",
+            policy: DEFAULT_RECORDING_POLICY,
+            durationMs: 15_000,
+            createdAtMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+
+      expect(
+        (await meta.updateRecordingDurationMs("rec-dur-0", 10_000)).ok,
+      ).toBe(true);
+      expect(
+        (await meta.updateRecordingDurationMs("rec-dur-under", 10_000.4)).ok,
+      ).toBe(true);
+      expect(
+        (await meta.updateRecordingDurationMs("rec-dur-over", 9_999.6)).ok,
+      ).toBe(true);
+
+      for (const id of ["rec-dur-0", "rec-dur-under", "rec-dur-over"]) {
+        const rec = await vault.getRecording(id);
+        expect(rec.ok).toBe(true);
+        if (rec.ok) {
+          expect(rec.value.durationMs).toBe(10_000);
+        }
+      }
+
+      expect((await meta.updateRecordingDurationMs("rec-dur-0", 0)).ok).toBe(
+        true,
+      );
+      expect((await meta.updateRecordingDurationMs("rec-dur-0", 0.4)).ok).toBe(
+        true,
+      );
+      const afterZero = await vault.getRecording("rec-dur-0");
+      expect(afterZero.ok).toBe(true);
+      if (afterZero.ok) {
+        expect(afterZero.value.durationMs).toBe(10_000);
+      }
+
+      for (const invalid of [
+        -1,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+      ]) {
+        const rejected = await meta.updateRecordingDurationMs(
+          "rec-dur-0",
+          invalid,
+        );
+        expect(rejected.ok).toBe(false);
+        if (!rejected.ok) {
+          expect(rejected.error.kind).toBe("sql-error");
+        }
+      }
+    } finally {
+      sql.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("desktop BlobFsAdapter promoteExclusive cleans up orphaned links on fsync failure and hasAnyFiles fails closed", async () => {
     const workDir = await mkdtemp(join(tmpdir(), "cominutes-blobfs-contract-"));
     const realRoot = join(workDir, "real-root");
