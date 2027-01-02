@@ -1,107 +1,115 @@
 ---
 plan: cominutes
 tier: programme
-status: draft
+status: active
 home: repo
 tracker: github
 delegate: off
 checkpoints: report
 owner-gates: [production merge, hosted migration, money, legal, accounts, secrets, client messages, destructive resets]
 execute: none
-reviewed: 2027-01-01
+reviewed: 2027-01-02
 ---
 
 # CoMinutes keeps recordings, transcripts and voiceprints on the vault owner's own devices
 
-Programme plan for the public repository `comonadhq/cominutes`, written on 1 January 2027.
-It covers the Bun, TypeScript, Effect and Turborepo monorepo with Electron and Expo clients.
-Sources are ADR-0002 to ADR-0005, the architecture specification and the bootstrap checklist.
-The repository is public and licensed under AGPL-3.0, the same licence as `comonadhq/nech`.
+Programme plan for `comonadhq/cominutes`, reviewed on 2 January 2027.
+It delivers Mac meetings and structured `Minutes` first, then multi-device sync, bidirectional MCP with an internal assistant, and mobile.
+Sources are ADR-0001 to ADR-0008, the architecture specification and GitHub issues #1 to #19.
+The repository is public and licensed under AGPL-3.0.
 
 ## Goal
 
-Goal. The vault owner records locally on desktop, mobile or Plaud hardware. The owner chooses where inference runs and which AI clients can read content.
-Decision. Should the build follow the seven blocks B01 to B07 in dependency order, starting with the monorepo scaffold?
-Done when. 0 of the 36 CoMinutes invariants from ADR-0002 to ADR-0005 have a passing test, and no client records or syncs a recording yet.
+Goal. The vault owner records and transcribes meetings on Mac with structured `Minutes`, syncs across devices, and connects AI providers and third-party MCP tools safely.
+Decision. Should M1 focus tightly on shipping the Mac Plaud-Desktop recording, transcription and `Minutes` workflow ASAP before hub sync, MCPs and mobile?
+Done when. 4 of 44 CoMinutes invariants have passing bootstrap tests, and no client yet records, transcribes or generates `Minutes` for a real meeting.
 
 ## Scope
 
-- In. Monorepo and astack scaffold with AGPL-3.0, CI and TLA+ baseline in `formal/`.
-- In. `packages/core` storage, causal sync log, visibility tiers, export and restore.
-- In. `packages/hub` activatable Vault Hub, route ladder, resumable blob transfer and handover.
-- In. Electron desktop app with the macOS dual-track capture helper and Plaud import through `plaud-wasm`.
-- In. `packages/worker` pull queue with fencing tokens, device pinning and the `LocalOnly` barrier.
-- In. Expo mobile app with background recording, Plaud BLE sync and on-device transcription.
-- In. Local-only voiceprints, people directory, scoped local MCP, Mode 1 remote MCP and the opt-in Mode 2 mirror.
+- In. Local-first storage, SQLite FTS5 search, orthogonal `InferencePolicy` and `McpVisibility`, causal CRDT sync log, device identity and full export.
+- In. Zero-Effect `packages/contracts` `CapabilityContract`, zero-Effect `packages/ui` on `@ui-sdk` with `AgentBridge`, shared `DesignTokens` and the local CLI door.
+- In. Mac Electron desktop app with dual-track 48 kHz Ogg Opus capture, ProtocolV20 Plaud import and Linear, Vercel and Midday inspired UI.
+- In. Multi-provider `ProviderRegistry` supporting zero-Python local engines and opt-in OpenAI, Anthropic, xAI, Google, OpenRouter and Vercel AI Gateway for transcription and `Minutes`.
+- In. Activatable Vault Hub, reliable multi-device sync, Ed25519 device pairing and revocation, route ladder, resumable transfer, handover and concurrent TLA+ models.
+- In. Internal meeting assistant with centralized `ExternalMcp` gateway (mail, calendar, tasks, approval cards and `LocalOnly` taint guard).
+- In. Local-only voiceprints, people directory, OAuth 2.1 MCP server (OpenAI, Anthropic and local clients), Mode 1 tunnel, Mode 2 mirror and Five Doors parity.
+- In. Early mobile `plaud-core` spike and native-feel Expo mobile app with background recording, Plaud BLE sync and offline transcription.
 - Out. The `plaud-link` protocol library itself, which lives in `vahaah/plaud-link` under the MIT licence.
 - Out. Recordings, transcripts, voiceprints, credentials, device serial numbers or personal details in the repository or issues.
-- Out. `ProtocolV20` device support, Wi-Fi Fast Transfer and the optional web admin interface served by the hub.
+- Out. Wi-Fi Fast Transfer and the optional web admin interface served by the hub.
 - Out. Hosted deployment, domain registration and paid services, which need owner approval.
 
 ## Decisions
 
 | # | Kind | Decision | Rejected | Door | Settled | Record |
 |---|---|---|---|---|---|---|
-| D1 | goal | Build CoMinutes as a local-first system where privacy and data ownership are the core proposition | Cloud-first storage | one-way | user R1 | plan |
-| D2 | tech | Bun, TypeScript, Effect and Turborepo monorepo with Electron desktop and Expo mobile apps | Rust data plane with native SwiftUI clients | one-way | user R2 | plan |
-| D3 | tech | Consume `plaud-link` only through one pinned `plaud-wasm` npm version | UniFFI Swift bindings inside CoMinutes | one-way | user R2 | plan |
-| D4 | rule | One designated Vault Hub per vault, embedded in Electron or standalone as `cominutes-hubd`, with handover and LAN peer fallback | Several hubs accepting writes at once | one-way | user R1 | plan |
-| D5 | rule | `LocalOnly` is the default visibility and the default inference policy | Cloud processing or mirroring by default | one-way | user R1 | plan |
-| D6 | rule | Mode 1 live tunnelled MCP plus opt-in Mode 2 mirror, encrypted by default | Mode 1 only | one-way | user R1 | plan |
-| D7 | rule | MCP is read-only by default, with opt-in safe writes and no delete, secret, voiceprint or privacy downgrade tools | Full read and write MCP | one-way | user R1 | plan |
-| D8 | rule | Voiceprints stay local to the owner's devices, with suggest-then-confirm labelling | Sync voiceprints to the cloud mirror | one-way | user R1 | plan |
-| D9 | rule | The repository is public and licensed under AGPL-3.0 | MIT, which `vahaah/plaud-link` uses | two-way | user R3 | plan |
-| D10 | rule | GitHub Issues is the tracker, and merge authority stays with the repository owner | Linear | two-way | default | plan |
+| D1 | goal | Build CoMinutes as a local-first system where privacy and data ownership come first | Cloud-first storage | one-way | user R1 | ADR 0002 D1 |
+| D2 | tech | Bun, TypeScript, Effect and Turborepo monorepo with Electron desktop and Expo mobile apps | Native SwiftUI desktop and mobile apps | one-way | user R2 | ADR 0004 D1 |
+| D3 | tech | Consume `plaud-link` through one pinned version without copying code into CoMinutes | Forking Plaud protocol into CoMinutes | one-way | user R2 | ADR 0001 D1 |
+| D4 | rule | One designated Vault Hub per vault, embedded in Electron or standalone as `cominutes-hubd` | Several hubs accepting writes at once | one-way | user R1 | ADR 0002 D2 |
+| D5 | rule | `LocalOnly` is the default `McpVisibility` and default `InferencePolicy` | Cloud processing or mirroring by default | one-way | user R1 | ADR 0007 D1 |
+| D6 | rule | Mode 1 live tunnelled MCP plus opt-in Mode 2 mirror, encrypted by default | Mode 1 only | one-way | user R1 | ADR 0002 D3 |
+| D7 | rule | MCP stays read-only by default, with opt-in safe writes and no destructive or voiceprint tools | Full read and write MCP | one-way | user R1 | ADR 0005 D2 |
+| D8 | rule | Voiceprints stay local to owner devices, with inline suggest-then-confirm labelling | Sync voiceprints to the cloud mirror | one-way | user R1 | ADR 0004 D2 |
+| D9 | rule | The repository is public and licensed under AGPL-3.0 | MIT, which `vahaah/plaud-link` uses | two-way | user R3 | ADR 0001 D1 |
+| D10 | rule | GitHub Issues is the tracker, and merge authority stays with the repository owner | Linear | two-way | user R4 | plan |
+| D11 | rule | Separate `InferencePolicy` from `McpVisibility`, serve `HubMcpOnly` on hub and Mode 1 only, and require peer revocation and `ExternalMcp` approval | Couple cloud workers to mirror visibility | one-way | user R4 | ADR 0007 D1 |
+| D12 | tech | Wrap `@ui-sdk` and Tailwind v4 in zero-Effect `packages/ui`, share `DesignTokens` with Expo, and serve Five Doors from `packages/contracts` | Raw `@ui-sdk` in apps or DOM UI on mobile | one-way | user R4 | ADR 0008 D1 |
+| D13 | goal | Ship Mac dual-track meetings, `Minutes`, FTS5 search and local or third-party `ProviderRegistry` in M1 ASAP before hub sync, MCPs and mobile | Delay Mac recording for hub handover or extra features | two-way | user R4 | ADR 0008 D3 |
+| D14 | tech | Include `ProtocolV20`, run an early mobile `plaud-core` spike, add OAuth 2.1 MCP for OpenAI and Anthropic, and add internal `ExternalMcp` assistant | Defer Hermes check or omit third-party MCP tools | one-way | user R4 | ADR 0008 D5 |
 
 ## Milestones
 
-### M1 Desktop records dual tracks and restores a full export into a standalone hub
+### M1 Mac records meetings like Plaud Desktop, transcribes, and generates structured Minutes ASAP
 
 State. now
-Demo. The desktop app records synchronised `local_mic` and `system_audio` tracks, imports a Plaud recording, and a full export restores into `cominutes-hubd` with identical data.
-Proof. `bun run check && bun test packages/core packages/hub`
+Demo. The Mac app records dual tracks or imports ProtocolV20 Plaud audio, transcribes with local or third-party providers, generates cited `Minutes` and searches under 30 ms.
+Proof. `bun run check && bun test packages/core packages/ui packages/worker apps/desktop`
 Depends on. None.
 Blocks.
-- B01 The monorepo, astack scaffold, AGPL-3.0 licence and TLA+ baseline exist. Lane. a. Brief. B01.md. Ticket. #1.
-- B02 Local-first storage and the causal sync log live in packages/core. Lane. a. Depends on. B01. Brief. B02.md. Ticket. #3.
-- B03 The activatable Vault Hub routes, transfers and hands over safely. Lane. a. Depends on. B02. Brief. B03.md. Ticket. #4.
-- B04 The Electron desktop app records dual tracks and imports Plaud recordings. Lane. b. Depends on. B03. Brief. B04.md. Ticket. #5.
+- B01 The monorepo, astack scaffold, AGPL-3.0 licence and TLA+ baseline exist. Lane. a. Brief. done. Ticket. #1.
+- B02 Local-first storage, orthogonal policies, FTS5 search, causal sync log and device identity live in packages/core. Lane. a. Depends on. B01. Brief. B02.md. Ticket. #3.
+- B08 Zero-Effect packages/ui on @ui-sdk, DesignTokens, AgentBridge and the local CLI door exist. Lane. b. Depends on. B02. Brief. B08.md. Ticket. #17.
+- B05 Multi-provider ProviderRegistry runs local and third-party inference, generates Minutes and enforces fencing. Lane. a. Depends on. B02. Brief. B05.md. Ticket. #6.
+- B04 The Mac Electron app records dual tracks, imports ProtocolV20 Plaud files and delivers the Meetings and Minutes UI. Lane. b. Depends on. B02, B08. Brief. B04.md. Ticket. #5.
 
-### M2 Pull workers and the Expo mobile app process and sync recordings
+### M2 One designated Vault Hub delivers reliable multi-device sync and safe handover
 
 State. next
-Demo. A phone records in the background, syncs with the hub, and a `LocalOnly` job runs only on local workers while stale leases are rejected.
-Proof. `bun test packages/worker`
+Demo. The owner activates the embedded hub or `cominutes-hubd`, pairs and revokes devices, syncs blobs resumably across routes and hands over safely.
+Proof. `bun test packages/hub && bun run formal:check`
 Depends on. M1.
 Blocks.
-- B05 Pull-based workers lease jobs with fencing tokens and honour LocalOnly. Lane. a. Depends on. B03. Brief. B05.md. Ticket. #6.
-- B06 The Expo mobile app records, syncs Plaud over BLE and transcribes on device. Lane. b. Depends on. B03. Brief. B06.md. Ticket. #7.
+- B03 The activatable Vault Hub pairs devices, routes, transfers resumably and hands over with concurrent TLA+ proofs. Lane. a. Depends on. B02, B05. Brief. B03.md. Ticket. #4.
 
-### M3 Voiceprints, people directory and scoped local and remote MCP work
+### M3 Internal Assistant with ExternalMcp, OAuth 2.1 MCP for OpenAI and Anthropic, and Voiceprints work
 
 State. later
-Demo. The vault owner confirms a suggested speaker, and an AI client reads only permitted recordings through scoped MCP.
+Demo. The internal assistant drafts mail and calendar actions via `ExternalMcp` approval cards, OpenAI and Anthropic connect via OAuth 2.1 MCP, and voiceprints confirm inline.
 Proof. `bun test packages/mcp && bun run parity:doors`
 Depends on. M2.
 Blocks.
-- B07 Local-only voiceprints, the people directory and scoped local and remote MCP ship. Lane. a. Depends on. B05, B06. Brief. B07.md. Ticket. #8.
+- B10 Internal meeting assistant connects Vault MCP and third-party mail, calendar and task MCPs with approval cards and taint guards. Lane. b. Depends on. B04, B05, B08. Brief. B10.md. Ticket. #19.
+- B07 Local-only voiceprints, OAuth 2.1 MCP server for OpenAI and Anthropic, Mode 1 tunnel, Mode 2 mirror and Five Doors parity ship. Lane. a. Depends on. B03, B08. Brief. B07.md. Ticket. #8.
+
+### M4 Native-feel Expo mobile app records offline, syncs Plaud over BLE, and transcribes on device
+
+State. later
+Demo. The phone records background audio with shared DesignTokens, pulls ProtocolV20 Plaud files over BLE, transcribes offline and syncs with the hub.
+Proof. `bun test apps/mobile`
+Depends on. M2.
+Blocks.
+- B09 Early mobile plaud-core spike compares Hermes WASM against a native Expo module before B06 starts. Lane. b. Depends on. B01. Brief. B09.md. Ticket. #18.
+- B06 The native-feel Expo mobile app records, syncs Plaud over BLE and transcribes offline. Lane. b. Depends on. B03, B08, B09. Brief. B06.md. Ticket. #7.
 
 ## Not yet specified
 
-- Web dashboard, website and docs in `apps/web`, after the control plane contract exists.
+- Web dashboard, website and docs in `apps/web`, after the hosted control plane contract exists.
 - Self-hosted Docker Compose packaging of the control plane and mirror.
 - Signed and notarised desktop and mobile releases.
 
 ## Unresolved questions
 
-1. What does `HubMcpOnly` allow on the local hub and in Mode 1? Recommended. Serve it to local and Mode 1 MCP under token scopes. Never mirror it, because only the two `CloudMirror` values permit mirroring (principle foundational thinking). Rejected. Treat it as identical to `LocalOnly`, which leaves the tier without meaning. Decide by. B02 exit.
-2. Can the Expo runtime load `plaud-wasm` on iOS and Android? Recommended. Run the smoke test early in B06 and report the result before changing the binding (principle attack the premise). Rejected. Wrap `plaud-core` in a native module before testing. Settles. D3. Decide by. B06 exit.
-3. Should GitHub Issues stay the tracker for this programme? Recommended. Yes, because the bootstrap checklist names GitHub Issues (principle foundational thinking). Rejected. Linear, which adds a second tracker. Settles. D10. Decide by. B01 exit.
-4. Should decision D1 stay as recorded in the accepted ADRs? Recommended. Yes, keep D1 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D1, which changes settled architecture. Settles. D1.
-5. Should decision D2 stay as recorded in the accepted ADRs? Recommended. Yes, keep D2 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D2, which changes settled architecture. Settles. D2.
-6. Should decision D3 stay as recorded in the accepted ADRs? Recommended. Yes, keep D3 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D3, which changes settled architecture. Settles. D3.
-7. Should decision D4 stay as recorded in the accepted ADRs? Recommended. Yes, keep D4 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D4, which changes settled architecture. Settles. D4.
-8. Should decision D5 stay as recorded in the accepted ADRs? Recommended. Yes, keep D5 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D5, which changes settled architecture. Settles. D5.
-9. Should decision D6 stay as recorded in the accepted ADRs? Recommended. Yes, keep D6 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D6, which changes settled architecture. Settles. D6.
-10. Should decision D7 stay as recorded in the accepted ADRs? Recommended. Yes, keep D7 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D7, which changes settled architecture. Settles. D7.
-11. Should decision D8 stay as recorded in the accepted ADRs? Recommended. Yes, keep D8 unchanged, because the owner accepted it on 1 January 2027 (principle foundational thinking). Rejected. Reopen D8, which changes settled architecture. Settles. D8.
+1. Can the Expo Hermes runtime load `plaud-wasm` on iOS and Android, or should mobile wrap `plaud-core` in a native Expo module? Recommended. Run the B09 spike early and adopt whichever binding passes hardware BLE tests (principle attack the premise). Rejected. Assume Hermes supports WebAssembly without testing. Settles. D14. Decide by. B09 exit.
+2. Should macOS capture default to Core Audio Process Taps on macOS 14.2+ with ScreenCaptureKit fallback? Recommended. Yes, because Process Taps need only System Audio Recording permission rather than full Screen Recording (principle foundational thinking). Rejected. Use ScreenCaptureKit only, which triggers a heavier OS permission prompt. Decide by. B04 exit.
+3. Should local SQLite metadata add SQLCipher passphrase encryption in B02 or in M2 alongside device pairing? Recommended. Rely on OS disk encryption in M1 and add optional SQLCipher encryption in B03 with device key management (principle sequence verifiable units). Rejected. Delay M1 for cross-platform native SQLCipher packaging. Decide by. B03 exit.

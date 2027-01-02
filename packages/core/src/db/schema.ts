@@ -1,0 +1,126 @@
+import type { Result } from "../result";
+
+export type SqlParam = string | number | null | Uint8Array;
+
+export type SqlRow = Readonly<Record<string, unknown>>;
+
+export type SqlError = {
+  readonly kind: "sql-error";
+  readonly message: string;
+};
+
+export type SqlAdapter = {
+  readonly exec: (sql: string) => Promise<Result<void, SqlError>>;
+  readonly run: (
+    sql: string,
+    params?: readonly SqlParam[],
+  ) => Promise<Result<{ readonly changes: number }, SqlError>>;
+  readonly get: (
+    sql: string,
+    params?: readonly SqlParam[],
+  ) => Promise<Result<SqlRow | undefined, SqlError>>;
+  readonly all: (
+    sql: string,
+    params?: readonly SqlParam[],
+  ) => Promise<Result<readonly SqlRow[], SqlError>>;
+  readonly transaction: <A, E>(
+    fn: () => Promise<Result<A, E>>,
+  ) => Promise<Result<A, E | SqlError>>;
+  readonly journalMode: () => string;
+  readonly close: () => void;
+};
+
+export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
+  "PRAGMA journal_mode = WAL;",
+  "PRAGMA synchronous = FULL;",
+  "PRAGMA foreign_keys = ON;",
+  `CREATE TABLE IF NOT EXISTS blobs (
+    blob_id TEXT PRIMARY KEY CHECK(length(blob_id) = 64),
+    status TEXT NOT NULL CHECK(status IN ('Verified', 'Referenced', 'Quarantined')),
+    byte_length INTEGER NOT NULL CHECK(byte_length > 0),
+    relative_path TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'ogg_opus_48k' CHECK(format = 'ogg_opus_48k'),
+    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
+  );`,
+  `CREATE TABLE IF NOT EXISTS recordings (
+    recording_id TEXT PRIMARY KEY CHECK(length(recording_id) > 0),
+    title TEXT NOT NULL,
+    source TEXT NOT NULL CHECK(source IN (
+      'desktop_macos',
+      'desktop_windows',
+      'desktop_linux',
+      'mobile_ios',
+      'mobile_android',
+      'plaud_note',
+      'import'
+    )),
+    audio_inference_policy TEXT NOT NULL DEFAULT 'LocalOnly'
+      CHECK(audio_inference_policy IN ('LocalOnly', 'CloudAllowed')),
+    text_inference_policy TEXT NOT NULL DEFAULT 'LocalOnly'
+      CHECK(text_inference_policy IN ('LocalOnly', 'CloudAllowed')),
+    mcp_visibility TEXT NOT NULL DEFAULT 'LocalOnly'
+      CHECK(mcp_visibility IN (
+        'LocalOnly',
+        'HubMcpOnly',
+        'CloudMirrorEncrypted',
+        'CloudMirrorPlaintext'
+      )),
+    duration_ms INTEGER NOT NULL CHECK(duration_ms >= 0),
+    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+    updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms)
+  );`,
+  `CREATE TABLE IF NOT EXISTS recording_tracks (
+    recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
+    track_role TEXT NOT NULL CHECK(track_role IN ('local_mic', 'system_audio', 'plaud_mixed')),
+    blob_id TEXT NOT NULL REFERENCES blobs(blob_id),
+    waveform_peaks_json TEXT,
+    PRIMARY KEY (recording_id, track_role)
+  );`,
+  `CREATE TRIGGER IF NOT EXISTS forbid_quarantined_track_insert
+    BEFORE INSERT ON recording_tracks
+    WHEN (SELECT status FROM blobs WHERE blob_id = NEW.blob_id) = 'Quarantined'
+    BEGIN
+      SELECT RAISE(ABORT, 'cannot attach quarantined blob');
+    END;`,
+  `CREATE TRIGGER IF NOT EXISTS forbid_quarantined_track_update
+    BEFORE UPDATE OF blob_id ON recording_tracks
+    WHEN (SELECT status FROM blobs WHERE blob_id = NEW.blob_id) = 'Quarantined'
+    BEGIN
+      SELECT RAISE(ABORT, 'cannot attach quarantined blob');
+    END;`,
+  `CREATE TABLE IF NOT EXISTS transcript_segments (
+    segment_id TEXT PRIMARY KEY CHECK(length(segment_id) > 0),
+    recording_id TEXT NOT NULL REFERENCES recordings(recording_id) ON DELETE CASCADE,
+    track_role TEXT NOT NULL CHECK(track_role IN ('local_mic', 'system_audio', 'plaud_mixed')),
+    speaker_label TEXT,
+    start_ms INTEGER NOT NULL CHECK(start_ms >= 0),
+    end_ms INTEGER NOT NULL CHECK(end_ms >= start_ms),
+    text TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1)
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_transcript_segments_recording
+    ON transcript_segments(recording_id, start_ms);`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(
+    text,
+    recording_id UNINDEXED,
+    segment_id UNINDEXED,
+    track_role UNINDEXED,
+    start_ms UNINDEXED,
+    end_ms UNINDEXED,
+    tokenize = 'porter unicode61'
+  );`,
+  `CREATE TABLE IF NOT EXISTS devices (
+    device_id TEXT PRIMARY KEY CHECK(length(device_id) = 36),
+    label TEXT NOT NULL CHECK(length(label) > 0),
+    public_key_hex TEXT NOT NULL UNIQUE CHECK(length(public_key_hex) = 64),
+    status TEXT NOT NULL CHECK(status IN ('Paired', 'Revoked')),
+    created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+    revoked_at_ms INTEGER,
+    revoked_reason TEXT,
+    CHECK(
+      (status = 'Paired' AND revoked_at_ms IS NULL AND revoked_reason IS NULL)
+      OR
+      (status = 'Revoked' AND revoked_at_ms IS NOT NULL AND revoked_reason IS NOT NULL)
+    )
+  );`,
+];

@@ -6,25 +6,39 @@ export type BoundaryFinding = {
   readonly specifier: string;
 };
 
-const FORBIDDEN =
+const FORBIDDEN_RUNTIME =
   /^(?:bun(?::|\/|$)|electron(?:\/|$)|expo(?:$|[-/])|@expo\/|react-native(?:\/|$)|cloudflare:|@cloudflare\/|wrangler(?:\/|$))/;
+
+const FORBIDDEN_EFFECT = /^(?:effect(?:\/|$)|@effect\/)/;
+
+const FORBIDDEN_RAW_UI_SDK = /^@ui-sdk(?:\/|$)/;
 
 const IMPORT_RE =
   /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']([^"']+)["']/g;
 
-export function findForbiddenImports(source: string): string[] {
+function matchSpecifiers(source: string, pattern: RegExp): string[] {
   const found: string[] = [];
   for (const match of source.matchAll(IMPORT_RE)) {
     const specifier = match[1];
-    if (specifier !== undefined && FORBIDDEN.test(specifier)) {
+    if (specifier !== undefined && pattern.test(specifier)) {
       found.push(specifier);
     }
   }
   return found;
 }
 
+export function findForbiddenImports(source: string): string[] {
+  return matchSpecifiers(source, FORBIDDEN_RUNTIME);
+}
+
 function walk(dir: string, files: string[]): void {
-  for (const entry of readdirSync(dir)) {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const entry of entries.sort()) {
     const path = join(dir, entry);
     const stat = statSync(path);
     if (stat.isDirectory()) {
@@ -36,28 +50,68 @@ function walk(dir: string, files: string[]): void {
   }
 }
 
-export function scanCore(root: string): BoundaryFinding[] {
-  const core = join(root, "packages", "core", "src");
+function scanDir(
+  root: string,
+  targetDir: string,
+  patterns: readonly RegExp[],
+): BoundaryFinding[] {
   const files: string[] = [];
-  try {
-    walk(core, files);
-  } catch {
-    return [];
-  }
+  walk(targetDir, files);
   const findings: BoundaryFinding[] = [];
   for (const file of files) {
     const source = readFileSync(file, "utf8");
-    for (const specifier of findForbiddenImports(source)) {
-      findings.push({ file: relative(root, file), specifier });
+    for (const pattern of patterns) {
+      for (const specifier of matchSpecifiers(source, pattern)) {
+        findings.push({ file: relative(root, file), specifier });
+      }
     }
   }
   return findings;
 }
 
+export function scanCore(root: string): BoundaryFinding[] {
+  return scanDir(root, join(root, "packages", "core", "src"), [
+    FORBIDDEN_RUNTIME,
+  ]);
+}
+
+export function scanZeroEffect(root: string): BoundaryFinding[] {
+  const patterns = [FORBIDDEN_EFFECT, FORBIDDEN_RUNTIME];
+  return [
+    ...scanDir(root, join(root, "packages", "contracts", "src"), patterns),
+    ...scanDir(root, join(root, "packages", "ui", "src"), patterns),
+  ];
+}
+
+export function scanUiSdkSeam(root: string): BoundaryFinding[] {
+  const findings: BoundaryFinding[] = [];
+  for (const group of ["apps", "packages"]) {
+    const groupDir = join(root, group);
+    let entries: string[];
+    try {
+      entries = readdirSync(groupDir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries.sort()) {
+      if (group === "packages" && entry === "ui") continue;
+      const srcDir = join(groupDir, entry, "src");
+      findings.push(...scanDir(root, srcDir, [FORBIDDEN_RAW_UI_SDK]));
+    }
+  }
+  return findings;
+}
+
+export function scanWorkspaceBoundaries(root: string): BoundaryFinding[] {
+  return [...scanCore(root), ...scanZeroEffect(root), ...scanUiSdkSeam(root)];
+}
+
 function main(): number {
-  const findings = scanCore(process.cwd());
+  const findings = scanWorkspaceBoundaries(process.cwd());
   if (findings.length === 0) {
-    process.stdout.write("boundaries: 0 forbidden imports in packages/core\n");
+    process.stdout.write(
+      "boundaries: 0 forbidden imports across core, contracts, ui and ui-sdk seam\n",
+    );
     return 0;
   }
   for (const finding of findings) {

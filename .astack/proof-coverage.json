@@ -1,9 +1,11 @@
 {
   "version": 1,
-  "specs": ["docs/bootstrap-spec.md"],
+  "specs": ["docs/bootstrap-spec.md", "docs/b02-s1-spec.md"],
   "tests": [
     "tooling/boundaries.test.ts",
     "packages/core/tests/invariants.test.ts",
+    "packages/core/tests/policy.test.ts",
+    "packages/core/tests/blobs.test.ts",
     "apps/desktop/tests/security.test.ts",
     "apps/desktop/tests/bundle.test.ts",
     "tooling/release-workflow.test.ts",
@@ -25,6 +27,18 @@
     {
       "criterion": "HUB-1",
       "controls": ["single-hub"]
+    },
+    {
+      "criterion": "POLICY-1",
+      "controls": ["policy-separation"]
+    },
+    {
+      "criterion": "BLOBS-1",
+      "controls": ["blob-integrity"]
+    },
+    {
+      "criterion": "UI-BOUNDARIES-1",
+      "controls": ["ui-boundaries"]
     }
   ],
   "exemptions": [

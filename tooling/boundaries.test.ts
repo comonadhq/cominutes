@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findForbiddenImports, scanCore } from "./boundaries";
+import {
+  findForbiddenImports,
+  scanCore,
+  scanUiSdkSeam,
+  scanZeroEffect,
+} from "./boundaries";
 
 describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
   test("packages/core currently has zero forbidden runtime imports", () => {
@@ -67,5 +72,50 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
         'import { Effect } from "effect";\nimport { BlobId } from "./blobs";\n',
       ),
     ).toEqual([]);
+  });
+});
+
+describe("zero-Effect and UI SDK seam boundaries [control:ui-boundaries]", () => {
+  test("packages/contracts and packages/ui currently have zero Effect or runtime imports", () => {
+    const findings = scanZeroEffect(join(import.meta.dir, ".."));
+    expect(findings).toEqual([]);
+  });
+
+  test("rejects Effect imports inside packages/contracts and packages/ui", () => {
+    const root = mkdtempSync(join(tmpdir(), "cominutes-zero-effect-"));
+    const uiSrc = join(root, "packages", "ui", "src");
+    const contractsSrc = join(root, "packages", "contracts", "src");
+    mkdirSync(uiSrc, { recursive: true });
+    mkdirSync(contractsSrc, { recursive: true });
+    writeFileSync(join(uiSrc, "leak.ts"), 'import { Schema } from "effect";\n');
+    writeFileSync(
+      join(contractsSrc, "leak.ts"),
+      'import * as E from "@effect/schema";\n',
+    );
+    const findings = scanZeroEffect(root);
+    expect(findings.map((f) => f.specifier)).toEqual([
+      "@effect/schema",
+      "effect",
+    ]);
+  });
+
+  test("rejects raw @ui-sdk imports outside packages/ui", () => {
+    const root = mkdtempSync(join(tmpdir(), "cominutes-uisdk-seam-"));
+    const appSrc = join(root, "apps", "desktop", "src");
+    const uiSrc = join(root, "packages", "ui", "src");
+    mkdirSync(appSrc, { recursive: true });
+    mkdirSync(uiSrc, { recursive: true });
+    writeFileSync(
+      join(appSrc, "bad.tsx"),
+      'import { createPopup } from "@ui-sdk/react";\n',
+    );
+    writeFileSync(
+      join(uiSrc, "allowed.tsx"),
+      'import { createPopup } from "@ui-sdk/react";\n',
+    );
+    const findings = scanUiSdkSeam(root);
+    expect(findings).toEqual([
+      { file: "apps/desktop/src/bad.tsx", specifier: "@ui-sdk/react" },
+    ]);
   });
 });

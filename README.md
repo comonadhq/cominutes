@@ -13,17 +13,18 @@ The repository is public and licensed under AGPL-3.0.
 
 ## Workspace
 
-| Path               | Role                        |
-| ------------------ | --------------------------- |
-| `packages/core`    | Domain types and invariants |
-| `packages/hub`     | Vault Hub shell             |
-| `packages/worker`  | Worker shell                |
-| `packages/mcp`     | MCP shell                   |
-| `packages/runtime` | Runtime adapter shell       |
-| `packages/sync`    | Sync shell                  |
-| `apps/desktop`     | Electron shell              |
-| `apps/mobile`      | Expo shell                  |
-| `formal`           | TLC baseline models         |
+| Path                 | Role                            |
+| -------------------- | ------------------------------- |
+| `packages/core`      | Domain types and invariants     |
+| `packages/hub`       | Vault Hub shell                 |
+| `packages/worker`    | Worker shell                    |
+| `packages/mcp`       | MCP shell                       |
+| `packages/runtime`   | Runtime adapter shell           |
+| `packages/ui`        | Zero-Effect UI shell            |
+| `packages/contracts` | Zero-Effect capability contract |
+| `apps/desktop`       | Electron shell                  |
+| `apps/mobile`        | Expo shell                      |
+| `formal`             | TLC baseline models             |
 
 ## Local development
 

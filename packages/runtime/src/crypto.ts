@@ -1,0 +1,85 @@
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+  verify,
+} from "node:crypto";
+import {
+  parseEd25519PublicKeyHex,
+  type CryptoHashAdapter,
+  type Ed25519PublicKeyHex,
+} from "@cominutes/core";
+
+// RFC 8410 Ed25519 SPKI DER header (12 bytes before the 32-byte raw key)
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+
+export type Ed25519KeyPair = {
+  readonly publicKeyHex: Ed25519PublicKeyHex;
+  readonly privateKeyDer: Uint8Array;
+};
+
+export type NodeCryptoAdapter = CryptoHashAdapter & {
+  readonly generateEd25519KeyPair: () => Ed25519KeyPair;
+  readonly signEd25519: (
+    message: Uint8Array,
+    privateKeyDer: Uint8Array,
+  ) => Uint8Array;
+  readonly verifyEd25519: (
+    message: Uint8Array,
+    signature: Uint8Array,
+    publicKeyHex: Ed25519PublicKeyHex,
+  ) => boolean;
+};
+
+export function createNodeCryptoAdapter(): NodeCryptoAdapter {
+  return {
+    async sha256Hex(chunks: readonly Uint8Array[]): Promise<string> {
+      const hasher = createHash("sha256");
+      for (const chunk of chunks) {
+        hasher.update(chunk);
+      }
+      return hasher.digest("hex");
+    },
+
+    generateEd25519KeyPair(): Ed25519KeyPair {
+      const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+      const spki = publicKey.export({ format: "der", type: "spki" });
+      const rawKeyHex = spki.subarray(spki.length - 32).toString("hex");
+      const parsed = parseEd25519PublicKeyHex(rawKeyHex);
+      if (!parsed.ok) {
+        throw new Error("Ed25519 key generation produced invalid public key");
+      }
+      const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+      return {
+        publicKeyHex: parsed.value,
+        privateKeyDer: new Uint8Array(pkcs8),
+      };
+    },
+
+    signEd25519(message: Uint8Array, privateKeyDer: Uint8Array): Uint8Array {
+      const key = createPrivateKey({
+        key: Buffer.from(privateKeyDer),
+        format: "der",
+        type: "pkcs8",
+      });
+      return new Uint8Array(sign(null, Buffer.from(message), key));
+    },
+
+    verifyEd25519(
+      message: Uint8Array,
+      signature: Uint8Array,
+      publicKeyHex: Ed25519PublicKeyHex,
+    ): boolean {
+      const rawPub = Buffer.from(publicKeyHex, "hex");
+      const spki = Buffer.concat([ED25519_SPKI_PREFIX, rawPub]);
+      const key = createPublicKey({
+        key: spki,
+        format: "der",
+        type: "spki",
+      });
+      return verify(null, Buffer.from(message), key, Buffer.from(signature));
+    },
+  };
+}

@@ -58,14 +58,6 @@
         "effect": "catalog:",
       },
     },
-    "packages/domain": {
-      "name": "@cominutes/domain",
-      "version": "0.1.0",
-      "dependencies": {
-        "@cominutes/core": "workspace:*",
-        "effect": "catalog:",
-      },
-    },
     "packages/hub": {
       "name": "@cominutes/hub",
       "version": "0.1.0",
@@ -98,20 +90,9 @@
         "effect": "catalog:",
       },
     },
-    "packages/sync": {
-      "name": "@cominutes/sync",
-      "version": "0.1.0",
-      "dependencies": {
-        "@cominutes/core": "workspace:*",
-        "effect": "catalog:",
-      },
-    },
     "packages/ui": {
       "name": "@cominutes/ui",
       "version": "0.1.0",
-      "dependencies": {
-        "effect": "catalog:",
-      },
     },
     "packages/worker": {
       "name": "@cominutes/worker",
@@ -339,8 +320,6 @@
 
     "@cominutes/desktop": ["@cominutes/desktop@workspace:apps/desktop"],
 
-    "@cominutes/domain": ["@cominutes/domain@workspace:packages/domain"],
-
     "@cominutes/hub": ["@cominutes/hub@workspace:packages/hub"],
 
     "@cominutes/mcp": ["@cominutes/mcp@workspace:packages/mcp"],
@@ -350,8 +329,6 @@
     "@cominutes/runtime": ["@cominutes/runtime@workspace:packages/runtime"],
 
     "@cominutes/supabase": ["@cominutes/supabase@workspace:packages/supabase"],
-
-    "@cominutes/sync": ["@cominutes/sync@workspace:packages/sync"],
 
     "@cominutes/tooling": ["@cominutes/tooling@workspace:tooling"],
 

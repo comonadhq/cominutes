@@ -14,7 +14,7 @@ Local-first meeting memory. The vault owner keeps recordings, transcripts and vo
 ## Layout
 
 - `packages/core/`: domain types and invariants. No Bun, Electron, Expo or Cloudflare imports.
-- `packages/hub/`, `packages/worker/`, `packages/mcp/`, `packages/runtime/`, `packages/sync/`: later-block shells.
+- `packages/hub/`, `packages/worker/`, `packages/mcp/`, `packages/runtime/`, `packages/ui/`, `packages/contracts/`: domain shells and runtime adapters.
 - `apps/desktop/`: Electron shell with context isolation and a sandboxed renderer.
 - `apps/mobile/`: Expo shell.
 - `formal/`: TLC baseline for hub handover, fencing tokens and the LocalOnly barrier.

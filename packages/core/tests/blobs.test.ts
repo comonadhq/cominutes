@@ -1,0 +1,265 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import {
+  blobRelativePath,
+  computeWaveformPeaks,
+  createBlobStore,
+  err,
+  ok,
+  parseBlobId,
+  parseWaveformPeaks,
+  serializeWaveformPeaks,
+  transitionBlob,
+  type BlobFsAdapter,
+  type BlobIoError,
+  type CryptoHashAdapter,
+  type Result,
+} from "../src/index";
+
+function createMemoryFs(): {
+  readonly adapter: BlobFsAdapter;
+  readonly files: Map<string, Uint8Array>;
+  readonly ops: string[];
+} {
+  const files = new Map<string, Uint8Array>();
+  const ops: string[] = [];
+
+  const adapter: BlobFsAdapter = {
+    async writeTemp(
+      tempName: string,
+      chunks: readonly Uint8Array[],
+    ): Promise<Result<string, BlobIoError>> {
+      const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      const tempPath = `.tmp/${tempName}`;
+      files.set(tempPath, merged);
+      ops.push(`writeTemp:${tempPath}`);
+      return ok(tempPath);
+    },
+    async renameAtomic(
+      from: string,
+      to: string,
+    ): Promise<Result<void, BlobIoError>> {
+      const data = files.get(from);
+      if (data === undefined) {
+        return err({ kind: "io-error", path: from, message: "missing source" });
+      }
+      files.set(to, data);
+      files.delete(from);
+      ops.push(`renameAtomic:${from}->${to}`);
+      return ok(undefined);
+    },
+    async readFile(
+      relativePath: string,
+    ): Promise<Result<Uint8Array, BlobIoError>> {
+      const data = files.get(relativePath);
+      if (data === undefined) {
+        return err({ kind: "not-found", path: relativePath });
+      }
+      return ok(new Uint8Array(data));
+    },
+    async exists(relativePath: string): Promise<Result<boolean, BlobIoError>> {
+      return ok(files.has(relativePath));
+    },
+    async remove(relativePath: string): Promise<Result<void, BlobIoError>> {
+      files.delete(relativePath);
+      ops.push(`remove:${relativePath}`);
+      return ok(undefined);
+    },
+  };
+
+  return { adapter, files, ops };
+}
+
+const nodeSha256: CryptoHashAdapter = {
+  async sha256Hex(chunks: readonly Uint8Array[]): Promise<string> {
+    const hasher = createHash("sha256");
+    for (const chunk of chunks) {
+      hasher.update(chunk);
+    }
+    return hasher.digest("hex");
+  },
+};
+
+describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
+  test("parseBlobId validates 64 lowercase hex characters and builds sharded path", () => {
+    const digest =
+      "ab0123456789abcdef0123456789abcdef0123456789abcdef0123456789cdef";
+    const parsed = parseBlobId(digest);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(blobRelativePath(parsed.value)).toBe(`blobs/sha256/ab/${digest}`);
+
+    expect(parseBlobId("short").ok).toBe(false);
+    expect(parseBlobId(digest.toUpperCase()).ok).toBe(false);
+    expect(parseBlobId("z".repeat(64)).ok).toBe(false);
+  });
+
+  test("putBlob writes temp file, hashes and atomically renames to blobs/sha256/<aa>/<digest>", async () => {
+    const mem = createMemoryFs();
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => "tmp-1",
+    });
+
+    const chunk1 = new TextEncoder().encode("OggS-synthetic-opus-part-1");
+    const chunk2 = new TextEncoder().encode("OggS-synthetic-opus-part-2");
+    const expectedHex = await nodeSha256.sha256Hex([chunk1, chunk2]);
+
+    const stored = await store.putBlob({ chunks: [chunk1, chunk2] });
+    expect(stored.ok).toBe(true);
+    if (!stored.ok) return;
+
+    expect(stored.value.status).toBe("Verified");
+    expect(String(stored.value.blobId)).toBe(expectedHex);
+    expect(stored.value.relativePath).toBe(
+      `blobs/sha256/${expectedHex.slice(0, 2)}/${expectedHex}`,
+    );
+    expect(mem.files.has(".tmp/tmp-1")).toBe(false);
+    expect(mem.ops).toEqual([
+      "writeTemp:.tmp/tmp-1",
+      `renameAtomic:.tmp/tmp-1->blobs/sha256/${expectedHex.slice(0, 2)}/${expectedHex}`,
+    ]);
+
+    const fetched = await store.getVerifiedBlob(stored.value.blobId);
+    expect(fetched.ok).toBe(true);
+    if (!fetched.ok) return;
+    expect(fetched.value.byteLength).toBe(
+      chunk1.byteLength + chunk2.byteLength,
+    );
+  });
+
+  test("putBlob is idempotent when the same verified bytes arrive twice", async () => {
+    const mem = createMemoryFs();
+    let counter = 0;
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => `tmp-${++counter}`,
+    });
+
+    const bytes = new TextEncoder().encode("OggS-identical-recording");
+    const first = await store.putBlob({ chunks: [bytes] });
+    const second = await store.putBlob({ chunks: [bytes] });
+    expect(first).toEqual(second);
+    expect(mem.files.size).toBe(1);
+  });
+
+  test("corrupted chunks quarantine the blob and never place it under blobs/sha256", async () => {
+    const mem = createMemoryFs();
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => "tmp-bad",
+    });
+
+    const expected = parseBlobId("0".repeat(64));
+    expect(expected.ok).toBe(true);
+    if (!expected.ok) return;
+
+    const corrupted = new TextEncoder().encode("corrupted-chunk-bytes");
+    const res = await store.putBlob({
+      chunks: [corrupted],
+      expectedBlobId: expected.value,
+    });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+
+    expect(res.error.kind).toBe("quarantined");
+    if (res.error.kind !== "quarantined") return;
+    expect(res.error.state.status).toBe("Quarantined");
+    expect(res.error.state.reason).toBe("digest-mismatch");
+    expect(mem.files.has(blobRelativePath(expected.value))).toBe(false);
+    expect(mem.files.has(res.error.state.quarantinePath)).toBe(true);
+
+    const readBack = await store.getVerifiedBlob(expected.value);
+    expect(readBack.ok).toBe(false);
+  });
+
+  test("getVerifiedBlob detects silent on-disk tampering", async () => {
+    const mem = createMemoryFs();
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => "tmp-tamper",
+    });
+
+    const original = new TextEncoder().encode("OggS-valid-bytes");
+    const stored = await store.putBlob({ chunks: [original] });
+    expect(stored.ok).toBe(true);
+    if (!stored.ok) return;
+
+    mem.files.set(
+      stored.value.relativePath,
+      new TextEncoder().encode("OggS-bit-flipped"),
+    );
+
+    const readBack = await store.getVerifiedBlob(stored.value.blobId);
+    expect(readBack.ok).toBe(false);
+    if (readBack.ok) return;
+    expect(readBack.error.kind).toBe("quarantined");
+  });
+
+  test("putBlob rejects empty audio payloads", async () => {
+    const mem = createMemoryFs();
+    const store = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => "tmp-empty",
+    });
+
+    const res = await store.putBlob({ chunks: [] });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.error.kind).toBe("empty-payload");
+    expect(mem.files.size).toBe(0);
+  });
+
+  test("blob lifecycle state machine forbids referencing a Quarantined blob", () => {
+    const parsed = parseBlobId("a".repeat(64));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const quarantined = transitionBlob(
+      { status: "Complete", byteLength: 10, tempPath: ".tmp/1" },
+      {
+        kind: "quarantine",
+        expectedBlobId: parsed.value,
+        actualBlobId: parsed.value,
+        quarantinePath: `quarantine/sha256/aa/${parsed.value}`,
+        reason: "digest-mismatch",
+      },
+    );
+    expect(quarantined.ok).toBe(true);
+    if (!quarantined.ok) return;
+    expect(quarantined.value.status).toBe("Quarantined");
+
+    const illegalRef = transitionBlob(quarantined.value, { kind: "reference" });
+    expect(illegalRef.ok).toBe(false);
+  });
+
+  test("waveform peaks quantize deterministically and obey serialize/parse retract law", () => {
+    const samples = [0, 0.25, -0.5, 1.0, -1.2, 0.0, 0.1, -0.8];
+    const computed = computeWaveformPeaks(samples, 4);
+    expect(computed.ok).toBe(true);
+    if (!computed.ok) return;
+
+    expect(computed.value.bucketCount).toBe(4);
+    expect(computed.value.peaks).toEqual([64, 255, 255, 204]);
+
+    const encoded = serializeWaveformPeaks(computed.value);
+    const decoded = parseWaveformPeaks(encoded);
+    expect(decoded).toEqual(ok(computed.value));
+
+    expect(computeWaveformPeaks([], 4).ok).toBe(false);
+    expect(computeWaveformPeaks([0.1], 0).ok).toBe(false);
+    expect(parseWaveformPeaks('{"version":1,"peaks":[300]}').ok).toBe(false);
+    expect(parseWaveformPeaks("not-json").ok).toBe(false);
+  });
+});

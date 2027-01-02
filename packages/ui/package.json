@@ -11,8 +11,5 @@
     "build": "tsc --noEmit -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "oxlint --deny-warnings src tests"
-  },
-  "dependencies": {
-    "effect": "catalog:"
   }
 }
