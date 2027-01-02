@@ -1,0 +1,325 @@
+import { formatAudioOffsetMs as clock } from "@cominutes/ui";
+import {
+  memo,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type Ref,
+} from "react";
+import { Icon } from "./Icon";
+import { duration, position, search, turns, type Posting } from "./meeting";
+
+function usePlayback() {
+  const [seconds, setTime] = useState(5);
+  const [from, start] = useState<{ offset: number } | null>(null);
+  useEffect(() => {
+    window.speechSynthesis?.getVoices();
+  }, []);
+  const [silent, setSilent] = useState(false);
+  function play(at: number) {
+    const offset = at >= duration ? 0 : at;
+    setTime(offset);
+    start({ offset });
+  }
+  useEffect(() => {
+    if (from === null) return;
+    const engine = window.speechSynthesis;
+    const voices = () =>
+      engine
+        ?.getVoices()
+        .filter((v) => v.localService && v.lang.startsWith("en")) ?? [];
+    let current: SpeechSynthesisUtterance | undefined;
+    let timer: number | undefined;
+    let stopped = false;
+    function next(offset: number) {
+      if (stopped) return;
+      if (offset >= duration) {
+        setTime(duration);
+        start(null);
+        return;
+      }
+      const { line, end, words, offsets, index } = position(offset);
+      const preferred = line.speaker === "You" ? "Daniel" : "Samantha";
+      const local = voices();
+      const voice =
+        local.find((v) => v.name === preferred) ??
+        local.find((v) => v.default) ??
+        local[0];
+      function captions() {
+        setSilent(true);
+        const at = performance.now();
+        timer = window.setInterval(() => {
+          const t = offset + (performance.now() - at) / 1000;
+          if (t >= end) {
+            window.clearInterval(timer);
+            next(end);
+          } else setTime(t);
+        }, 50);
+      }
+      if (!voice) {
+        captions();
+        return;
+      }
+      setSilent(false);
+      const text = words.slice(index).join(" ");
+      current = new SpeechSynthesisUtterance(text);
+      current.voice = voice;
+      current.onboundary = (e) => {
+        const word = index + text.slice(0, e.charIndex).split(" ").length - 1;
+        const at = offsets[word];
+        if (!stopped && at !== undefined) setTime(at);
+      };
+      current.onend = () => {
+        if (!stopped) {
+          setTime(end);
+          next(end);
+        }
+      };
+      current.onerror = () => {
+        if (!stopped) captions();
+      };
+      engine.speak(current);
+    }
+    const begin = () => {
+      engine?.removeEventListener("voiceschanged", begin);
+      window.clearTimeout(wait);
+      next(from.offset);
+    };
+    let wait: number | undefined;
+    if (engine && !engine.getVoices().length) {
+      engine.addEventListener("voiceschanged", begin);
+      wait = window.setTimeout(begin, 1000);
+    } else begin();
+    return () => {
+      stopped = true;
+      window.clearTimeout(wait);
+      engine?.removeEventListener("voiceschanged", begin);
+      window.clearInterval(timer);
+      if (current) engine.cancel();
+    };
+  }, [from]);
+  return {
+    seconds,
+    playing: from !== null,
+    silent,
+    play,
+    pause: () => start(null),
+    seek: (t: number) => {
+      setTime(t);
+      if (from !== null) start({ offset: t });
+    },
+  };
+}
+
+const Signal = memo(function Signal({ mic }: { mic: boolean }) {
+  return (
+    <svg viewBox="0 0 960 34" preserveAspectRatio="none" aria-hidden="true">
+      {Array.from({ length: 320 }, (_, i) => {
+        const loud = (Math.floor(i / 80) % 2 === 0) === mic;
+        const scale =
+          Math.abs(Math.sin(i * 78.233 + Number(mic)) * 438.5453) % 1;
+        const h =
+          1 +
+          scale * (loud ? 15 : 3) * (0.3 + 0.7 * Math.abs(Math.sin(i * 0.114)));
+        return (
+          <path
+            key={i}
+            d={`M${i * 3 + 1} ${17 - h}v${h * 2}`}
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            stroke="currentColor"
+          />
+        );
+      })}
+    </svg>
+  );
+});
+
+export function Workspace({
+  index,
+  cloud,
+  onToggle,
+  ref,
+}: {
+  ref?: Ref<() => void>;
+  index: readonly Posting[];
+  cloud: boolean;
+  onToggle: () => void;
+}) {
+  const player = usePlayback();
+  const { seconds, playing, play } = player;
+  useImperativeHandle(ref, () => () => jump(0));
+  const active = position(seconds);
+  const input = useRef<HTMLInputElement>(null);
+  const [query, filter] = useState("");
+  const hits = search(index, query);
+  const searching = query.trim().length > 0;
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        input.current?.focus();
+        input.current?.select();
+      }
+    }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, []);
+  function jump(at: number) {
+    filter("");
+    play(at);
+  }
+  return (
+    <div id="workspace" className="workspace">
+      <div className="windowbar flex items-center justify-between">
+        <div className="lights flex gap-2" aria-hidden="true">
+          <i />
+          <i />
+          <i />
+        </div>
+        <label className="search flex items-center gap-2">
+          <Icon name="search" size={15} />
+          <input
+            ref={input}
+            type="search"
+            aria-label="Search transcript"
+            placeholder="Search transcript"
+            value={query}
+            onChange={(e) => filter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") filter("");
+              if (e.key === "Enter" && hits[0] !== undefined) jump(hits[0]);
+            }}
+          />
+          <kbd>⌘ K</kbd>
+        </label>
+        <button
+          className={cloud ? "badge caution" : "badge"}
+          title="Toggle Text Inference in this preview"
+          onClick={onToggle}
+        >
+          <Icon name="lock" size={13} />
+          {cloud ? "CloudAllowed" : "LocalOnly"}
+          <Icon name="chevron" size={13} />
+        </button>
+      </div>
+      <div className="deck">
+        <div className="flex items-center justify-between gap-3">
+          <h2>Product sync</h2>
+          <span className="meta">48 kHz · Ogg Opus</span>
+        </div>
+        <div className="player">
+          <div className="transport">
+            <button
+              id="play"
+              aria-label={playing ? "Pause" : "Play meeting"}
+              onClick={() => (playing ? player.pause() : play(seconds))}
+            >
+              <Icon name={playing ? "pause" : "play"} size={22} />
+            </button>
+            <div>
+              <time>{clock(seconds * 1000)}</time> / {clock(duration * 1000)}
+            </div>
+          </div>
+          <div className="tracks">
+            <span>
+              <Icon name="mic" size={15} />
+              Local Mic
+            </span>
+            <span>
+              <Icon name="screen" size={15} />
+              System Audio
+            </span>
+          </div>
+          <div className="waves">
+            <Signal mic />
+            <Signal mic={false} />
+            <div
+              className="future"
+              style={{ left: (seconds / duration) * 100 + "%" }}
+            />
+            <input
+              type="range"
+              aria-label="Meeting position"
+              min="0"
+              max={duration}
+              step="0.01"
+              value={seconds}
+              onChange={(e) => player.seek(e.target.valueAsNumber)}
+            />
+          </div>
+        </div>
+        {playing && player.silent && (
+          <small>
+            Playing captions only. No local English voice available.
+          </small>
+        )}
+      </div>
+      <div className="panes">
+        <section>
+          <h3>
+            <Icon name="wave" />
+            Transcript{searching && <small>{hits.length} results</small>}
+          </h3>
+          {turns
+            .filter((line) => !searching || hits.includes(line.start))
+            .map((line) => (
+              <button
+                className="turn"
+                key={line.start}
+                onClick={() => jump(line.start)}
+              >
+                <span
+                  className={line.speaker === "You" ? "avatar" : "avatar blue"}
+                >
+                  {line.speaker[0]}
+                </span>
+                <span>
+                  <strong>{line.speaker}</strong>
+                  <time>{clock(line.start * 1000)}</time>
+                  <span className="words">
+                    {line.text.split(" ").map((word, i) => (
+                      <span key={i}>
+                        {line === active.line && i === active.index ? (
+                          <mark>{word}</mark>
+                        ) : (
+                          word
+                        )}{" "}
+                      </span>
+                    ))}
+                  </span>
+                </span>
+              </button>
+            ))}
+          {searching && !hits.length && <p>No matching words. Try “Friday”.</p>}
+        </section>
+        <section className="minutes">
+          <h3>
+            <Icon name="note" />
+            Minutes
+          </h3>
+          {turns.map(({ start, minute }) => {
+            if (!minute) return null;
+            const label = clock(start * 1000);
+            return (
+              <div key={start}>
+                <h4>{minute.kind}</h4>
+                <p>
+                  {minute.summary}{" "}
+                  <button
+                    aria-label={"Play citation at " + label}
+                    onClick={() => jump(start)}
+                  >
+                    <Icon name="play" size={11} />
+                    {label}
+                  </button>
+                </p>
+              </div>
+            );
+          })}
+        </section>
+      </div>
+    </div>
+  );
+}

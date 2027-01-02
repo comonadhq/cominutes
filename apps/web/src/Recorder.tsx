@@ -1,0 +1,327 @@
+import { DesignTokens, formatAudioOffsetMs } from "@cominutes/ui";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { Icon } from "./Icon";
+
+const tools = ["Pen", "Arrow", "Highlight", "Rectangle"] as const;
+type Tool = (typeof tools)[number];
+type Point = { x: number; y: number };
+type Stroke = { tool: Tool; points: readonly Point[] };
+const ink = DesignTokens.palettes.dark.accentText;
+const colors = {
+  Pen: ink.citation,
+  Arrow: ink.recording,
+  Highlight: ink.cloudMirror,
+  Rectangle: ink.localOnly,
+};
+
+function paint(ctx: CanvasRenderingContext2D, { tool, points }: Stroke) {
+  const a = points[0],
+    b = points.at(-1);
+  if (!a || !b) return;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = colors[tool];
+  ctx.lineWidth = tool === "Highlight" ? 30 : 6;
+  ctx.globalAlpha = tool === "Highlight" ? 0.45 : 1;
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  switch (tool) {
+    case "Rectangle":
+      ctx.rect(a.x, a.y, b.x - a.x, b.y - a.y);
+      break;
+    case "Arrow": {
+      ctx.lineTo(b.x, b.y);
+      const angle = Math.atan2(b.y - a.y, b.x - a.x);
+      for (const delta of [-0.55, 0.55]) {
+        ctx.moveTo(b.x, b.y);
+        ctx.lineTo(
+          b.x - 26 * Math.cos(angle + delta),
+          b.y - 26 * Math.sin(angle + delta),
+        );
+      }
+      break;
+    }
+    case "Pen":
+    case "Highlight":
+      for (const p of points) ctx.lineTo(p.x, p.y);
+      break;
+    default: {
+      const exhaustive: never = tool;
+      return exhaustive;
+    }
+  }
+  ctx.stroke();
+}
+
+function point(e: PointerEvent<HTMLCanvasElement>) {
+  const box = e.currentTarget.getBoundingClientRect();
+  return {
+    x: ((e.clientX - box.left) * 960) / box.width,
+    y: ((e.clientY - box.top) * 540) / box.height,
+  };
+}
+function Slide({
+  strokes,
+  draw,
+}: {
+  strokes: readonly Stroke[];
+  draw?: { tool: Tool; save: (s: Stroke) => void } | undefined;
+}) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const [draft, preview] = useState<Stroke | null>(null);
+  useEffect(() => {
+    const ctx = canvas.current?.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, 960, 540);
+    for (const s of strokes) paint(ctx, s);
+    if (draft) paint(ctx, draft);
+  }, [strokes, draft]);
+  return (
+    <div className="slide">
+      <svg
+        viewBox="0 0 960 540"
+        role="img"
+        aria-label="Slide showing weekly active teams rising to 2,480"
+      >
+        <g fill="#a1a1aa" fontSize="21">
+          <text x="60" y="72">
+            Dashboard beta
+          </text>
+          <text x="846" y="72">
+            03 / 08
+          </text>
+        </g>
+        <text
+          x="56"
+          y="156"
+          fill="white"
+          fontSize="66"
+          fontWeight="500"
+          letterSpacing="-3"
+        >
+          2,480 active teams
+        </text>
+        {[225, 305, 385].map((y) => (
+          <path
+            key={y}
+            d={`M60 ${y}h840`}
+            stroke="#343442"
+            strokeDasharray="6 6"
+          />
+        ))}
+        {[25, 39, 32, 65, 52, 79, 94, 70, 104, 122, 151, 168].map((h, i) => (
+          <rect
+            key={i}
+            x={60 + i * 71}
+            y={385 - h}
+            width="54"
+            height={h}
+            rx="5"
+            fill={i === 11 ? "#b6bdfa" : "#6366f1"}
+            opacity={0.4 + i * 0.055}
+          />
+        ))}
+        <g fill="#a1a1aa" fontSize="18">
+          <text x="60" y="416">
+            Week 1
+          </text>
+          <text x="828" y="416">
+            Week 12
+          </text>
+        </g>
+      </svg>
+      {(draw || strokes.length > 0) && (
+        <canvas
+          width="960"
+          height="540"
+          ref={canvas}
+          aria-label="Draw over the slide"
+          onPointerDown={(e) => {
+            if (draw && e.isPrimary) {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              preview({ tool: draw.tool, points: [point(e)] });
+            }
+          }}
+          onPointerMove={(e) => {
+            if (draft && e.isPrimary)
+              preview({ ...draft, points: [...draft.points, point(e)] });
+          }}
+          onPointerCancel={() => preview(null)}
+          onPointerUp={(e) => {
+            if (draft && e.isPrimary) {
+              draw?.save({ ...draft, points: [...draft.points, point(e)] });
+              preview(null);
+            }
+          }}
+        />
+      )}
+    </div>
+  );
+}
+type Entry = { at: number; label: string; slide?: readonly Stroke[] };
+type Panel = "draw" | "note" | "bookmark" | "idle";
+export function Recorder() {
+  const [panel, open] = useState<Panel>("idle");
+  const [tool, select] = useState<Tool>("Arrow");
+  const [strokes, edit] = useState<readonly Stroke[]>([]);
+  const [hidden, hide] = useState(false);
+  const [started] = useState(() => Date.now());
+  const [now, tick] = useState(0);
+  const [events, log] = useState<Entry[]>([
+    { at: 0, label: "You · Let’s look at weekly adoption." },
+  ]);
+  useEffect(() => {
+    const id = window.setInterval(() => tick(Date.now() - started), 1000);
+    return () => window.clearInterval(id);
+  }, [started]);
+  function pin(label: string, slide?: readonly Stroke[]) {
+    const at = Date.now() - started;
+    const event = slide ? { label, at, slide } : { label, at };
+    log((items) => [event, ...items]);
+    open("idle");
+  }
+  const drawing = panel === "draw";
+  return (
+    <div className="recorder card">
+      <div className="stage">
+        <div className="relative">
+          <Slide
+            strokes={strokes}
+            draw={
+              drawing ? { tool, save: (s) => edit([...strokes, s]) } : undefined
+            }
+          />
+          <div className={drawing ? "hud parked" : "hud"}>
+            <time>
+              <i />
+              {formatAudioOffsetMs(now)}
+            </time>
+            <button
+              aria-label="Capture Screenshot"
+              title="Capture Screenshot"
+              onClick={() => pin("Screenshot", strokes)}
+            >
+              <Icon name="camera" />
+            </button>
+            <button
+              aria-label="Draw on Screen"
+              title="Draw on Screen"
+              aria-pressed={drawing}
+              onClick={() => open(drawing ? "idle" : "draw")}
+            >
+              <Icon name="pen" />
+            </button>
+            <button
+              aria-label="Add Note"
+              title="Add Note"
+              aria-pressed={panel === "note"}
+              onClick={() => open(panel === "note" ? "idle" : "note")}
+            >
+              <Icon name="note" />
+            </button>
+            <button
+              aria-label="Bookmark"
+              title="Bookmark"
+              aria-pressed={panel === "bookmark"}
+              onClick={() => open(panel === "bookmark" ? "idle" : "bookmark")}
+            >
+              <Icon name="bookmark" />
+            </button>
+            <button
+              aria-label="Hide from Screen Share"
+              title="Hide from Screen Share"
+              aria-pressed={hidden}
+              onClick={() => {
+                hide(!hidden);
+                pin(
+                  hidden
+                    ? "HUD visible in screen share"
+                    : "HUD hidden from screen share",
+                );
+              }}
+            >
+              <Icon name="hide" />
+            </button>
+          </div>
+        </div>
+        {drawing ? (
+          <div className="controls">
+            {tools.map((t) => (
+              <button
+                key={t}
+                style={{ borderBottomColor: colors[t] }}
+                aria-pressed={tool === t}
+                onClick={() => select(t)}
+              >
+                {t}
+              </button>
+            ))}
+            <button
+              disabled={!strokes.length}
+              onClick={() => edit(strokes.slice(0, -1))}
+            >
+              Undo
+            </button>
+            <button disabled={!strokes.length} onClick={() => edit([])}>
+              Clear
+            </button>
+            <button
+              className="primary"
+              onClick={() => {
+                pin("Annotated slide", strokes);
+                edit([]);
+              }}
+            >
+              Save to Transcript
+            </button>
+          </div>
+        ) : panel === "bookmark" ? (
+          <div className="controls">
+            {["Decision", "Action", "Question"].map((tag) => (
+              <button key={tag} onClick={() => pin(tag)}>
+                {tag}
+              </button>
+            ))}
+          </div>
+        ) : panel === "note" ? (
+          <form
+            className="controls"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const note = new FormData(e.currentTarget).get("note");
+              if (typeof note === "string" && note.trim()) pin(note.trim());
+            }}
+          >
+            <input
+              name="note"
+              required
+              maxLength={180}
+              aria-label="Meeting note"
+              placeholder="Write a note…"
+            />
+            <button>Pin note</button>
+          </form>
+        ) : (
+          <p className="hint">
+            Try the camera, draw on the slide, add a note or bookmark a moment.
+          </p>
+        )}
+      </div>
+      <div className="timeline">
+        <h3>
+          <Icon name="wave" />
+          Live transcript
+        </h3>
+        <ol aria-live="polite">
+          {events.map((item, i) => (
+            <li key={events.length - i}>
+              <time>{formatAudioOffsetMs(item.at)}</time>
+              {item.label}
+              {item.slide && <Slide strokes={item.slide} />}
+            </li>
+          ))}
+        </ol>
+      </div>
+    </div>
+  );
+}
