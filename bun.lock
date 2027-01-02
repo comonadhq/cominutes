@@ -87,8 +87,12 @@
     "packages/hub": {
       "name": "@cominutes/hub",
       "version": "0.1.0",
+      "bin": {
+        "cominutes-hubd": "./src/daemon/hubd.ts",
+      },
       "dependencies": {
         "@cominutes/core": "workspace:*",
+        "@cominutes/runtime": "workspace:*",
         "effect": "catalog:",
       },
     },

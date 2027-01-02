@@ -91,6 +91,9 @@ import {
   stageInferenceClass,
   transitionBlob,
   type BlobId,
+  type DeviceId,
+  type PairedDevice,
+  type QueueCoordinatorError,
   type InferenceStage,
   type JobStage,
   type QueueError,
@@ -104,6 +107,45 @@ import {
   type WorkerId,
   type WorkerLocality,
 } from "../packages/core/src/index";
+import {
+  authenticateRequest,
+  createVaultHub,
+  decodePairingQrPayload,
+  encodePairingQrPayload,
+  signPairingProof,
+  signRequestEnvelope,
+  transitionHubState,
+  type AuthError,
+  type AuthenticateRequestInput,
+  type AuthenticatedRequest,
+  type CompletePairingRequest,
+  type Ed25519CryptoAdapter,
+  type HubActiveState,
+  type HubDrainResult,
+  type HubLifecycleEvent,
+  type HubLifecycleState,
+  type HubTransitionError,
+  type PairingProtocolError,
+  type PairingQrError,
+  type PairingQrPayload,
+  type RevokePeerResult,
+  type SignPairingProofInput,
+  type SignRequestEnvelopeInput,
+  type SignedRequestEnvelope,
+  type VaultHub,
+  type VaultHubDrainError,
+  type VaultHubOptions,
+  type VaultHubPairingError,
+  type VaultHubRevokeError,
+  type VaultHubStartError,
+} from "../packages/hub/src/index";
+import {
+  parseHubdArgs,
+  runHubDaemonCli,
+  type HubDaemonCliDeps,
+  type HubdArgsError,
+  type HubdCliAction,
+} from "../packages/hub/src/daemon/hubd";
 import {
   accentForInferencePolicy,
   accentForVisibility,
@@ -318,6 +360,83 @@ export const rasterizeAndDecodeAppIcon = (size: number): DecodedPngInfo =>
 export const mediaBlobUrlRoundTrip = (blobId: BlobId): MediaBlobIdResult =>
   parseMediaBlobUrl(buildMediaBlobUrl(blobId));
 
+export type { PairingQrPayload };
+export type PairingQrText = string;
+export type PairingQrResult = Result<PairingQrPayload, PairingQrError>;
+
+export const pairingQrRoundTrip = (
+  payload: PairingQrPayload,
+): PairingQrResult => decodePairingQrPayload(encodePairingQrPayload(payload));
+
+export const b03S1ArrowWitnesses = {
+  transitionHubState: transitionHubState satisfies (
+    state: HubLifecycleState,
+    event: HubLifecycleEvent,
+  ) => Result<HubLifecycleState, HubTransitionError>,
+  createVaultHub: createVaultHub satisfies (
+    options: VaultHubOptions,
+  ) => VaultHub,
+  start: (hub: VaultHub): Promise<Result<HubActiveState, VaultHubStartError>> =>
+    hub.start(),
+  drain: (
+    hub: VaultHub,
+    reason: string,
+    timeoutMs: number,
+  ): Promise<Result<HubDrainResult, VaultHubDrainError>> =>
+    hub.drain(reason, timeoutMs),
+  signRequestEnvelope: signRequestEnvelope satisfies (
+    input: SignRequestEnvelopeInput,
+    crypto: Ed25519CryptoAdapter,
+  ) => Promise<Result<SignedRequestEnvelope, AuthError>>,
+  authenticateRequest: authenticateRequest satisfies (
+    input: AuthenticateRequestInput,
+  ) => Promise<Result<AuthenticatedRequest, AuthError>>,
+  revokePeer: (
+    hub: VaultHub,
+    deviceId: DeviceId,
+    reason: string,
+  ): Promise<Result<RevokePeerResult, VaultHubRevokeError>> =>
+    hub.revokePeer(deviceId, reason),
+  encodePairingQrPayload: encodePairingQrPayload satisfies (
+    payload: PairingQrPayload,
+  ) => PairingQrText,
+  decodePairingQrPayload: decodePairingQrPayload satisfies (
+    text: PairingQrText,
+  ) => PairingQrResult,
+  signPairingProof: signPairingProof satisfies (
+    input: SignPairingProofInput,
+    crypto: Ed25519CryptoAdapter,
+  ) => Result<CompletePairingRequest, PairingProtocolError>,
+  completePairing: (
+    hub: VaultHub,
+    request: CompletePairingRequest,
+  ): Promise<Result<PairedDevice, VaultHubPairingError>> =>
+    hub.completePairing(request),
+  assertLeaseAuthorized: (
+    hub: VaultHub,
+    jobId: string,
+    workerId: WorkerId,
+    epoch: number,
+    fencingToken: number,
+    nowMs: number,
+  ): Promise<Result<void, QueueCoordinatorError>> =>
+    hub
+      .getQueue()
+      .assertLeaseAuthorized(jobId, workerId, epoch, fencingToken, nowMs),
+  getJobInputModelId: (
+    hub: VaultHub,
+    jobId: string,
+  ): Promise<Result<string | undefined, QueueCoordinatorError>> =>
+    hub.getQueue().getJobInputModelId(jobId),
+  parseHubdArgs: parseHubdArgs satisfies (
+    argv: readonly string[],
+  ) => Result<HubdCliAction, HubdArgsError>,
+  runHubDaemonCli: runHubDaemonCli satisfies (
+    argv: readonly string[],
+    deps?: HubDaemonCliDeps,
+  ) => Promise<number>,
+};
+
 export const arrows = {
   scanCore,
   scanWorkspaceBoundaries,
@@ -391,4 +510,6 @@ export const arrows = {
   resolveTrayIconFileName,
   createMiniRecorderWindowOptions,
   b04S2ArrowWitnesses,
+  ...b03S1ArrowWitnesses,
+  pairingQrRoundTrip,
 };

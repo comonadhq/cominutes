@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "change": "b03-s1-vault-hub",
+  "base": "0f49e9a3dd1ee8f6b37b0fb0083612eba2ed2386",
+  "scope": [
+    {
+      "path": "packages/hub/package.json",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/tsconfig.json",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/src/index.ts",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/src/daemon/**",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/src/lifecycle/**",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/src/transport/**",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/src/server/**",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/tests/daemon.test.ts",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/tests/lifecycle.test.ts",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "docs/b03-s1-spec.md",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "tests/b03-s1.test.ts",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "tests/proof-types.ts",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": ".astack/proof-coverage.json",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": ".astack/proof/b04-s2-desktop-ui.json",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": ".astack/proof/b03-s1-vault-hub.json",
+      "obligation": "HUB-DAEMON-1"
+    },
+    {
+      "path": "packages/hub/src/pairing/**",
+      "obligation": "HUB-PAIRING-1"
+    },
+    {
+      "path": "packages/hub/tests/pairing.test.ts",
+      "obligation": "HUB-PAIRING-1"
+    },
+    {
+      "path": "packages/hub/src/auth/**",
+      "obligation": "HUB-REVOCATION-1"
+    },
+    {
+      "path": "packages/hub/tests/auth.test.ts",
+      "obligation": "HUB-REVOCATION-1"
+    },
+    {
+      "path": "packages/hub/tests/peer-revocation.test.ts",
+      "obligation": "HUB-REVOCATION-1"
+    },
+    {
+      "path": "packages/hub/tests/hub-server.test.ts",
+      "obligation": "HUB-MODEL-1"
+    }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "packages/hub/src/server/hub.ts",
+      "symbol": "VaultHub"
+    },
+    "terms": ["Vault owner", "Vault Hub", "Fencing token", "LocalOnly"],
+    "invariants": [
+      {
+        "name": "At most one device holds the Vault Hub role.",
+        "modelRef": "SingleHub"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0002-storage-sync-and-hub-topology.md",
+        "decision": "D2"
+      },
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D4"
+      },
+      {
+        "file": "docs/adr/0007-inference-policy-and-visibility-separation.md",
+        "decision": "D5"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": [
+        "HUB-DAEMON-1",
+        "HUB-PAIRING-1",
+        "HUB-REVOCATION-1",
+        "HUB-MODEL-1",
+        "HUB-1",
+        "FENCING-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "PairingQrPayload",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "PairingQrPayload"
+        }
+      },
+      {
+        "name": "PairingQrText",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "PairingQrText"
+        }
+      },
+      {
+        "name": "PairingQrResult",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "PairingQrResult"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "encodePairingQrPayload",
+        "from": "PairingQrPayload",
+        "to": "PairingQrText",
+        "link": {
+          "path": "packages/hub/src/pairing/qr.ts",
+          "symbol": "encodePairingQrPayload"
+        },
+        "effects": []
+      },
+      {
+        "name": "decodePairingQrPayload",
+        "from": "PairingQrText",
+        "to": "PairingQrResult",
+        "link": {
+          "path": "packages/hub/src/pairing/qr.ts",
+          "symbol": "decodePairingQrPayload"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["decodePairingQrPayload", "encodePairingQrPayload"],
+        "op": "o"
+      }
+    ],
+    "equality": "The QR codec uses exact string equality and structural Result equality. Decoding an encoded valid payload returns every field unchanged.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:hub-pairing-qr"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:hub-pairing-qr"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:hub-pairing-qr"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "VaultHub manages listener cleanup, SQLite reservations, heartbeat renewal, request signatures and replay detection.",
+    "callersKnow": [
+      "The embedded hub and cominutes-hubd share the same activation and drain operations.",
+      "Activation commits the hub role and queue epoch together. A write requires the lease that its caller held at entry.",
+      "The queue can read a job model ID after a drain.",
+      "Pairing binds a device key to a session. Revocation blocks subsequent signed requests."
+    ],
+    "deletionTest": "Without the hub controller, two listeners could accept writes to the same vault after a change of lease owner.",
+    "alternatives": [
+      {
+        "name": "Check the lease only when a request arrives.",
+        "rejectedBecause": "A different controller can acquire the lease before the original request commits."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/hub/src/server/hub.ts",
+          "symbol": "commitHubActiveAndAdvanceQueueEpoch"
+        },
+        "modelAction": "Activate"
+      }
+    ],
+    "omitted": [
+      "The model abstracts verification as membership in a set. The runtime accepts an optional vault verification callback.",
+      "Transfer of a complete vault between devices is outside B03/S1."
+    ]
+  },
+  "model": {
+    "module": "formal/HubHandover.tla",
+    "config": "formal/HubHandover.cfg",
+    "dependencies": [],
+    "bounds": ["Two devices", "One hubs set"],
+    "fairness": [],
+    "invariants": ["TypeOK", "SingleHub", "HandoverRequiresVerified"],
+    "properties": []
+  },
+  "negative": {
+    "file": "formal/HubHandover.tla",
+    "action": "Activate",
+    "original": "/\\ hubs = {}",
+    "replacement": "/\\ TRUE",
+    "defect": "Activation ignores an already designated hub.",
+    "expect": {
+      "kind": "invariant",
+      "name": "SingleHub"
+    }
+  },
+  "limits": [
+    "HubHandover checks two devices. It omits process crashes, partitions, lease expiry and SQLite transaction interleavings.",
+    "The category laws cover the pure pairing QR codec. The hub tests exercise signing, revocation, lease ownership and daemon shutdown."
+  ]
+}
