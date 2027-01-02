@@ -98,6 +98,7 @@ type QuitShutdownState = "idle" | "shutting-down" | "done";
 
 export type DesktopBootResult =
   | { readonly status: "duplicate-instance" }
+  | { readonly status: "quitting" }
   | {
       readonly status: "started";
       readonly window: DesktopWindowLike;
@@ -128,9 +129,120 @@ export async function bootDesktopApp(
   let miniWindow: MiniRecorderWindowLike | undefined;
   let trayController: TrayController | undefined;
   let activeServices: DesktopRuntimeServices | undefined;
+  let servicesPromise: Promise<DesktopRuntimeServices> | undefined;
+  let shutdownPromise: Promise<void> | undefined;
+  let servicesClosed = false;
+  let chromeDisposed = false;
   let startupRecoveryBound = false;
   let initialRendererLoaded = false;
   let pendingFocus = false;
+
+  const disposeShellChrome = (): void => {
+    if (chromeDisposed) return;
+    chromeDisposed = true;
+    trayController?.dispose();
+    if (deps.globalShortcut !== undefined) {
+      try {
+        deps.globalShortcut.unregisterAll();
+      } catch {
+        void 0;
+      }
+    }
+  };
+
+  const closeServicesOnce = (services: DesktopRuntimeServices): void => {
+    if (servicesClosed) return;
+    servicesClosed = true;
+    try {
+      services.close();
+    } catch (cause) {
+      logError(
+        `[cominutes:desktop] vault close on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+      );
+    }
+  };
+
+  deps.app.on("before-quit", (event) => {
+    switch (shutdownState) {
+      case "done":
+        return;
+      case "shutting-down":
+        event.preventDefault();
+        return;
+      case "idle": {
+        if (activeServices !== undefined) {
+          const servicesRef = activeServices;
+          if (!servicesRef.capture.hasActiveOrPendingCapture()) {
+            shutdownState = "done";
+            disposeShellChrome();
+            void servicesRef.capture.shutdownForQuit();
+            closeServicesOnce(servicesRef);
+            return;
+          }
+          event.preventDefault();
+          shutdownState = "shutting-down";
+          shutdownPromise = (async () => {
+            try {
+              await servicesRef.capture.shutdownForQuit(
+                deps.quitShutdownTimeoutMs,
+              );
+            } catch (cause) {
+              logError(
+                `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+              );
+            } finally {
+              disposeShellChrome();
+              closeServicesOnce(servicesRef);
+              shutdownState = "done";
+              deps.app.quit();
+            }
+          })();
+          return;
+        }
+
+        if (servicesPromise !== undefined) {
+          event.preventDefault();
+          shutdownState = "shutting-down";
+          const pendingServices = servicesPromise;
+          shutdownPromise = (async () => {
+            let resolvedServices: DesktopRuntimeServices | undefined;
+            try {
+              resolvedServices = await pendingServices;
+            } catch {
+              resolvedServices = undefined;
+            }
+            try {
+              if (resolvedServices !== undefined) {
+                await resolvedServices.capture.shutdownForQuit(
+                  deps.quitShutdownTimeoutMs,
+                );
+              }
+            } catch (cause) {
+              logError(
+                `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+              );
+            } finally {
+              disposeShellChrome();
+              if (resolvedServices !== undefined) {
+                closeServicesOnce(resolvedServices);
+              }
+              shutdownState = "done";
+              deps.app.quit();
+            }
+          })();
+          return;
+        }
+
+        shutdownState = "done";
+        disposeShellChrome();
+        return;
+      }
+      default: {
+        const unhandled: never = shutdownState;
+        return unhandled;
+      }
+    }
+  });
 
   const focusMainWindow = (win: DesktopWindowLike): void => {
     if (win.isDestroyed()) return;
@@ -252,6 +364,10 @@ export async function bootDesktopApp(
   });
 
   await deps.app.whenReady();
+  if (isQuitting()) {
+    disposeShellChrome();
+    return { status: "quitting" };
+  }
   const initialMainWindow = deps.createMainWindow();
   mainWindow = initialMainWindow;
   mainWindowLoaded = false;
@@ -315,7 +431,12 @@ export async function bootDesktopApp(
     }
   };
 
-  const services = await createServicesFn({
+  if (isQuitting()) {
+    disposeShellChrome();
+    return { status: "quitting" };
+  }
+
+  const pendingServices = createServicesFn({
     userDataDir: deps.app.getPath("userData"),
     safeStorage: deps.safeStorage,
     resourcesPath: deps.resourcesPath,
@@ -344,7 +465,19 @@ export async function bootDesktopApp(
       }
     },
   });
+  servicesPromise = pendingServices;
+  const services = await pendingServices;
   activeServices = services;
+
+  if (isQuitting()) {
+    if (shutdownPromise !== undefined) {
+      await shutdownPromise;
+    } else {
+      disposeShellChrome();
+      closeServicesOnce(services);
+    }
+    return { status: "quitting" };
+  }
 
   if (deps.protocol !== undefined) {
     deps.protocol.handle(MEDIA_PROTOCOL_SCHEME, async (req) => {
@@ -377,67 +510,13 @@ export async function bootDesktopApp(
     }
   }
 
-  let chromeDisposed = false;
-  const disposeShellChrome = (): void => {
-    if (chromeDisposed) return;
-    chromeDisposed = true;
-    trayController?.dispose();
-    if (deps.globalShortcut !== undefined) {
-      try {
-        deps.globalShortcut.unregisterAll();
-      } catch {
-        void 0;
-      }
-    }
-  };
-
-  deps.app.on("before-quit", (event) => {
-    switch (shutdownState) {
-      case "done":
-        return;
-      case "shutting-down":
-        event.preventDefault();
-        return;
-      case "idle": {
-        if (!services.capture.hasActiveOrPendingCapture()) {
-          shutdownState = "done";
-          disposeShellChrome();
-          void services.capture.shutdownForQuit();
-          services.close();
-          return;
-        }
-        event.preventDefault();
-        shutdownState = "shutting-down";
-        void (async () => {
-          try {
-            await services.capture.shutdownForQuit(deps.quitShutdownTimeoutMs);
-          } catch (cause) {
-            logError(
-              `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-            );
-          } finally {
-            disposeShellChrome();
-            try {
-              services.close();
-            } catch (cause) {
-              logError(
-                `[cominutes:desktop] vault close on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-              );
-            }
-            shutdownState = "done";
-            deps.app.quit();
-          }
-        })();
-        return;
-      }
-      default: {
-        const unhandled: never = shutdownState;
-        return unhandled;
-      }
-    }
-  });
-
   const recovery = await services.capture.recoverInterruptedSessions();
+  if (isQuitting()) {
+    if (shutdownPromise !== undefined) {
+      await shutdownPromise;
+    }
+    return { status: "quitting" };
+  }
   if (!recovery.ok) {
     logError(
       `[cominutes:desktop] startup capture recovery failed: ${recovery.error.kind}`,
@@ -459,8 +538,20 @@ export async function bootDesktopApp(
       mainWindowLoaded = true;
     }
   }
+  if (isQuitting()) {
+    if (shutdownPromise !== undefined) {
+      await shutdownPromise;
+    }
+    return { status: "quitting" };
+  }
   if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
     await loadMiniRecorderRenderer(miniWindow);
+  }
+  if (isQuitting()) {
+    if (shutdownPromise !== undefined) {
+      await shutdownPromise;
+    }
+    return { status: "quitting" };
   }
 
   return {

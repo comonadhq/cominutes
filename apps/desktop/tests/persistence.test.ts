@@ -1490,6 +1490,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
 
       expect(primaryOrder).toEqual([
         "requestSingleInstanceLock",
+        "on:before-quit",
         "on:second-instance",
         "whenReady:enter",
       ]);
@@ -1507,13 +1508,13 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       try {
         expect(primaryOrder).toEqual([
           "requestSingleInstanceLock",
+          "on:before-quit",
           "on:second-instance",
           "whenReady:enter",
           "whenReady:resolved",
           "createMainWindow",
           "createServices",
           "registerIpcHandlers",
-          "on:before-quit",
         ]);
         expect(registeredChannels).toContain(IPC_CHANNELS.captureGetState);
         expect(registeredChannels).toContain(IPC_CHANNELS.captureRecover);
@@ -2865,6 +2866,280 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       for (const listener of beforeQuitListeners) {
         listener({ preventDefault() {} });
       }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootDesktopApp handles before-quit while createServices or whenReady is pending without leaking services or blocking window close", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-early-quit-"));
+    const userDataDir = join(workDir, "user-data");
+    const rendererHtmlPath = join(workDir, "index.html");
+    await writeFile(
+      rendererHtmlPath,
+      "<!doctype html><title>CoMinutes</title>",
+    );
+
+    const makeClosableWindow = (initialVisible: boolean) => {
+      let visible = initialVisible;
+      let destroyed = false;
+      const loaded: string[] = [];
+      const closeListeners: Array<(event: { preventDefault(): void }) => void> =
+        [];
+
+      const win: MiniRecorderWindowLike = {
+        isDestroyed: () => destroyed,
+        isMinimized: () => false,
+        restore() {},
+        focus() {},
+        show() {
+          visible = true;
+        },
+        hide() {
+          visible = false;
+        },
+        isVisible: () => visible,
+        on(event, listener) {
+          if (event === "close") {
+            closeListeners.push(listener);
+          }
+        },
+        async loadFile(filePath) {
+          loaded.push(filePath);
+        },
+        async loadURL(url) {
+          loaded.push(url);
+        },
+        webContents: {
+          isDestroyed: () => destroyed,
+          send() {},
+          on() {},
+        },
+      };
+
+      return {
+        win,
+        isDestroyed: () => destroyed,
+        loaded,
+        emitClose(): { readonly prevented: boolean } {
+          let prevented = false;
+          const ev = {
+            preventDefault() {
+              prevented = true;
+            },
+          };
+          for (const listener of closeListeners) {
+            listener(ev);
+          }
+          if (!prevented) {
+            destroyed = true;
+            visible = false;
+          }
+          return { prevented };
+        },
+      };
+    };
+
+    try {
+      const beforeQuitListeners: Array<
+        (event: { preventDefault(): void }) => void
+      > = [];
+      const requitPreventDefaults: boolean[] = [];
+      let quitCalls = 0;
+      let resolveQuitDone: (() => void) | undefined;
+      const quitDone = new Promise<void>((resolve) => {
+        resolveQuitDone = resolve;
+      });
+      let resolveServicesEntered: (() => void) | undefined;
+      const servicesEntered = new Promise<void>((resolve) => {
+        resolveServicesEntered = resolve;
+      });
+      let releaseServices: (() => void) | undefined;
+      const servicesGate = new Promise<void>((resolve) => {
+        releaseServices = resolve;
+      });
+
+      let closeCalls = 0;
+      let protocolHandleCalls = 0;
+      let registerIpcCalls = 0;
+      let createTrayCalls = 0;
+      let shortcutRegisterCalls = 0;
+
+      const mainWin = makeClosableWindow(true);
+      const miniWin = makeClosableWindow(false);
+
+      const dispatchBeforeQuit = (): { readonly prevented: boolean } => {
+        let prevented = false;
+        const ev = {
+          preventDefault() {
+            prevented = true;
+          },
+        };
+        for (const listener of beforeQuitListeners) {
+          listener(ev);
+        }
+        return { prevented };
+      };
+
+      const bootPromise = bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {
+            quitCalls += 1;
+            const res = dispatchBeforeQuit();
+            requitPreventDefaults.push(res.prevented);
+            resolveQuitDone?.();
+          },
+          async whenReady() {},
+          getPath: () => userDataDir,
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              beforeQuitListeners.push(listener);
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => mainWin.win,
+        createMiniRecorderWindow: () => miniWin.win,
+        protocol: {
+          handle() {
+            protocolHandleCalls += 1;
+          },
+        },
+        registerIpcHandlers() {
+          registerIpcCalls += 1;
+          return [];
+        },
+        createTrayController() {
+          createTrayCalls += 1;
+          return {
+            setVariant() {},
+            getVariant: () => "idle",
+            handleTelemetry() {},
+            dispose() {},
+          };
+        },
+        globalShortcut: {
+          register() {
+            shortcutRegisterCalls += 1;
+            return true;
+          },
+          unregisterAll() {},
+        },
+        async createServices(options) {
+          resolveServicesEntered?.();
+          await servicesGate;
+          const real = await createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+            captureRunner: createSyntheticTestCaptureRunner(() => 90_000),
+          });
+          return {
+            ...real,
+            close() {
+              closeCalls += 1;
+              real.close();
+            },
+          };
+        },
+      });
+
+      await servicesEntered;
+      expect(beforeQuitListeners).toHaveLength(1);
+      expect(miniWin.emitClose().prevented).toBe(true);
+
+      const firstQuit = dispatchBeforeQuit();
+      expect(firstQuit.prevented).toBe(true);
+      expect(quitCalls).toBe(0);
+      expect(mainWin.emitClose().prevented).toBe(false);
+      expect(mainWin.isDestroyed()).toBe(true);
+      expect(miniWin.emitClose().prevented).toBe(false);
+      expect(miniWin.isDestroyed()).toBe(true);
+
+      const repeatQuit = dispatchBeforeQuit();
+      expect(repeatQuit.prevented).toBe(true);
+
+      releaseServices?.();
+      const booted = await bootPromise;
+      await quitDone;
+
+      expect(booted).toEqual({ status: "quitting" });
+      expect(closeCalls).toBe(1);
+      expect(quitCalls).toBe(1);
+      expect(requitPreventDefaults).toEqual([false]);
+      expect(protocolHandleCalls).toBe(0);
+      expect(registerIpcCalls).toBe(0);
+      expect(createTrayCalls).toBe(0);
+      expect(shortcutRegisterCalls).toBe(0);
+      expect(mainWin.loaded).toEqual([]);
+      expect(miniWin.loaded).toEqual([]);
+
+      const preReadyQuitListeners: Array<
+        (event: { preventDefault(): void }) => void
+      > = [];
+      let releaseWhenReady: (() => void) | undefined;
+      const whenReadyGate = new Promise<void>((resolve) => {
+        releaseWhenReady = resolve;
+      });
+      let preReadyServicesCalls = 0;
+      let preReadyWindowCalls = 0;
+
+      const preReadyBoot = bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {},
+          whenReady: () => whenReadyGate,
+          getPath: () => join(workDir, "user-data-pre-ready"),
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              preReadyQuitListeners.push(listener);
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => {
+          preReadyWindowCalls += 1;
+          return makeClosableWindow(true).win;
+        },
+        async createServices(options) {
+          preReadyServicesCalls += 1;
+          return createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+          });
+        },
+      });
+
+      expect(preReadyQuitListeners).toHaveLength(1);
+      let preReadyPrevented = false;
+      for (const listener of preReadyQuitListeners) {
+        listener({
+          preventDefault() {
+            preReadyPrevented = true;
+          },
+        });
+      }
+      expect(preReadyPrevented).toBe(false);
+
+      releaseWhenReady?.();
+      const preReadyResult = await preReadyBoot;
+      expect(preReadyResult).toEqual({ status: "quitting" });
+      expect(preReadyWindowCalls).toBe(0);
+      expect(preReadyServicesCalls).toBe(0);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }
