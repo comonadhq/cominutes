@@ -648,3 +648,52 @@ export type I4_2Nested = AssertNoVoiceprintValue<
     ? NestedVoiceprint
     : never
 >;
+
+import type { ColorMode } from "../packages/ui/src/tokens";
+import { mobileTheme, type MobileTheme } from "../apps/mobile/src/theme";
+import { waveformBars } from "../apps/mobile/src/screens/view-models";
+import {
+  MobileHubPairingStateMachine,
+  type MobileHubPairingState,
+} from "../apps/mobile/src/pairing";
+import { inspectOpus } from "../apps/mobile/src/recording/opus";
+import { sessionMeta } from "../apps/mobile/src/recording/state-machine";
+import type {
+  CaptureResult,
+  MobileRecoveredRecording,
+  MobileSessionMeta,
+} from "../apps/mobile/src/recording/types";
+
+export type MobileLevels = readonly number[];
+
+export const b06S1ArrowWitnesses = {
+  waveformBars: waveformBars satisfies (levels: MobileLevels) => MobileLevels,
+  waveformBarsTwice: (levels: MobileLevels): MobileLevels =>
+    waveformBars(waveformBars(levels)),
+  mobileTheme: mobileTheme satisfies (mode: ColorMode) => MobileTheme,
+  inspectOpus: inspectOpus satisfies (
+    bytes: Uint8Array,
+  ) =>
+    | { serial: number; durationMs: number }
+    | "invalid-head"
+    | "invalid-packet"
+    | undefined,
+  pairing: MobileHubPairingStateMachine satisfies (
+    state: MobileHubPairingState,
+    event: Parameters<typeof MobileHubPairingStateMachine>[1],
+  ) => MobileHubPairingState,
+  sessionMeta: sessionMeta satisfies (
+    sessionId: string,
+    flushIntervalMs: number,
+  ) => CaptureResult<MobileSessionMeta>,
+};
+
+type LocalCapture<
+  T extends {
+    visibility: "LocalOnly";
+    inferencePolicy: "LocalOnly";
+    codec: "ogg-opus";
+    sampleRate: 48000;
+  },
+> = T;
+export type I4_3Recovery = LocalCapture<MobileRecoveredRecording>;
