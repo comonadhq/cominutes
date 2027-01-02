@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,6 +33,7 @@ import {
   revokeDevice,
   serializeVaultArchive,
   type RecordingPolicy,
+  type SqlError,
   type SyncOp,
 } from "@cominutes/core";
 import {
@@ -1212,6 +1215,240 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       rmSync(sourceDir, { recursive: true, force: true });
       rmSync(targetDir1, { recursive: true, force: true });
       rmSync(targetDir2, { recursive: true, force: true });
+    }
+  });
+
+  test("allows concurrent WAL reads on a second BunSqliteAdapter instance inside an active transaction without deadlocking", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cominutes-wal-read-"));
+    try {
+      const dbPath = join(dir, "vault.sqlite");
+      const crypto = createNodeCryptoAdapter();
+      const fsAdapter = createBunBlobFsAdapter(dir);
+      let tempSeq = 0;
+      const store = createBlobStore({
+        fs: fsAdapter,
+        hash: crypto,
+        nextTempName: () => `tmp-wal-${++tempSeq}`,
+      });
+      const sqlA = createBunSqliteAdapter(dbPath);
+      const sqlB = createBunSqliteAdapter(dbPath);
+      try {
+        const repoA = createVaultRepository(sqlA);
+        expect((await repoA.initialize()).ok).toBe(true);
+
+        const bytes = new TextEncoder().encode("OggS-wal-concurrent-read");
+        const outcome = await Promise.race([
+          sqlA.transaction(async () => {
+            const put = await store.putBlob({ chunks: [bytes] });
+            expect(put.ok).toBe(true);
+            if (!put.ok) {
+              return err<SqlError>({
+                kind: "sql-error",
+                message: put.error.kind,
+              });
+            }
+            const allRows = await sqlB.all("SELECT 1 AS x");
+            if (!allRows.ok) return allRows;
+            expect(allRows.value).toEqual([{ x: 1 }]);
+            return sqlB.get("SELECT 1 AS x");
+          }),
+          new Promise<"timeout">((resolve) =>
+            setTimeout(() => resolve("timeout"), 1000),
+          ),
+        ]);
+
+        expect(outcome).not.toBe("timeout");
+        expect(outcome).toEqual(ok({ x: 1 }));
+      } finally {
+        sqlA.close();
+        sqlB.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("canonicalizes lockScopeKey across symlinked ancestors when nested vault directories do not exist yet", async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), "cominutes-symlink-scope-"));
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-symlink-src-"));
+    try {
+      const realRoot = join(baseDir, "real-root");
+      const symlinkRoot = join(baseDir, "symlink-root");
+      mkdirSync(realRoot, { recursive: true });
+      symlinkSync(realRoot, symlinkRoot);
+
+      const vaultViaSymlink = join(symlinkRoot, "missing_parent", "vault");
+      const vaultViaReal = join(realRoot, "missing_parent", "vault");
+
+      const crypto = createNodeCryptoAdapter();
+      const fsViaSymlink = createBunBlobFsAdapter(vaultViaSymlink);
+      const fsViaReal = createBunBlobFsAdapter(vaultViaReal);
+      expect(fsViaSymlink.lockScopeKey).toBe(fsViaReal.lockScopeKey);
+
+      const deepViaSymlink = createBunBlobFsAdapter(
+        join(symlinkRoot, "a", "b", "c", "vault"),
+      );
+      const deepViaReal = createBunBlobFsAdapter(
+        join(realRoot, "a", "b", "c", "vault"),
+      );
+      expect(deepViaSymlink.lockScopeKey).toBe(deepViaReal.lockScopeKey);
+
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const blob1Bytes = new TextEncoder().encode("OggS-symlink-coord-01");
+      const blob2Bytes = new TextEncoder().encode("OggS-symlink-coord-02");
+      const blob1 = await src.blobStore.putBlob({ chunks: [blob1Bytes] });
+      const blob2 = await src.blobStore.putBlob({ chunks: [blob2Bytes] });
+      expect(blob1.ok && blob2.ok).toBe(true);
+      if (!blob1.ok || !blob2.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(blob1.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (await src.repository.recordBlob(blob2.value, 1_700_000_000_100)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-symlink-archive",
+            title: "Symlink ancestor test",
+            source: "desktop_macos",
+            durationMs: 2000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-symlink-archive",
+            trackRole: "local_mic",
+            blobId: blob1.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-symlink-archive",
+            trackRole: "system_audio",
+            blobId: blob2.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const firstEntry = exported.value.payload.blobs[0];
+      expect(firstEntry).toBeDefined();
+      if (firstEntry === undefined) return;
+      const firstBytes =
+        firstEntry.blobId === blob1.value.blobId ? blob1Bytes : blob2Bytes;
+
+      mkdirSync(vaultViaReal, { recursive: true });
+      const writerSql = createBunSqliteAdapter(
+        join(vaultViaReal, "vault.sqlite"),
+      );
+      const restoreSql = createBunSqliteAdapter(
+        join(vaultViaSymlink, "vault.sqlite"),
+      );
+      expect(restoreSql.lockScopeKey).toBe(writerSql.lockScopeKey);
+
+      let writerSeq = 0;
+      const writerStore = createBlobStore({
+        fs: fsViaReal,
+        hash: crypto,
+        nextTempName: () => `tmp-sym-w-${++writerSeq}`,
+      });
+      const writerRepo = createVaultRepository(writerSql);
+
+      let restoreSeq = 0;
+      let promoteCalls = 0;
+      let writerPromise: Promise<void> | undefined;
+      const restoreStore = createBlobStore({
+        fs: {
+          ...fsViaSymlink,
+          async promoteExclusive(from, to) {
+            promoteCalls++;
+            if (promoteCalls === 1) {
+              return fsViaSymlink.promoteExclusive(from, to);
+            }
+            writerPromise = (async () => {
+              const put = await writerStore.putBlob({ chunks: [firstBytes] });
+              expect(put.ok).toBe(true);
+              if (!put.ok) return;
+              expect(
+                (await writerRepo.recordBlob(put.value, 1_700_000_050_000)).ok,
+              ).toBe(true);
+              expect(
+                (
+                  await writerRepo.createRecording({
+                    recordingId: "rec-sym-writer",
+                    title: "Symlink writer recording",
+                    source: "desktop_macos",
+                    durationMs: 1200,
+                    createdAtMs: 1_700_000_050_000,
+                  })
+                ).ok,
+              ).toBe(true);
+              expect(
+                (
+                  await writerRepo.attachTrack({
+                    recordingId: "rec-sym-writer",
+                    trackRole: "local_mic",
+                    blobId: put.value.blobId,
+                  })
+                ).ok,
+              ).toBe(true);
+            })();
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return err({
+              kind: "io-error",
+              path: to,
+              message: "injected second promote error",
+            });
+          },
+        },
+        hash: crypto,
+        nextTempName: () => `tmp-sym-r-${++restoreSeq}`,
+      });
+      const restoreRepo = createVaultRepository(restoreSql);
+
+      try {
+        expect((await writerRepo.initialize()).ok).toBe(true);
+        const res = await restoreVault(exported.value, {
+          blobStore: restoreStore,
+          repository: restoreRepo,
+          hash: crypto,
+          restoredAtMs: 1_700_000_060_000,
+        });
+        expect(res.ok).toBe(false);
+        expect(writerPromise).toBeDefined();
+        await writerPromise;
+
+        const loaded = await writerRepo.getRecording("rec-sym-writer");
+        expect(loaded.ok).toBe(true);
+        if (!loaded.ok) return;
+        expect(loaded.value.tracks.length).toBe(1);
+        expect(await writerStore.getVerifiedBlob(firstEntry.blobId)).toEqual(
+          ok(firstBytes),
+        );
+      } finally {
+        restoreSql.close();
+        writerSql.close();
+      }
+    } finally {
+      rmSync(baseDir, { recursive: true, force: true });
+      rmSync(sourceDir, { recursive: true, force: true });
     }
   });
 });

@@ -1,4 +1,3 @@
-import { realpathSync } from "node:fs";
 import {
   access,
   link,
@@ -11,7 +10,7 @@ import {
   rename,
   unlink,
 } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   err,
   ok,
@@ -19,21 +18,9 @@ import {
   type BlobIoError,
   type Result,
 } from "@cominutes/core";
+import { canonicalScopePath } from "./scope-path";
 
 const UNSUPPORTED_DIR_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
-
-function canonicalScopePath(targetPath: string): string {
-  const abs = resolve(targetPath);
-  try {
-    return realpathSync(abs);
-  } catch {
-    try {
-      return join(realpathSync(dirname(abs)), basename(abs));
-    } catch {
-      return abs;
-    }
-  }
-}
 
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
