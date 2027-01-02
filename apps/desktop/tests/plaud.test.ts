@@ -1,9 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_RECORDING_POLICY,
   blobRelativePath,
@@ -16,6 +25,7 @@ import {
   verifyOggOpusBytes,
 } from "../src/capture/ogg";
 import {
+  createPlaudCliProcessRunner,
   createPlaudDesktopBridge,
   createStreamingS16lePeakAccumulator,
   findAdjacentReceiptPath,
@@ -26,6 +36,8 @@ import {
   type PlaudProcessRunner,
 } from "../src/plaud/index";
 import { createTestVaultFixture } from "./helpers";
+
+const here = dirname(fileURLToPath(import.meta.url));
 
 type RecordedCall = {
   readonly args: readonly string[];
@@ -1056,6 +1068,118 @@ describe("PlaudDesktopBridge direct BLE sync via vahaah/plaud-link", () => {
       );
       expect(delSecond.ok).toBe(true);
     } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("handles early child exit without uncaught stdin EPIPE errors under Bun and Node", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-plaud-epipe-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    const scriptPath = join(workDir, "early-exit-plaud-cli.sh");
+    const uncaughtErrors: unknown[] = [];
+    const onUncaught = (cause: unknown): void => {
+      uncaughtErrors.push(cause);
+    };
+
+    try {
+      await writeFile(
+        scriptPath,
+        [
+          "#!/bin/sh",
+          "exec 0<&-",
+          'echo "bootstrap-keys rejected early" >&2',
+          "exit 2",
+          "",
+        ].join("\n"),
+      );
+      await chmod(scriptPath, 0o700);
+
+      process.on("uncaughtException", onUncaught);
+
+      const cliRunner = createPlaudCliProcessRunner(scriptPath);
+      const bridge = createPlaudDesktopBridge({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        runner: cliRunner,
+        pullStagingDir: join(workDir, "pulls"),
+      });
+
+      const largePayload = `synthetic-token-${"A".repeat(256 * 1024)}`;
+      const shortPayload = "synthetic-short-bootstrap-token";
+
+      for (let trial = 0; trial < 10; trial++) {
+        const token = trial % 2 === 0 ? largePayload : shortPayload;
+        const result = await bridge.bootstrapProtocolV20Keys(
+          "plaud-note-01",
+          token,
+        );
+        expect(result).toEqual(
+          err({
+            kind: "cli-failed",
+            exitCode: 2,
+            message: "bootstrap-keys rejected early",
+          }),
+        );
+      }
+
+      expect(uncaughtErrors).toEqual([]);
+
+      const nodeBin = Bun.which("node");
+      if (nodeBin !== null) {
+        const bundleOutDir = join(workDir, "node-bundle");
+        const built = await Bun.build({
+          entrypoints: [resolve(here, "../src/plaud/bridge.ts")],
+          outdir: bundleOutDir,
+          target: "node",
+          format: "esm",
+        });
+        expect(built.success).toBe(true);
+
+        const nodeCheckPath = join(workDir, "verify-node-epipe.mjs");
+        await writeFile(
+          nodeCheckPath,
+          [
+            `import { createFfmpegPcmDecoder, createPlaudCliProcessRunner } from ${JSON.stringify(join(bundleOutDir, "bridge.js"))};`,
+            `const runner = createPlaudCliProcessRunner(${JSON.stringify(scriptPath)});`,
+            `const largeToken = "synthetic-node-token-" + "B".repeat(256 * 1024);`,
+            `const shortToken = "synthetic-node-short-token";`,
+            `for (let i = 0; i < 10; i++) {`,
+            `  const token = i % 2 === 0 ? largeToken : shortToken;`,
+            `  const res = await runner.exec({ args: ["bootstrap-keys", "--device", "plaud-note-01"], stdin: token, timeoutMs: 5000, redactSecrets: [token] });`,
+            `  if (!res.ok || res.value.exitCode !== 2 || !res.value.stderr.includes("bootstrap-keys rejected early")) {`,
+            `    console.error("unexpected result:", JSON.stringify(res));`,
+            `    process.exit(1);`,
+            `  }`,
+            `}`,
+            `const missingRunner = createPlaudCliProcessRunner(${JSON.stringify(join(workDir, "missing-plaud-cli"))});`,
+            `const missingRes = await missingRunner.exec({ args: ["bootstrap-keys"], stdin: largeToken, timeoutMs: 5000, redactSecrets: [largeToken] });`,
+            `if (missingRes.ok || missingRes.error.kind !== "cli-failed" || missingRes.error.message.includes(largeToken)) {`,
+            `  console.error("unexpected missing binary result:", JSON.stringify(missingRes));`,
+            `  process.exit(1);`,
+            `}`,
+            `const pcmDecoder = createFfmpegPcmDecoder(${JSON.stringify(scriptPath)}, 5000);`,
+            `const pcmRes = await pcmDecoder(new Uint8Array(256 * 1024));`,
+            `if (pcmRes.ok || !pcmRes.error.includes("bootstrap-keys rejected early")) {`,
+            `  console.error("unexpected pcm result:", JSON.stringify(pcmRes));`,
+            `  process.exit(1);`,
+            `}`,
+            `console.log("node-epipe-ok");`,
+            "",
+          ].join("\n"),
+        );
+
+        const nodeRun = spawnSync(nodeBin, [nodeCheckPath], {
+          encoding: "utf8",
+          timeout: 15_000,
+        });
+        expect(nodeRun.error).toBeUndefined();
+        expect(nodeRun.stderr).toBe("");
+        expect(nodeRun.status).toBe(0);
+        expect(nodeRun.stdout.trim()).toBe("node-epipe-ok");
+      }
+    } finally {
+      process.off("uncaughtException", onUncaught);
       fixture.close();
       await rm(workDir, { recursive: true, force: true });
     }

@@ -29,6 +29,20 @@ export type MacosCaptureRunnerOptions = {
 
 type SealedEvent = Extract<CaptureTelemetryEvent, { readonly type: "sealed" }>;
 
+function readErrorCode(cause: unknown): string | undefined {
+  if (typeof cause !== "object" || cause === null || !("code" in cause)) {
+    return undefined;
+  }
+  return typeof cause.code === "string" ? cause.code : undefined;
+}
+
+function isExpectedStdinCloseError(cause: unknown): boolean {
+  const code = readErrorCode(cause);
+  return (
+    code === "EPIPE" || code === "ERR_STREAM_DESTROYED" || code === "ECONNRESET"
+  );
+}
+
 export function createMacosCaptureProcessRunner(
   options: MacosCaptureRunnerOptions,
 ): CaptureProcessRunner {
@@ -133,22 +147,10 @@ export function createMacosCaptureProcessRunner(
         );
       }, readyTimeoutMs);
 
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutBuffer += chunk.toString("utf8");
-        let nl = stdoutBuffer.indexOf("\n");
-        while (nl >= 0) {
-          const line = stdoutBuffer.slice(0, nl);
-          stdoutBuffer = stdoutBuffer.slice(nl + 1);
-          processLine(line);
-          nl = stdoutBuffer.indexOf("\n");
-        }
-      });
-
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderrText += chunk.toString("utf8");
-      });
-
-      child.on("error", (cause) => {
+      const handleProcessError = (
+        cause: Error,
+        isChildProcessError: boolean,
+      ): void => {
         const wasReady = readySettled;
         settleReady(
           err({
@@ -173,7 +175,47 @@ export function createMacosCaptureProcessRunner(
             timestampMs: Date.now(),
           });
         }
-        notifyExit();
+        if (isChildProcessError) {
+          notifyExit();
+        } else if (!exited) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            void 0;
+          }
+        }
+      };
+
+      child.stdin.on("error", (cause) => {
+        if (isExpectedStdinCloseError(cause) || stopping || killedAbruptly) {
+          return;
+        }
+        handleProcessError(cause, false);
+      });
+      child.stdout.on("error", (cause) => {
+        handleProcessError(cause, false);
+      });
+      child.stderr.on("error", (cause) => {
+        handleProcessError(cause, false);
+      });
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutBuffer += chunk.toString("utf8");
+        let nl = stdoutBuffer.indexOf("\n");
+        while (nl >= 0) {
+          const line = stdoutBuffer.slice(0, nl);
+          stdoutBuffer = stdoutBuffer.slice(nl + 1);
+          processLine(line);
+          nl = stdoutBuffer.indexOf("\n");
+        }
+      });
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrText += chunk.toString("utf8");
+      });
+
+      child.on("error", (cause) => {
+        handleProcessError(cause, true);
       });
 
       child.on("close", (code, signal) => {
@@ -236,13 +278,18 @@ export function createMacosCaptureProcessRunner(
         > {
           stopping = true;
           if (!exited) {
-            try {
-              child.stdin.write("stop\n");
-              child.stdin.end();
-            } catch {
-              child.kill("SIGTERM");
+            if (!child.stdin.destroyed && child.stdin.writable) {
+              try {
+                child.stdin.end("stop\n");
+              } catch {
+                void 0;
+              }
             }
-            child.kill("SIGTERM");
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              void 0;
+            }
             await new Promise<void>((resolve) => {
               if (exited) {
                 resolve();
@@ -307,10 +354,32 @@ export function createMacosCaptureProcessRunner(
           let stderr = "";
           let settled = false;
 
+          const failRecover = (cause: Error): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              void 0;
+            }
+            resolve(
+              err({
+                kind: "helper-error",
+                code: "spawn_failed",
+                message: cause.message,
+              }),
+            );
+          };
+
           const timer = setTimeout(() => {
             if (settled) return;
             settled = true;
-            child.kill("SIGKILL");
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              void 0;
+            }
             resolve(
               err({
                 kind: "helper-error",
@@ -320,24 +389,15 @@ export function createMacosCaptureProcessRunner(
             );
           }, recoverTimeoutMs);
 
+          child.stdout.on("error", failRecover);
+          child.stderr.on("error", failRecover);
           child.stdout.on("data", (chunk: Buffer) => {
             stdout += chunk.toString("utf8");
           });
           child.stderr.on("data", (chunk: Buffer) => {
             stderr += chunk.toString("utf8");
           });
-          child.on("error", (cause) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            resolve(
-              err({
-                kind: "helper-error",
-                code: "spawn_failed",
-                message: cause.message,
-              }),
-            );
-          });
+          child.on("error", failRecover);
           child.on("close", (code) => {
             if (settled) return;
             settled = true;

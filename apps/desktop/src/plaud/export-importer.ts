@@ -203,13 +203,31 @@ export function createFfmpegAudioTranscoder(
       let stderr = "";
       let settled = false;
 
+      const failTranscode = (cause: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          void 0;
+        }
+        resolve(err(cause.message));
+      };
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        child.kill("SIGKILL");
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          void 0;
+        }
         resolve(err(`ffmpeg timed out after ${timeoutMs} ms`));
       }, timeoutMs);
 
+      child.stdout.on("error", failTranscode);
+      child.stderr.on("error", failTranscode);
       child.stdout.on("data", (chunk: Buffer) => {
         chunks.push(
           new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
@@ -218,12 +236,7 @@ export function createFfmpegAudioTranscoder(
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
       });
-      child.on("error", (cause) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(err(cause.message));
-      });
+      child.on("error", failTranscode);
       child.on("close", (code) => {
         if (settled) return;
         settled = true;

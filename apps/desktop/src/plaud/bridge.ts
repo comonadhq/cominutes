@@ -70,6 +70,20 @@ export function createUnconfiguredPlaudProcessRunner(
   };
 }
 
+function readErrorCode(cause: unknown): string | undefined {
+  if (typeof cause !== "object" || cause === null || !("code" in cause)) {
+    return undefined;
+  }
+  return typeof cause.code === "string" ? cause.code : undefined;
+}
+
+function isExpectedStdinCloseError(cause: unknown): boolean {
+  const code = readErrorCode(cause);
+  return (
+    code === "EPIPE" || code === "ERR_STREAM_DESTROYED" || code === "ECONNRESET"
+  );
+}
+
 export function createPlaudCliProcessRunner(
   binaryPath: string,
 ): PlaudProcessRunner {
@@ -93,23 +107,20 @@ export function createPlaudCliProcessRunner(
           let stderr = "";
           let settled = false;
 
-          const timer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            child.kill("SIGKILL");
-            resolve(err({ kind: "cli-timeout", timeoutMs: request.timeoutMs }));
-          }, request.timeoutMs);
-
-          child.stdout?.on("data", (chunk: Buffer) => {
-            stdout += chunk.toString("utf8");
-          });
-          child.stderr?.on("data", (chunk: Buffer) => {
-            stderr += chunk.toString("utf8");
-          });
-          child.on("error", (cause) => {
+          const failProcess = (cause: Error): void => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            try {
+              child.stdin?.destroy();
+            } catch {
+              void 0;
+            }
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              void 0;
+            }
             resolve(
               err({
                 kind: "cli-failed",
@@ -117,7 +128,39 @@ export function createPlaudCliProcessRunner(
                 message: sanitizeSensitiveText(cause.message, secrets),
               }),
             );
+          };
+
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              child.stdin?.destroy();
+            } catch {
+              void 0;
+            }
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              void 0;
+            }
+            resolve(err({ kind: "cli-timeout", timeoutMs: request.timeoutMs }));
+          }, request.timeoutMs);
+
+          child.stdin?.on("error", (cause) => {
+            if (isExpectedStdinCloseError(cause)) {
+              return;
+            }
+            failProcess(cause);
           });
+          child.stdout?.on("error", failProcess);
+          child.stderr?.on("error", failProcess);
+          child.stdout?.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+          });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+          });
+          child.on("error", failProcess);
           child.on("close", (code) => {
             if (settled) return;
             settled = true;
@@ -131,13 +174,24 @@ export function createPlaudCliProcessRunner(
             );
           });
 
-          if (request.stdin !== undefined && child.stdin !== null) {
-            child.stdin.write(
-              request.stdin.endsWith("\n")
-                ? request.stdin
-                : `${request.stdin}\n`,
-            );
-            child.stdin.end();
+          if (
+            request.stdin !== undefined &&
+            child.stdin !== null &&
+            !child.stdin.destroyed &&
+            child.stdin.writable
+          ) {
+            const payload = request.stdin.endsWith("\n")
+              ? request.stdin
+              : `${request.stdin}\n`;
+            try {
+              child.stdin.end(payload);
+            } catch (cause) {
+              if (!isExpectedStdinCloseError(cause)) {
+                failProcess(
+                  cause instanceof Error ? cause : new Error(String(cause)),
+                );
+              }
+            }
           }
         },
       );
@@ -253,13 +307,47 @@ export function createFfmpegPcmDecoder(
       let stderr = "";
       let settled = false;
 
+      const failDecode = (cause: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          child.stdin.destroy();
+        } catch {
+          void 0;
+        }
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          void 0;
+        }
+        resolve(err(cause.message));
+      };
+
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        child.kill("SIGKILL");
+        try {
+          child.stdin.destroy();
+        } catch {
+          void 0;
+        }
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          void 0;
+        }
         resolve(err(`ffmpeg PCM decode timed out after ${timeoutMs} ms`));
       }, timeoutMs);
 
+      child.stdin.on("error", (cause) => {
+        if (isExpectedStdinCloseError(cause)) {
+          return;
+        }
+        failDecode(cause);
+      });
+      child.stdout.on("error", failDecode);
+      child.stderr.on("error", failDecode);
       child.stdout.on("data", (chunk: Buffer) => {
         accumulator.pushChunk(
           new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
@@ -268,12 +356,7 @@ export function createFfmpegPcmDecoder(
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString("utf8");
       });
-      child.on("error", (cause) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(err(cause.message));
-      });
+      child.on("error", failDecode);
       child.on("close", (code) => {
         if (settled) return;
         settled = true;
@@ -290,8 +373,17 @@ export function createFfmpegPcmDecoder(
         resolve(ok(peaks));
       });
 
-      child.stdin.on("error", () => undefined);
-      child.stdin.end(Buffer.from(oggBytes));
+      if (!child.stdin.destroyed && child.stdin.writable) {
+        try {
+          child.stdin.end(Buffer.from(oggBytes));
+        } catch (cause) {
+          if (!isExpectedStdinCloseError(cause)) {
+            failDecode(
+              cause instanceof Error ? cause : new Error(String(cause)),
+            );
+          }
+        }
+      }
     });
   };
 }
