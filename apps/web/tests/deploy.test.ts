@@ -11,10 +11,10 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
     return result.stdout.toString().trim();
   }
-  function commit(path: string) {
+  function commit(path: string, contents = "sample") {
     const file = join(cwd, path);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, "sample");
+    writeFileSync(file, contents);
     git("add", path);
     git(
       "-c",
@@ -67,6 +67,19 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
     expect(ignored(api)).toBe(1);
     commit("formal/LocalOnlyBarrier.tla");
     expect(ignored(theme)).toBe(1);
+    const catalog = (react: string, electron: string) =>
+      JSON.stringify({ workspaces: { catalog: { react, electron } } });
+    commit(
+      "apps/web/package.json",
+      JSON.stringify({ dependencies: { react: "catalog:" } }),
+    );
+    commit("packages/ui/package.json", "{}");
+    commit("packages/contracts/package.json", "{}");
+    const initial = commit("package.json", catalog("19.2.2", "45.8.2"));
+    const desktop = commit("package.json", catalog("19.2.2", "45.8.3"));
+    expect(ignored(initial)).toBe(0);
+    commit("package.json", catalog("19.2.3", "45.8.3"));
+    expect(ignored(desktop)).toBe(1);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

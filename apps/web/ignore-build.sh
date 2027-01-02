@@ -13,6 +13,7 @@ else
   base=HEAD^
 fi
 
+script_dir=$(cd "$(dirname "$0")" && pwd) || exit 1
 cd "$(git rev-parse --show-toplevel)" || exit 1
 git diff --quiet "$base" HEAD -- \
   apps/web ':(exclude)apps/web/tests' api/waitlist.ts api/tsconfig.json vercel.json \
@@ -21,3 +22,7 @@ git diff --quiet "$base" HEAD -- \
   assets/brand/favicon.svg \
   formal/HubHandover.tla formal/WorkerFencing.tla formal/LocalOnlyBarrier.tla \
   || exit 1
+
+if ! git diff --quiet "$base" HEAD -- package.json; then
+  node "$script_dir/ignore-catalog.mjs" "$base" || exit 1
+fi
