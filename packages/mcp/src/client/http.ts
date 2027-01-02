@@ -226,12 +226,8 @@ export function createHttpExternalMcpClient(
       }
 
       if (response.status === 401) {
-        if (
-          attempt === 0 &&
-          config.oauth !== undefined &&
-          options.oauthClient !== undefined
-        ) {
-          const refreshed = await options.oauthClient.refreshAccessToken({
+        if (attempt === 0 && config.oauth !== undefined) {
+          const refreshed = await oauthClient.refreshAccessToken({
             serverId: config.serverId,
             clientId: config.oauth.clientId,
             tokenEndpoint: config.oauth.tokenEndpoint,

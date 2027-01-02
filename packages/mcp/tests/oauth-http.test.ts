@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ok } from "@cominutes/core";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   createAuthorizationRequest,
+  createExternalMcpRegistry,
   createHttpExternalMcpClient,
   createInMemoryCredentialStore,
   createOAuth21Client,
@@ -13,6 +15,8 @@ import {
   generatePkcePair,
   parseWwwAuthenticateResourceMetadata,
   validateExternalMcpUrl,
+  type HttpExternalMcpServerConfig,
+  type OAuthFetchFn,
 } from "../src/index";
 
 function toBase64Url(buf: Uint8Array): string {
@@ -98,6 +102,66 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
       error: { kind: "oauth-resource-mismatch" },
     });
   });
+
+  test.each(["direct", "registry"])(
+    "the %s HTTP client refreshes an unexpired token once after a 401",
+    async (mode) => {
+      const credentialStore = createInMemoryCredentialStore();
+      await credentialStore.setToken(oauthInput.serverId, {
+        accessToken: "cached",
+        tokenType: "Bearer",
+        refreshToken: "fixture-refresh",
+        expiresAtMs: Date.now() + 3_600_000,
+        resource: oauthInput.resource,
+      });
+      const config: HttpExternalMcpServerConfig = {
+        serverId: oauthInput.serverId,
+        displayName: "Calendar",
+        transport: "http",
+        endpointUrl: oauthInput.resource,
+        oauth: oauthInput,
+      };
+      const grants: Array<string | null> = [];
+      const attempts: Array<string | undefined> = [];
+      const response = (status: number, payload?: unknown) =>
+        ok({ status, headers: {}, bodyText: JSON.stringify(payload) ?? "" });
+      const fetchFn: OAuthFetchFn = async ({ url, headers, body }) => {
+        if (url === oauthInput.tokenEndpoint) {
+          const form = new URLSearchParams(body);
+          grants.push(form.get("grant_type"));
+          expect(form.get("refresh_token")).toBe("fixture-refresh");
+          return response(200, { access_token: "fresh", token_type: "Bearer" });
+        }
+        const rpc: unknown = JSON.parse(body ?? "");
+        if (!isRecord(rpc)) throw new Error("Expected an MCP request");
+        if (rpc["method"] === "notifications/initialized") return response(202);
+        const envelope = { jsonrpc: "2.0", id: rpc["id"] };
+        if (rpc["method"] === "tools/list") {
+          return response(200, { ...envelope, result: { tools: [] } });
+        }
+        attempts.push(headers["authorization"]);
+        if (headers["authorization"] !== "Bearer fresh") return response(401);
+        return response(200, {
+          ...envelope,
+          result: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            serverInfo: { name: "Calendar", version: "1" },
+          },
+        });
+      };
+      const options = { credentialStore, fetchFn };
+      const registry = createExternalMcpRegistry(options);
+      registry.registerServer(config);
+      const connection =
+        mode === "registry"
+          ? await registry.connect(config.serverId)
+          : await createHttpExternalMcpClient(config, options).connect();
+      expect(grants).toEqual(["refresh_token"]);
+      expect(attempts).toEqual(["Bearer cached", "Bearer fresh"]);
+      expect(connection.ok).toBe(true);
+    },
+  );
 
   async function exchangeWithLifetime(expiresIn: number) {
     const request = createAuthorizationRequest({
