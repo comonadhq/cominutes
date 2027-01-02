@@ -4,13 +4,19 @@ import {
   IPC_CHANNELS,
   registerDesktopIpcHandlers,
   type IpcMainLike,
+  type PlaudPickExportSourceOutcome,
 } from "./ipc";
+import {
+  MEDIA_PROTOCOL_SCHEME,
+  handleMediaProtocolRequest,
+} from "./media-protocol";
 import {
   bindStartupRecoveryTelemetry,
   createDesktopServices,
   type DesktopRuntimeServices,
   type StartupRecoveryWebContentsLike,
 } from "./runtime-services";
+import { MINI_RECORDER_SHORTCUT, type TrayController } from "./tray";
 
 export interface BeforeQuitEventLike {
   preventDefault(): void;
@@ -33,9 +39,27 @@ export interface DesktopWindowLike {
   isMinimized(): boolean;
   restore(): void;
   focus(): void;
-  loadFile(filePath: string): Promise<void>;
+  show?(): void;
+  hide?(): void;
+  isVisible?(): boolean;
+  loadFile(
+    filePath: string,
+    options?: { readonly query?: Record<string, string> },
+  ): Promise<void>;
   loadURL(url: string): Promise<void>;
   readonly webContents: StartupRecoveryWebContentsLike;
+}
+
+export interface DesktopProtocolLike {
+  handle(
+    scheme: string,
+    handler: (request: Request) => Promise<Response> | Response,
+  ): void;
+}
+
+export interface DesktopGlobalShortcutLike {
+  register(accelerator: string, callback: () => void): boolean;
+  unregisterAll(): void;
 }
 
 export type DesktopBootDeps = {
@@ -45,6 +69,15 @@ export type DesktopBootDeps = {
   readonly resourcesPath: string;
   readonly rendererHtmlPath: string;
   readonly createMainWindow: () => DesktopWindowLike;
+  readonly createMiniRecorderWindow?: () => DesktopWindowLike;
+  readonly protocol?: DesktopProtocolLike;
+  readonly createTrayController?: (options: {
+    readonly onToggleMiniRecorder: () => void;
+  }) => TrayController | undefined;
+  readonly globalShortcut?: DesktopGlobalShortcutLike;
+  readonly pickPlaudExportSource?: (
+    mainWindow: DesktopWindowLike,
+  ) => Promise<PlaudPickExportSourceOutcome>;
   readonly createServices?: typeof createDesktopServices;
   readonly registerIpcHandlers?: typeof registerDesktopIpcHandlers;
   readonly rendererHtmlExists?: (filePath: string) => boolean;
@@ -59,6 +92,7 @@ export type DesktopBootResult =
   | {
       readonly status: "started";
       readonly window: DesktopWindowLike;
+      readonly miniWindow?: DesktopWindowLike;
       readonly services: DesktopRuntimeServices;
     };
 
@@ -77,6 +111,7 @@ export async function bootDesktopApp(
     if (win.isMinimized()) {
       win.restore();
     }
+    win.show?.();
     win.focus();
   };
 
@@ -95,24 +130,107 @@ export async function bootDesktopApp(
     pendingFocus = false;
     focusMainWindow(window);
   }
+  const miniWindow = deps.createMiniRecorderWindow?.();
+  let trayController: TrayController | undefined;
+
+  const showWorkspace = (): void => {
+    if (
+      miniWindow !== undefined &&
+      !miniWindow.isDestroyed() &&
+      miniWindow.isVisible?.() === true
+    ) {
+      miniWindow.hide?.();
+    }
+    focusMainWindow(window);
+  };
+
+  const toggleMiniRecorder = (): void => {
+    if (miniWindow === undefined || miniWindow.isDestroyed()) return;
+    if (miniWindow.isVisible?.() === true) {
+      miniWindow.hide?.();
+    } else {
+      miniWindow.show?.();
+      miniWindow.focus();
+    }
+  };
 
   const createServicesFn = deps.createServices ?? createDesktopServices;
   const registerIpcFn = deps.registerIpcHandlers ?? registerDesktopIpcHandlers;
   const rendererHtmlExistsFn = deps.rendererHtmlExists ?? existsSync;
   const logError =
     deps.onError ?? ((message: string) => console.error(message));
+  const pickPlaudExportSource = deps.pickPlaudExportSource;
 
   const services = await createServicesFn({
     userDataDir: deps.app.getPath("userData"),
     safeStorage: deps.safeStorage,
     resourcesPath: deps.resourcesPath,
+    ...(pickPlaudExportSource !== undefined
+      ? {
+          pickPlaudExportSource: () => pickPlaudExportSource(window),
+        }
+      : {}),
+    openWorkspaceWindow: showWorkspace,
     onTelemetry(event) {
+      trayController?.handleTelemetry(event);
       if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
         window.webContents.send(IPC_CHANNELS.captureTelemetry, event);
       }
+      if (
+        miniWindow !== undefined &&
+        !miniWindow.isDestroyed() &&
+        !miniWindow.webContents.isDestroyed()
+      ) {
+        miniWindow.webContents.send(IPC_CHANNELS.captureTelemetry, event);
+      }
     },
   });
+
+  if (deps.protocol !== undefined) {
+    deps.protocol.handle(MEDIA_PROTOCOL_SCHEME, async (req) => {
+      const res = await handleMediaProtocolRequest(
+        { url: req.url, rangeHeader: req.headers.get("range") },
+        services.blobStore,
+      );
+      const copy = new Uint8Array(res.body.byteLength);
+      copy.set(res.body);
+      return new Response(copy, {
+        status: res.status,
+        headers: res.headers,
+      });
+    });
+  }
+
   registerIpcFn(deps.ipcMain, services);
+
+  if (deps.createTrayController !== undefined) {
+    trayController = deps.createTrayController({
+      onToggleMiniRecorder: toggleMiniRecorder,
+    });
+  }
+
+  if (deps.globalShortcut !== undefined) {
+    try {
+      deps.globalShortcut.register(MINI_RECORDER_SHORTCUT, toggleMiniRecorder);
+    } catch {
+      void 0;
+    }
+  }
+
+  let chromeDisposed = false;
+  const disposeShellChrome = (): void => {
+    if (chromeDisposed) return;
+    chromeDisposed = true;
+    trayController?.dispose();
+    if (deps.globalShortcut !== undefined) {
+      try {
+        deps.globalShortcut.unregisterAll();
+      } catch {
+        void 0;
+      }
+    }
+  };
+
   let shutdownState: QuitShutdownState = "idle";
   deps.app.on("before-quit", (event) => {
     switch (shutdownState) {
@@ -124,6 +242,7 @@ export async function bootDesktopApp(
       case "idle": {
         if (!services.capture.hasActiveOrPendingCapture()) {
           shutdownState = "done";
+          disposeShellChrome();
           void services.capture.shutdownForQuit();
           services.close();
           return;
@@ -138,6 +257,7 @@ export async function bootDesktopApp(
               `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
             );
           } finally {
+            disposeShellChrome();
             try {
               services.close();
             } catch (cause) {
@@ -175,11 +295,21 @@ export async function bootDesktopApp(
 
   if (rendererHtmlExistsFn(deps.rendererHtmlPath)) {
     await window.loadFile(deps.rendererHtmlPath);
+    if (miniWindow !== undefined) {
+      await miniWindow.loadFile(deps.rendererHtmlPath, {
+        query: { view: "menubar" },
+      });
+    }
   } else {
     await window.loadURL(
       "data:text/html,<title>CoMinutes</title><p>CoMinutes desktop shell</p>",
     );
   }
 
-  return { status: "started", window, services };
+  return {
+    status: "started",
+    window,
+    ...(miniWindow !== undefined ? { miniWindow } : {}),
+    services,
+  };
 }

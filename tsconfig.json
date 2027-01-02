@@ -2,6 +2,7 @@
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
     "types": ["bun", "node"],
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx"
   },
   "include": [
@@ -11,7 +12,10 @@
     "packages/*/src/**/*.tsx",
     "packages/*/tests/**/*.ts",
     "apps/desktop/src/**/*.ts",
+    "apps/desktop/src/**/*.tsx",
     "apps/desktop/tests/**/*.ts",
+    "apps/desktop/tests/**/*.tsx",
+    "apps/desktop/vite.config.ts",
     "apps/mobile/**/*.ts",
     "apps/mobile/**/*.tsx"
   ]

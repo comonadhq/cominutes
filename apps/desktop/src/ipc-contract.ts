@@ -1,4 +1,23 @@
-import type { Result } from "@cominutes/core";
+import {
+  parseSearchQuery,
+  parseWireRecordingPolicy,
+  type WireRecordingPolicy,
+  type WireSearchQuery,
+} from "@cominutes/contracts";
+import {
+  parseBlobId,
+  type BlobId,
+  type MinutesArtefact,
+  type RecordingPolicy,
+  type RecordingRecord,
+  type RecordingSource,
+  type Result,
+  type TrackRole,
+  type TranscriptSearchHit,
+  type TranscriptSegmentRecord,
+  type WaveformPeaks,
+  type WordTiming,
+} from "@cominutes/core";
 import type {
   CaptureBackendMode,
   CaptureLifecycleState,
@@ -13,6 +32,14 @@ import type {
   CredentialStoreError,
   CredentialSummary,
 } from "./credentials/store";
+import {
+  parseDesktopProviderRoutingInput,
+  type DesktopProviderRouting,
+  type DesktopProviderRoutingInput,
+  type DesktopScratchpad,
+  type PersistedPlaudSummary,
+} from "./db/desktop-store";
+import { isAudioProviderId, isTextProviderId } from "./shared-constants";
 import type {
   PlaudExportError,
   PlaudExportImportOptions,
@@ -29,6 +56,13 @@ import type {
   PlaudSyncAllOutcome,
   PlaudSyncRecordingOutcome,
 } from "./plaud/types";
+import type {
+  DesktopProviderInfo,
+  DesktopQueueStatus,
+  DesktopWorkerEngineError,
+  GenerateMinutesOutcome,
+  GenerateMinutesRequest,
+} from "./worker-engine";
 
 function ok<A>(value: A): Result<A, never> {
   return { ok: true, value };
@@ -45,6 +79,20 @@ export const IPC_CHANNELS = {
   captureStop: "cominutes:capture:stop",
   captureRecover: "cominutes:capture:recover",
   captureTelemetry: "cominutes:capture:telemetry",
+  recordingsList: "cominutes:recordings:list",
+  recordingsGet: "cominutes:recordings:get",
+  recordingsSearch: "cominutes:recordings:search",
+  recordingsUpdateTitle: "cominutes:recordings:update-title",
+  recordingsSaveScratchpad: "cominutes:recordings:save-scratchpad",
+  recordingsSetPolicy: "cominutes:recordings:set-policy",
+  recordingsDelete: "cominutes:recordings:delete",
+  recordingsRenameSpeaker: "cominutes:recordings:rename-speaker",
+  recordingsReadAudioBlob: "cominutes:recordings:read-audio-blob",
+  providersList: "cominutes:providers:list",
+  providersGetRouting: "cominutes:providers:get-routing",
+  providersSetRouting: "cominutes:providers:set-routing",
+  minutesGenerate: "cominutes:minutes:generate",
+  queueStatus: "cominutes:queue:status",
   plaudScan: "cominutes:plaud:scan",
   plaudProbe: "cominutes:plaud:probe",
   plaudBootstrapKeys: "cominutes:plaud:bootstrap-keys",
@@ -56,9 +104,11 @@ export const IPC_CHANNELS = {
   plaudDelete: "cominutes:plaud:delete",
   plaudImportFile: "cominutes:plaud:import-file",
   plaudImportExport: "cominutes:plaud:import-export",
+  plaudPickExportSource: "cominutes:plaud:pick-export-source",
   credentialsListStatuses: "cominutes:credentials:list-statuses",
   credentialsSet: "cominutes:credentials:set",
   credentialsClear: "cominutes:credentials:clear",
+  windowOpenWorkspace: "cominutes:window:open-workspace",
 } as const;
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
@@ -69,12 +119,113 @@ export type IpcValidationError = {
   readonly message: string;
 };
 
+export type DesktopWorkspaceError =
+  | { readonly kind: "not-found"; readonly entity: string; readonly id: string }
+  | { readonly kind: "delete-not-confirmed"; readonly message: string }
+  | { readonly kind: "quarantined-blob"; readonly blobId: BlobId }
+  | { readonly kind: "invalid-range"; readonly message: string }
+  | { readonly kind: "unavailable"; readonly message: string }
+  | { readonly kind: "storage-error"; readonly message: string };
+
+export type DesktopRecordingTrackDetail = {
+  readonly trackRole: TrackRole;
+  readonly blobId: BlobId;
+  readonly mediaUrl: string;
+  readonly waveformPeaks: WaveformPeaks | undefined;
+};
+
+export type DesktopTranscriptSegment = TranscriptSegmentRecord & {
+  readonly words?: readonly WordTiming[];
+};
+
+export type DesktopRecordingDetail = {
+  readonly recordingId: string;
+  readonly title: string;
+  readonly source: RecordingSource;
+  readonly policy: RecordingPolicy;
+  readonly policyVersion: number;
+  readonly durationMs: number;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly tracks: readonly DesktopRecordingTrackDetail[];
+  readonly segments: readonly DesktopTranscriptSegment[];
+  readonly scratchpad: DesktopScratchpad | undefined;
+  readonly minutesRevisions: readonly MinutesArtefact[];
+  readonly plaudSummaries: readonly PersistedPlaudSummary[];
+};
+
+export type DesktopSearchOutcome = {
+  readonly query: WireSearchQuery;
+  readonly hits: readonly TranscriptSearchHit[];
+  readonly elapsedMs: number;
+};
+
+export type DesktopAudioBlobSlice = {
+  readonly blobId: BlobId;
+  readonly mimeType: "audio/ogg";
+  readonly totalBytes: number;
+  readonly startByte: number;
+  readonly endByte: number;
+  readonly bytes: Uint8Array;
+};
+
+export type PlaudPickExportSourceOutcome = {
+  readonly canceled: boolean;
+  readonly sourcePath: string | undefined;
+};
+
 export type StartCaptureIpcPayload = {
   readonly sessionId: string;
   readonly title: string;
   readonly mode?: CaptureBackendMode;
   readonly flushIntervalMs?: number;
 };
+
+export type RecordingIdIpcPayload = {
+  readonly recordingId: string;
+};
+
+export type SearchRecordingsIpcPayload = {
+  readonly text: string;
+  readonly limit?: number;
+};
+
+export type UpdateRecordingTitleIpcPayload = {
+  readonly recordingId: string;
+  readonly title: string;
+};
+
+export type SaveScratchpadIpcPayload = {
+  readonly recordingId: string;
+  readonly markdownText: string;
+};
+
+export type SetRecordingPolicyIpcPayload = {
+  readonly recordingId: string;
+  readonly policy: WireRecordingPolicy;
+};
+
+export type DeleteRecordingIpcPayload = {
+  readonly recordingId: string;
+  readonly confirmed: boolean;
+};
+
+export type RenameSpeakerIpcPayload = {
+  readonly recordingId: string;
+  readonly segmentId?: string;
+  readonly previousSpeakerLabel?: string;
+  readonly newSpeakerLabel: string;
+};
+
+export type ReadAudioBlobIpcPayload = {
+  readonly blobId: BlobId;
+  readonly startByte?: number;
+  readonly endByte?: number;
+};
+
+export type SetProviderRoutingIpcPayload = DesktopProviderRoutingInput;
+
+export type GenerateMinutesIpcPayload = GenerateMinutesRequest;
 
 export type PlaudBootstrapIpcPayload = {
   readonly deviceId: string;
@@ -147,6 +298,110 @@ export type DesktopIpcChannelMap = {
   readonly [IPC_CHANNELS.captureRecover]: {
     readonly request: undefined;
     readonly response: Result<CaptureRecoverySummary, CaptureSupervisorError>;
+  };
+  readonly [IPC_CHANNELS.recordingsList]: {
+    readonly request: undefined;
+    readonly response: Result<
+      readonly RecordingRecord[],
+      DesktopWorkspaceError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsGet]: {
+    readonly request: RecordingIdIpcPayload;
+    readonly response: Result<
+      DesktopRecordingDetail,
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsSearch]: {
+    readonly request: SearchRecordingsIpcPayload;
+    readonly response: Result<
+      DesktopSearchOutcome,
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsUpdateTitle]: {
+    readonly request: UpdateRecordingTitleIpcPayload;
+    readonly response: Result<
+      {
+        readonly recordingId: string;
+        readonly title: string;
+        readonly updatedAtMs: number;
+      },
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsSaveScratchpad]: {
+    readonly request: SaveScratchpadIpcPayload;
+    readonly response: Result<
+      DesktopScratchpad,
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsSetPolicy]: {
+    readonly request: SetRecordingPolicyIpcPayload;
+    readonly response: Result<
+      {
+        readonly recordingId: string;
+        readonly policy: RecordingPolicy;
+        readonly policyVersion: number;
+        readonly updatedAtMs: number;
+      },
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsDelete]: {
+    readonly request: DeleteRecordingIpcPayload;
+    readonly response: Result<
+      { readonly recordingId: string; readonly deleted: true },
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsRenameSpeaker]: {
+    readonly request: RenameSpeakerIpcPayload;
+    readonly response: Result<
+      { readonly recordingId: string; readonly updatedSegments: number },
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.recordingsReadAudioBlob]: {
+    readonly request: ReadAudioBlobIpcPayload;
+    readonly response: Result<
+      DesktopAudioBlobSlice,
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.providersList]: {
+    readonly request: undefined;
+    readonly response: Result<
+      readonly DesktopProviderInfo[],
+      DesktopWorkerEngineError | DesktopWorkspaceError
+    >;
+  };
+  readonly [IPC_CHANNELS.providersGetRouting]: {
+    readonly request: undefined;
+    readonly response: Result<DesktopProviderRouting, DesktopWorkspaceError>;
+  };
+  readonly [IPC_CHANNELS.providersSetRouting]: {
+    readonly request: SetProviderRoutingIpcPayload;
+    readonly response: Result<
+      DesktopProviderRouting,
+      DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.minutesGenerate]: {
+    readonly request: GenerateMinutesIpcPayload;
+    readonly response: Result<
+      GenerateMinutesOutcome,
+      DesktopWorkerEngineError | DesktopWorkspaceError | IpcValidationError
+    >;
+  };
+  readonly [IPC_CHANNELS.queueStatus]: {
+    readonly request: undefined;
+    readonly response: Result<
+      DesktopQueueStatus,
+      DesktopWorkerEngineError | DesktopWorkspaceError
+    >;
   };
   readonly [IPC_CHANNELS.plaudScan]: {
     readonly request: undefined;
@@ -223,6 +478,13 @@ export type DesktopIpcChannelMap = {
       PlaudExportError | IpcValidationError
     >;
   };
+  readonly [IPC_CHANNELS.plaudPickExportSource]: {
+    readonly request: undefined;
+    readonly response: Result<
+      PlaudPickExportSourceOutcome,
+      DesktopWorkspaceError
+    >;
+  };
   readonly [IPC_CHANNELS.credentialsListStatuses]: {
     readonly request: undefined;
     readonly response: Result<
@@ -243,6 +505,10 @@ export type DesktopIpcChannelMap = {
       CredentialSummary,
       CredentialStoreError | IpcValidationError
     >;
+  };
+  readonly [IPC_CHANNELS.windowOpenWorkspace]: {
+    readonly request: undefined;
+    readonly response: Result<{ readonly opened: true }, DesktopWorkspaceError>;
   };
 };
 
@@ -359,6 +625,360 @@ export function parseStartCapturePayload(
     title,
     ...(modeRes.value !== undefined ? { mode: modeRes.value } : {}),
     ...(flushIntervalMs !== undefined ? { flushIntervalMs } : {}),
+  });
+}
+
+export function parseRecordingIdPayload(
+  input: unknown,
+): Result<RecordingIdIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Recording payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  return ok({ recordingId });
+}
+
+export function parseSearchRecordingsPayload(
+  input: unknown,
+): Result<WireSearchQuery, IpcValidationError> {
+  const parsed = parseSearchQuery(input);
+  if (!parsed.ok) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: parsed.error.field,
+      message: parsed.error.message,
+    });
+  }
+  return ok(parsed.value);
+}
+
+export function parseUpdateRecordingTitlePayload(
+  input: unknown,
+): Result<UpdateRecordingTitleIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Update title payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  const title = input["title"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  if (typeof title !== "string" || title.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "title",
+      message: "title must be a non-empty string",
+    });
+  }
+  return ok({ recordingId, title: title.trim() });
+}
+
+export function parseSaveScratchpadPayload(
+  input: unknown,
+): Result<SaveScratchpadIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Scratchpad payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  const markdownText = input["markdownText"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  if (typeof markdownText !== "string") {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "markdownText",
+      message: "markdownText must be a string",
+    });
+  }
+  return ok({ recordingId, markdownText });
+}
+
+export function parseSetRecordingPolicyPayload(
+  input: unknown,
+): Result<SetRecordingPolicyIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Set policy payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  const policyRes = parseWireRecordingPolicy(input["policy"]);
+  if (!policyRes.ok) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: policyRes.error.field,
+      message: policyRes.error.message,
+    });
+  }
+  return ok({ recordingId, policy: policyRes.value });
+}
+
+export function parseDeleteRecordingPayload(
+  input: unknown,
+): Result<DeleteRecordingIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Delete recording payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  const confirmed = input["confirmed"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  if (typeof confirmed !== "boolean") {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "confirmed",
+      message: "confirmed must be a boolean",
+    });
+  }
+  return ok({ recordingId, confirmed });
+}
+
+export function parseRenameSpeakerPayload(
+  input: unknown,
+): Result<RenameSpeakerIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Rename speaker payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  const newSpeakerLabel = input["newSpeakerLabel"];
+  const segmentId = input["segmentId"];
+  const previousSpeakerLabel = input["previousSpeakerLabel"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  if (
+    typeof newSpeakerLabel !== "string" ||
+    newSpeakerLabel.trim().length === 0
+  ) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "newSpeakerLabel",
+      message: "newSpeakerLabel must be a non-empty string",
+    });
+  }
+  if (
+    segmentId !== undefined &&
+    (typeof segmentId !== "string" || segmentId.trim().length === 0)
+  ) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "segmentId",
+      message: "segmentId must be a non-empty string when provided",
+    });
+  }
+  if (
+    previousSpeakerLabel !== undefined &&
+    (typeof previousSpeakerLabel !== "string" ||
+      previousSpeakerLabel.trim().length === 0)
+  ) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "previousSpeakerLabel",
+      message: "previousSpeakerLabel must be a non-empty string when provided",
+    });
+  }
+  return ok({
+    recordingId,
+    newSpeakerLabel: newSpeakerLabel.trim(),
+    ...(segmentId !== undefined ? { segmentId } : {}),
+    ...(previousSpeakerLabel !== undefined ? { previousSpeakerLabel } : {}),
+  });
+}
+
+export function parseReadAudioBlobPayload(
+  input: unknown,
+): Result<ReadAudioBlobIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Read audio blob payload must be an object",
+    });
+  }
+  const blobRes = parseBlobId(input["blobId"]);
+  if (!blobRes.ok) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "blobId",
+      message: "blobId must be a valid 64-character SHA-256 hex digest",
+    });
+  }
+  const startByte = input["startByte"];
+  const endByte = input["endByte"];
+  if (
+    startByte !== undefined &&
+    (typeof startByte !== "number" ||
+      !Number.isSafeInteger(startByte) ||
+      startByte < 0)
+  ) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "startByte",
+      message: "startByte must be a non-negative integer",
+    });
+  }
+  if (
+    endByte !== undefined &&
+    (typeof endByte !== "number" ||
+      !Number.isSafeInteger(endByte) ||
+      endByte < 0)
+  ) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "endByte",
+      message: "endByte must be a non-negative integer",
+    });
+  }
+  if (startByte !== undefined && endByte !== undefined && endByte < startByte) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "endByte",
+      message: "endByte must be greater than or equal to startByte",
+    });
+  }
+  return ok({
+    blobId: blobRes.value,
+    ...(startByte !== undefined ? { startByte } : {}),
+    ...(endByte !== undefined ? { endByte } : {}),
+  });
+}
+
+export function parseSetProviderRoutingPayload(
+  input: unknown,
+): Result<SetProviderRoutingIpcPayload, IpcValidationError> {
+  const parsed = parseDesktopProviderRoutingInput(input);
+  if (!parsed.ok) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: parsed.error.field,
+      message: parsed.error.message,
+    });
+  }
+  return ok(parsed.value);
+}
+
+export function parseGenerateMinutesPayload(
+  input: unknown,
+): Result<GenerateMinutesIpcPayload, IpcValidationError> {
+  if (!isRecord(input)) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "payload",
+      message: "Generate minutes payload must be an object",
+    });
+  }
+  const recordingId = input["recordingId"];
+  if (typeof recordingId !== "string" || recordingId.trim().length === 0) {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "recordingId",
+      message: "recordingId must be a non-empty string",
+    });
+  }
+  const audioProviderId = input["audioProviderId"];
+  const textProviderId = input["textProviderId"];
+  const modelId = input["modelId"];
+  const transcribeFirst = input["transcribeFirst"];
+  if (audioProviderId !== undefined) {
+    if (
+      typeof audioProviderId !== "string" ||
+      audioProviderId.trim().length === 0 ||
+      !isAudioProviderId(audioProviderId)
+    ) {
+      return err({
+        kind: "ipc-invalid-input",
+        field: "audioProviderId",
+        message: "Unsupported or wrong-stage audio transcription provider ID",
+      });
+    }
+  }
+  if (textProviderId !== undefined) {
+    if (
+      typeof textProviderId !== "string" ||
+      textProviderId.trim().length === 0 ||
+      !isTextProviderId(textProviderId)
+    ) {
+      return err({
+        kind: "ipc-invalid-input",
+        field: "textProviderId",
+        message: "Unsupported or wrong-stage text Minutes provider ID",
+      });
+    }
+  }
+  if (modelId !== undefined && typeof modelId !== "string") {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "modelId",
+      message: "modelId must be a string when provided",
+    });
+  }
+  if (transcribeFirst !== undefined && typeof transcribeFirst !== "boolean") {
+    return err({
+      kind: "ipc-invalid-input",
+      field: "transcribeFirst",
+      message: "transcribeFirst must be a boolean when provided",
+    });
+  }
+  return ok({
+    recordingId,
+    ...(audioProviderId !== undefined ? { audioProviderId } : {}),
+    ...(textProviderId !== undefined ? { textProviderId } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(transcribeFirst !== undefined ? { transcribeFirst } : {}),
   });
 }
 
@@ -688,6 +1308,76 @@ export type DesktopPreloadApi = {
       listener: (event: CaptureTelemetryEvent) => void,
     ) => () => void;
   };
+  readonly recordings: {
+    readonly list: () => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsList]["response"]
+    >;
+    readonly get: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsGet]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsGet]["response"]
+    >;
+    readonly search: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsSearch]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsSearch]["response"]
+    >;
+    readonly updateTitle: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsUpdateTitle]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsUpdateTitle]["response"]
+    >;
+    readonly saveScratchpad: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsSaveScratchpad]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsSaveScratchpad]["response"]
+    >;
+    readonly setPolicy: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsSetPolicy]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsSetPolicy]["response"]
+    >;
+    readonly deleteRecording: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsDelete]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsDelete]["response"]
+    >;
+    readonly renameSpeaker: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsRenameSpeaker]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsRenameSpeaker]["response"]
+    >;
+    readonly readAudioBlob: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsReadAudioBlob]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.recordingsReadAudioBlob]["response"]
+    >;
+  };
+  readonly providers: {
+    readonly list: () => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.providersList]["response"]
+    >;
+    readonly getRouting: () => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.providersGetRouting]["response"]
+    >;
+    readonly setRouting: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.providersSetRouting]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.providersSetRouting]["response"]
+    >;
+  };
+  readonly minutes: {
+    readonly generate: (
+      payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.minutesGenerate]["request"],
+    ) => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.minutesGenerate]["response"]
+    >;
+  };
+  readonly queue: {
+    readonly status: () => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.queueStatus]["response"]
+    >;
+  };
   readonly plaud: {
     readonly scan: () => Promise<
       DesktopIpcChannelMap[typeof IPC_CHANNELS.plaudScan]["response"]
@@ -740,6 +1430,9 @@ export type DesktopPreloadApi = {
     ) => Promise<
       DesktopIpcChannelMap[typeof IPC_CHANNELS.plaudImportExport]["response"]
     >;
+    readonly pickExportSource: () => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.plaudPickExportSource]["response"]
+    >;
   };
   readonly credentials: {
     readonly listStatuses: () => Promise<
@@ -754,6 +1447,11 @@ export type DesktopPreloadApi = {
       payload: DesktopIpcChannelMap[typeof IPC_CHANNELS.credentialsClear]["request"],
     ) => Promise<
       DesktopIpcChannelMap[typeof IPC_CHANNELS.credentialsClear]["response"]
+    >;
+  };
+  readonly window: {
+    readonly openWorkspace: () => Promise<
+      DesktopIpcChannelMap[typeof IPC_CHANNELS.windowOpenWorkspace]["response"]
     >;
   };
 };

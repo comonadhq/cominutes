@@ -35,6 +35,35 @@ const desktopApi: DesktopPreloadApi = {
       };
     },
   },
+  recordings: {
+    list: () => invokeTyped(IPC_CHANNELS.recordingsList),
+    get: (payload) => invokeTyped(IPC_CHANNELS.recordingsGet, payload),
+    search: (payload) => invokeTyped(IPC_CHANNELS.recordingsSearch, payload),
+    updateTitle: (payload) =>
+      invokeTyped(IPC_CHANNELS.recordingsUpdateTitle, payload),
+    saveScratchpad: (payload) =>
+      invokeTyped(IPC_CHANNELS.recordingsSaveScratchpad, payload),
+    setPolicy: (payload) =>
+      invokeTyped(IPC_CHANNELS.recordingsSetPolicy, payload),
+    deleteRecording: (payload) =>
+      invokeTyped(IPC_CHANNELS.recordingsDelete, payload),
+    renameSpeaker: (payload) =>
+      invokeTyped(IPC_CHANNELS.recordingsRenameSpeaker, payload),
+    readAudioBlob: (payload) =>
+      invokeTyped(IPC_CHANNELS.recordingsReadAudioBlob, payload),
+  },
+  providers: {
+    list: () => invokeTyped(IPC_CHANNELS.providersList),
+    getRouting: () => invokeTyped(IPC_CHANNELS.providersGetRouting),
+    setRouting: (payload) =>
+      invokeTyped(IPC_CHANNELS.providersSetRouting, payload),
+  },
+  minutes: {
+    generate: (payload) => invokeTyped(IPC_CHANNELS.minutesGenerate, payload),
+  },
+  queue: {
+    status: () => invokeTyped(IPC_CHANNELS.queueStatus),
+  },
   plaud: {
     scan: () => invokeTyped(IPC_CHANNELS.plaudScan),
     probe: () => invokeTyped(IPC_CHANNELS.plaudProbe),
@@ -50,12 +79,17 @@ const desktopApi: DesktopPreloadApi = {
     importFile: (payload) => invokeTyped(IPC_CHANNELS.plaudImportFile, payload),
     importExport: (payload) =>
       invokeTyped(IPC_CHANNELS.plaudImportExport, payload),
+    pickExportSource: () => invokeTyped(IPC_CHANNELS.plaudPickExportSource),
   },
   credentials: {
     listStatuses: () => invokeTyped(IPC_CHANNELS.credentialsListStatuses),
     set: (payload) => invokeTyped(IPC_CHANNELS.credentialsSet, payload),
     clear: (payload) => invokeTyped(IPC_CHANNELS.credentialsClear, payload),
   },
+  window: {
+    openWorkspace: () => invokeTyped(IPC_CHANNELS.windowOpenWorkspace),
+  },
 };
 
 contextBridge.exposeInMainWorld("cominutes", desktopApi);
+contextBridge.exposeInMainWorld("cominutesDesktop", desktopApi);

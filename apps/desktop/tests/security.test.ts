@@ -55,6 +55,15 @@ describe("Desktop Electron security defaults and typed IPC shell", () => {
     expect(preloadSource).not.toContain("node:fs");
     expect(preloadSource).not.toContain("node:child_process");
     expect(preloadSource).not.toContain("credentials:get");
+
+    const rendererHtml = readFileSync(
+      join(import.meta.dir, "..", "src", "renderer", "index.html"),
+      "utf8",
+    );
+    expect(rendererHtml).toContain("default-src 'self'");
+    expect(rendererHtml).toContain("script-src 'self'");
+    expect(rendererHtml).toContain("media-src 'self' cominutes-media: blob:");
+    expect(rendererHtml).toContain("object-src 'none'");
   });
 
   test("IPC handlers validate untrusted renderer payloads and never expose raw credential secrets", async () => {

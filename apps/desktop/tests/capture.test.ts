@@ -40,6 +40,7 @@ import {
   transitionCaptureState,
   validateOpusPacketAndCountSamples,
   verifyOggOpusBytes,
+  type ActiveCaptureHandle,
   type CaptureProcessRunner,
   type CaptureTelemetryEvent,
   type DesktopPlatform,
@@ -4531,5 +4532,415 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
         sealedMissingEos: false,
       },
     });
+  });
+
+  test("drops all stale telemetry events including io_error from a superseded session without affecting the active recording", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-stale-err-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    let clock = 1_760_470_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    try {
+      const baseRunner = createSyntheticTestCaptureRunner(tick);
+      const retainedCallbacks = new Map<
+        string,
+        (event: CaptureTelemetryEvent) => void
+      >();
+      const trackingRunner: CaptureProcessRunner = {
+        ...baseRunner,
+        start(req) {
+          retainedCallbacks.set(req.sessionId, req.onEvent);
+          return baseRunner.start(req);
+        },
+      };
+
+      const forwardedEvents: CaptureTelemetryEvent[] = [];
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging"),
+        platform: "darwin",
+        macosRunner: trackingRunner,
+        nowMs: tick,
+        onTelemetry(event) {
+          forwardedEvents.push(event);
+        },
+      });
+
+      const startedA = await supervisor.startRecording({
+        sessionId: "sess-a",
+        title: "Session A",
+        flushIntervalMs: 500,
+      });
+      expect(startedA.ok).toBe(true);
+      const callbackA = retainedCallbacks.get("sess-a");
+      expect(callbackA).toBeDefined();
+
+      const sealedA = await supervisor.stopRecording();
+      expect(sealedA.ok).toBe(true);
+      expect(supervisor.getState().status).toBe("Sealed");
+
+      const countAfterSealA = forwardedEvents.length;
+      callbackA?.({
+        type: "error",
+        code: "io_error",
+        message: "Late error after A sealed",
+        recoverable: true,
+        timestampMs: tick(),
+      });
+      expect(supervisor.getState().status).toBe("Sealed");
+      expect(forwardedEvents).toHaveLength(countAfterSealA);
+
+      const startedB = await supervisor.startRecording({
+        sessionId: "sess-b",
+        title: "Session B",
+        flushIntervalMs: 500,
+      });
+      expect(startedB.ok).toBe(true);
+      const callbackB = retainedCallbacks.get("sess-b");
+      expect(callbackB).toBeDefined();
+
+      const countBeforeStale = forwardedEvents.length;
+      callbackA?.({
+        type: "error",
+        code: "io_error",
+        message: "Stale disk error from A",
+        recoverable: true,
+        timestampMs: tick(),
+      });
+      callbackA?.({
+        type: "vu",
+        sessionId: "sess-a",
+        localMic: { track: "local_mic", rms: 0.99, peak: 1, clipping: true },
+        systemAudio: {
+          track: "system_audio",
+          rms: 0.99,
+          peak: 1,
+          clipping: true,
+        },
+        timestampMs: tick(),
+      });
+      callbackA?.({
+        type: "chunk_flushed",
+        sessionId: "sess-a",
+        track: "local_mic",
+        sequence: 99,
+        granulePosition: 96_000,
+        durationMs: 2_000,
+        byteLength: 1_024,
+        timestampMs: tick(),
+      });
+      callbackA?.({
+        type: "ready",
+        sessionId: "sess-a",
+        mode: "synthetic",
+        flushIntervalMs: 500,
+        timestampMs: tick(),
+      });
+      callbackA?.({
+        type: "sealed",
+        sessionId: "sess-a",
+        durationMs: 500,
+        tracks: [],
+        recovered: false,
+        discardedTempFiles: 0,
+        discardedCorruptSegments: 0,
+        timestampMs: tick(),
+      });
+
+      const stateAfterStale = supervisor.getState();
+      expect(stateAfterStale.status).toBe("Recording");
+      if (stateAfterStale.status === "Recording") {
+        expect(stateAfterStale.sessionId).toBe("sess-b");
+      }
+      expect(forwardedEvents).toHaveLength(countBeforeStale);
+
+      callbackB?.({
+        type: "vu",
+        sessionId: "sess-b",
+        localMic: {
+          track: "local_mic",
+          rms: 0.42,
+          peak: 0.65,
+          clipping: false,
+        },
+        systemAudio: {
+          track: "system_audio",
+          rms: 0.21,
+          peak: 0.35,
+          clipping: false,
+        },
+        timestampMs: tick(),
+      });
+      const stateAfterB = supervisor.getState();
+      expect(stateAfterB.status).toBe("Recording");
+      if (stateAfterB.status === "Recording") {
+        expect(stateAfterB.sessionId).toBe("sess-b");
+        expect(stateAfterB.latestVu?.localMic.rms).toBe(0.42);
+      }
+      expect(forwardedEvents).toHaveLength(countBeforeStale + 1);
+
+      const sealedB = await supervisor.stopRecording();
+      expect(sealedB.ok).toBe(true);
+      if (sealedB.ok) {
+        expect(sealedB.value.sessionId).toBe("sess-b");
+      }
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects new startRecording while prior stopRecording is unwinding and never lets a finishing stop clear a newer session token", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-stop-race-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    let clock = 1_760_475_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    try {
+      const callbacks = new Map<
+        string,
+        (event: CaptureTelemetryEvent) => void
+      >();
+      const stopResolvers = new Map<
+        string,
+        (res: Awaited<ReturnType<ActiveCaptureHandle["stopAndSeal"]>>) => void
+      >();
+      const startGates = new Map<string, Promise<void>>();
+      const startResolvers = new Map<string, () => void>();
+      const killedSessions: string[] = [];
+
+      const deferredRunner: CaptureProcessRunner = {
+        async start(req) {
+          callbacks.set(req.sessionId, req.onEvent);
+          const gate = startGates.get(req.sessionId);
+          if (gate !== undefined) {
+            await gate;
+          }
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: tick(),
+          });
+          return ok({
+            stopAndSeal() {
+              return new Promise((resolve) => {
+                stopResolvers.set(req.sessionId, resolve);
+              });
+            },
+            async killAbruptly() {
+              killedSessions.push(req.sessionId);
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return recoverNativeSegSessionDir(sessionDir);
+        },
+      };
+
+      const forwardedEvents: CaptureTelemetryEvent[] = [];
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging"),
+        platform: "darwin",
+        macosRunner: deferredRunner,
+        nowMs: tick,
+        onTelemetry(event) {
+          forwardedEvents.push(event);
+        },
+      });
+
+      const startedA = await supervisor.startRecording({
+        sessionId: "sess-a",
+        title: "Session A",
+        flushIntervalMs: 500,
+      });
+      expect(startedA.ok).toBe(true);
+      const callbackA = callbacks.get("sess-a");
+      expect(callbackA).toBeDefined();
+
+      const stopAPromise = supervisor.stopRecording();
+      await Promise.resolve();
+
+      callbackA?.({
+        type: "error",
+        code: "io_error",
+        message: "Disk error during stop of A",
+        recoverable: true,
+        timestampMs: tick(),
+      });
+      expect(supervisor.getState().status).toBe("Failed");
+
+      const blockedB = await supervisor.startRecording({
+        sessionId: "sess-b",
+        title: "Session B",
+        flushIntervalMs: 500,
+      });
+      expect(blockedB).toEqual({
+        ok: false,
+        error: {
+          kind: "already-recording",
+          sessionId: "sess-a",
+        },
+      });
+
+      stopResolvers.get("sess-a")?.({
+        ok: false,
+        error: {
+          kind: "helper-error",
+          code: "io_error",
+          message: "Disk error during stop of A",
+        },
+      });
+      const stopAResult = await stopAPromise;
+      expect(stopAResult.ok).toBe(false);
+
+      const startedB = await supervisor.startRecording({
+        sessionId: "sess-b",
+        title: "Session B",
+        flushIntervalMs: 500,
+      });
+      expect(startedB.ok).toBe(true);
+      const callbackB = callbacks.get("sess-b");
+      expect(callbackB).toBeDefined();
+
+      const forwardedBeforeVuB = forwardedEvents.length;
+      callbackB?.({
+        type: "vu",
+        sessionId: "sess-b",
+        localMic: {
+          track: "local_mic",
+          rms: 0.64,
+          peak: 0.82,
+          clipping: false,
+        },
+        systemAudio: {
+          track: "system_audio",
+          rms: 0.31,
+          peak: 0.5,
+          clipping: false,
+        },
+        timestampMs: tick(),
+      });
+      const stateAfterVuB = supervisor.getState();
+      expect(stateAfterVuB.status).toBe("Recording");
+      if (stateAfterVuB.status === "Recording") {
+        expect(stateAfterVuB.sessionId).toBe("sess-b");
+        expect(stateAfterVuB.latestVu?.localMic.rms).toBe(0.64);
+      }
+      expect(forwardedEvents).toHaveLength(forwardedBeforeVuB + 1);
+
+      callbackB?.({
+        type: "error",
+        code: "io_error",
+        message: "Session B write failure",
+        recoverable: true,
+        timestampMs: tick(),
+      });
+      const stateAfterErrB = supervisor.getState();
+      expect(stateAfterErrB.status).toBe("Failed");
+      if (stateAfterErrB.status === "Failed") {
+        expect(stateAfterErrB.sessionId).toBe("sess-b");
+        expect(stateAfterErrB.code).toBe("io_error");
+      }
+
+      const startedA2 = await supervisor.startRecording({
+        sessionId: "sess-a2",
+        title: "Session A2",
+        flushIntervalMs: 500,
+      });
+      expect(startedA2.ok).toBe(true);
+
+      const stopA2Promise = supervisor.stopRecording();
+      await Promise.resolve();
+      await supervisor.simulateCrashForTest();
+
+      startGates.set(
+        "sess-b2",
+        new Promise<void>((resolve) => {
+          startResolvers.set("sess-b2", resolve);
+        }),
+      );
+      const startB2Promise = supervisor.startRecording({
+        sessionId: "sess-b2",
+        title: "Session B2",
+        flushIntervalMs: 500,
+      });
+      while (!callbacks.has("sess-b2")) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      }
+
+      stopResolvers.get("sess-a2")?.({
+        ok: false,
+        error: {
+          kind: "helper-error",
+          code: "io_error",
+          message: "Late stop failure from A2",
+        },
+      });
+      await stopA2Promise;
+
+      expect(supervisor.getState()).toEqual({
+        status: "Starting",
+        sessionId: "sess-b2",
+      });
+
+      startResolvers.get("sess-b2")?.();
+      const startedB2 = await startB2Promise;
+      expect(startedB2.ok).toBe(true);
+      const callbackB2 = callbacks.get("sess-b2");
+      expect(callbackB2).toBeDefined();
+
+      callbackB2?.({
+        type: "vu",
+        sessionId: "sess-b2",
+        localMic: {
+          track: "local_mic",
+          rms: 0.64,
+          peak: 0.85,
+          clipping: false,
+        },
+        systemAudio: {
+          track: "system_audio",
+          rms: 0.25,
+          peak: 0.4,
+          clipping: false,
+        },
+        timestampMs: tick(),
+      });
+      const stateAfterVuB2 = supervisor.getState();
+      expect(stateAfterVuB2.status).toBe("Recording");
+      if (stateAfterVuB2.status === "Recording") {
+        expect(stateAfterVuB2.sessionId).toBe("sess-b2");
+        expect(stateAfterVuB2.latestVu?.localMic.rms).toBe(0.64);
+      }
+
+      callbackB2?.({
+        type: "error",
+        code: "io_error",
+        message: "Session B2 write failure",
+        recoverable: true,
+        timestampMs: tick(),
+      });
+      const stateAfterErrB2 = supervisor.getState();
+      expect(stateAfterErrB2.status).toBe("Failed");
+      if (stateAfterErrB2.status === "Failed") {
+        expect(stateAfterErrB2.sessionId).toBe("sess-b2");
+        expect(stateAfterErrB2.code).toBe("io_error");
+      }
+      expect(killedSessions).toContain("sess-b2");
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });

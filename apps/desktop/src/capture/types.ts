@@ -85,6 +85,7 @@ export type CaptureTelemetryEvent =
     }
   | {
       readonly type: "error";
+      readonly sessionId?: string;
       readonly code: string;
       readonly message: string;
       readonly recoverable: boolean;
@@ -654,10 +655,12 @@ export function parseCaptureTelemetryLine(
       });
     }
     case "error": {
+      const sessionId = raw["sessionId"];
       const code = raw["code"];
       const message = raw["message"];
       const recoverable = raw["recoverable"];
       if (
+        (sessionId !== undefined && typeof sessionId !== "string") ||
         typeof code !== "string" ||
         typeof message !== "string" ||
         typeof recoverable !== "boolean"
@@ -669,6 +672,7 @@ export function parseCaptureTelemetryLine(
       }
       return ok({
         type: "error",
+        ...(sessionId !== undefined ? { sessionId } : {}),
         code,
         message,
         recoverable,

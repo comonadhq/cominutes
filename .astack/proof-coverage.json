@@ -6,12 +6,14 @@
     "docs/b02-s2-spec.md",
     "docs/b05-spec.md",
     "docs/b08-spec.md",
-    "docs/b04-s1-spec.md"
+    "docs/b04-s1-spec.md",
+    "docs/b04-s2-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
     "tooling/parity-doors.test.ts",
     "tooling/pack-desktop.test.ts",
+    "tooling/e2e-ui.test.ts",
     "packages/core/tests/invariants.test.ts",
     "packages/core/tests/policy.test.ts",
     "packages/core/tests/blobs.test.ts",
@@ -36,6 +38,7 @@
     "apps/desktop/tests/persistence.test.ts",
     "apps/desktop/tests/plaud.test.ts",
     "apps/desktop/tests/plaud-export.test.ts",
+    "apps/desktop/tests/workspace.test.ts",
     "tooling/release-workflow.test.ts",
     "tooling/release-artifacts.test.ts"
   ],
@@ -141,6 +144,26 @@
     {
       "criterion": "DESKTOP-PACK-1",
       "controls": ["desktop-brand-packaging"]
+    },
+    {
+      "criterion": "DESKTOP-MEDIA-1",
+      "controls": ["desktop-media-protocol"]
+    },
+    {
+      "criterion": "DESKTOP-WORKSPACE-IPC-1",
+      "controls": ["desktop-workspace-ipc"]
+    },
+    {
+      "criterion": "DESKTOP-WORKER-MINUTES-1",
+      "controls": ["desktop-worker-minutes"]
+    },
+    {
+      "criterion": "DESKTOP-TRAY-1",
+      "controls": ["desktop-tray-menubar"]
+    },
+    {
+      "criterion": "DESKTOP-E2E-1",
+      "controls": ["desktop-e2e-agent-bridge"]
     }
   ],
   "exemptions": [

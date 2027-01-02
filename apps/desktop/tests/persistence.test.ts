@@ -29,7 +29,10 @@ import {
   type DesktopWindowLike,
 } from "../src/boot";
 import { buildSyntheticOggOpus } from "../src/capture/ogg";
-import type { CaptureTelemetryEvent } from "../src/capture/index";
+import {
+  createSyntheticTestCaptureRunner,
+  type CaptureTelemetryEvent,
+} from "../src/capture/index";
 import type { SafeStorageAdapter } from "../src/credentials/index";
 import {
   createDesktopMetadataStore,
@@ -40,6 +43,10 @@ import {
   registerDesktopIpcHandlers,
   type IpcMainLike,
 } from "../src/ipc";
+import {
+  MEDIA_PROTOCOL_SCHEME,
+  buildMediaBlobUrl,
+} from "../src/media-protocol";
 import type { PlaudProcessRunner } from "../src/plaud/index";
 import {
   createDesktopServices,
@@ -50,6 +57,7 @@ import {
   createDesktopBlobFsAdapter,
   createNodeSha256Adapter,
 } from "../src/storage";
+import { MINI_RECORDER_SHORTCUT } from "../src/tray";
 
 const fakeSafeStorage: SafeStorageAdapter = {
   isEncryptionAvailable: () => true,
@@ -419,7 +427,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
     );
     expect(html).toContain("Content-Security-Policy");
     expect(html).toContain("script-src 'self'");
-    expect(html).toContain('<script type="module" src="./main.js"></script>');
+    expect(html).toContain('<script type="module" src="./main.tsx"></script>');
   });
 
   test("node:sqlite adapter keeps PRAGMA busy_timeout=5000, FIFO serialization, wait-for cycle rejection, rollback tx expiry, and live canonical lockScopeKey", async () => {
@@ -1963,6 +1971,189 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         "app:quit",
       ]);
       hungHarness.releaseStop();
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootDesktopApp integrates cominutes-media protocol, Mini-Recorder lifecycle, tray/shortcut cleanup, and cross-window telemetry fan-out", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-boot-b04s2-"));
+    const userDataDir = join(workDir, "user-data");
+    const rendererHtmlPath = join(workDir, "index.html");
+    await writeFile(
+      rendererHtmlPath,
+      "<!doctype html><title>CoMinutes</title>",
+    );
+
+    const beforeQuitListeners: Array<
+      (event: { preventDefault(): void }) => void
+    > = [];
+    const registeredHandlers = new Map<
+      string,
+      (request: Request) => Promise<Response> | Response
+    >();
+    const registeredShortcuts = new Map<string, () => void>();
+    let unregisterAllCalls = 0;
+    let trayDisposeCalls = 0;
+    const trayEvents: CaptureTelemetryEvent[] = [];
+
+    const makeWindow = (initialVisible: boolean) => {
+      let visible = initialVisible;
+      let focusCalls = 0;
+      const loaded: Array<{
+        readonly filePath: string;
+        readonly query?: Record<string, string>;
+      }> = [];
+      const telemetry: CaptureTelemetryEvent[] = [];
+      const win: DesktopWindowLike = {
+        isDestroyed: () => false,
+        isMinimized: () => false,
+        restore() {},
+        focus() {
+          focusCalls += 1;
+        },
+        show() {
+          visible = true;
+        },
+        hide() {
+          visible = false;
+        },
+        isVisible: () => visible,
+        async loadFile(filePath, options) {
+          loaded.push({
+            filePath,
+            ...(options?.query !== undefined ? { query: options.query } : {}),
+          });
+        },
+        async loadURL() {},
+        webContents: {
+          isDestroyed: () => false,
+          send(_channel, payload) {
+            telemetry.push(payload);
+          },
+          on() {},
+        },
+      };
+      return {
+        win,
+        isVisible: () => visible,
+        getFocusCalls: () => focusCalls,
+        loaded,
+        telemetry,
+      };
+    };
+
+    const mainWin = makeWindow(true);
+    const miniWin = makeWindow(false);
+
+    try {
+      const booted = await bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {},
+          async whenReady() {},
+          getPath: () => userDataDir,
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              beforeQuitListeners.push(listener);
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => mainWin.win,
+        createMiniRecorderWindow: () => miniWin.win,
+        protocol: {
+          handle(scheme, handler) {
+            registeredHandlers.set(scheme, handler);
+          },
+        },
+        createTrayController: () => ({
+          setVariant() {},
+          getVariant: () => "idle",
+          handleTelemetry(event) {
+            trayEvents.push(event);
+          },
+          dispose() {
+            trayDisposeCalls += 1;
+          },
+        }),
+        globalShortcut: {
+          register(accelerator, callback) {
+            registeredShortcuts.set(accelerator, callback);
+            return true;
+          },
+          unregisterAll() {
+            unregisterAllCalls += 1;
+          },
+        },
+        createServices(options) {
+          return createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+            captureRunner: createSyntheticTestCaptureRunner(() => 50_000),
+          });
+        },
+      });
+
+      expect(booted.status).toBe("started");
+      if (booted.status !== "started") return;
+
+      expect(mainWin.loaded).toEqual([{ filePath: rendererHtmlPath }]);
+      expect(miniWin.loaded).toEqual([
+        { filePath: rendererHtmlPath, query: { view: "menubar" } },
+      ]);
+
+      const shortcutHandler = registeredShortcuts.get(MINI_RECORDER_SHORTCUT);
+      expect(shortcutHandler).toBeDefined();
+      shortcutHandler?.();
+      expect(miniWin.isVisible()).toBe(true);
+      expect(miniWin.getFocusCalls()).toBe(1);
+
+      const opened = await booted.services.workspace.openWorkspaceWindow();
+      expect(opened).toEqual({ ok: true, value: { opened: true } });
+      expect(miniWin.isVisible()).toBe(false);
+      expect(mainWin.getFocusCalls()).toBe(1);
+
+      const started = await booted.services.capture.startRecording({
+        sessionId: "sess-boot-fanout",
+        title: "Cross-Window Telemetry",
+        flushIntervalMs: 500,
+      });
+      expect(started.ok).toBe(true);
+      expect(trayEvents.some((ev) => ev.type === "ready")).toBe(true);
+      expect(mainWin.telemetry.some((ev) => ev.type === "ready")).toBe(true);
+      expect(miniWin.telemetry.some((ev) => ev.type === "ready")).toBe(true);
+
+      const sealed = await booted.services.capture.stopRecording();
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+      const trackBlobId = sealed.value.tracks[0]?.blobId;
+      expect(trackBlobId).toBeDefined();
+      if (trackBlobId === undefined) return;
+
+      const mediaHandler = registeredHandlers.get(MEDIA_PROTOCOL_SCHEME);
+      expect(mediaHandler).toBeDefined();
+      const mediaResponse = await mediaHandler?.(
+        new Request(buildMediaBlobUrl(trackBlobId), {
+          headers: { Range: "bytes=0-15" },
+        }),
+      );
+      expect(mediaResponse?.status).toBe(206);
+      expect(mediaResponse?.headers.get("content-type")).toBe("audio/ogg");
+      expect((await mediaResponse?.arrayBuffer())?.byteLength).toBe(16);
+
+      for (const listener of beforeQuitListeners) {
+        listener({ preventDefault() {} });
+      }
+      expect(trayDisposeCalls).toBe(1);
+      expect(unregisterAllCalls).toBe(1);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

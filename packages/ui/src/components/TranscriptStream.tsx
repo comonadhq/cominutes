@@ -57,6 +57,82 @@ export function findActiveLineIndex(
   return active;
 }
 
+function firstLineBoundaryStartMs(line: TranscriptLine): number {
+  const firstWord = line.words?.[0];
+  return firstWord !== undefined ? firstWord.startMs : line.startMs;
+}
+
+function computeNextWordStartMsByRow(
+  lines: readonly TranscriptLine[],
+): readonly (number | undefined)[] {
+  const result: Array<number | undefined> = Array.from(
+    { length: lines.length },
+    () => undefined,
+  );
+  const nextSameTrackStart = new Map<WireTrackRole, number>();
+  const seenLaterStartMs = new Set<number>();
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (line === undefined) continue;
+    const lastWord =
+      line.words !== undefined && line.words.length > 0
+        ? line.words[line.words.length - 1]
+        : undefined;
+
+    if (lastWord !== undefined) {
+      const sameTrackNext = nextSameTrackStart.get(line.trackRole);
+      let nextStartMs: number | undefined;
+      if (sameTrackNext !== undefined && sameTrackNext >= lastWord.startMs) {
+        nextStartMs = sameTrackNext;
+      }
+      if (
+        seenLaterStartMs.has(lastWord.endMs) &&
+        (nextStartMs === undefined || lastWord.endMs < nextStartMs)
+      ) {
+        nextStartMs = lastWord.endMs;
+      }
+      result[i] = nextStartMs;
+    }
+
+    const rowStartMs = firstLineBoundaryStartMs(line);
+    nextSameTrackStart.set(line.trackRole, rowStartMs);
+    seenLaterStartMs.add(rowStartMs);
+  }
+
+  return result;
+}
+
+function isTranscriptWordActive(
+  words: readonly TranscriptWord[],
+  wordIdx: number,
+  currentTimeMs: number | undefined,
+  nextWordStartMs: number | undefined,
+): boolean {
+  if (currentTimeMs === undefined) return false;
+  const word = words[wordIdx];
+  if (word === undefined) return false;
+  if (wordIdx === words.length - 1) {
+    if (nextWordStartMs === undefined || nextWordStartMs > word.endMs) {
+      return currentTimeMs >= word.startMs && currentTimeMs <= word.endMs;
+    }
+    return (
+      currentTimeMs >= word.startMs &&
+      currentTimeMs < Math.min(word.endMs, nextWordStartMs)
+    );
+  }
+  if (word.startMs === word.endMs) {
+    if (currentTimeMs !== word.startMs) return false;
+    for (let i = wordIdx + 1; i < words.length; i++) {
+      if (words[i]?.startMs === currentTimeMs) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return currentTimeMs >= word.startMs && currentTimeMs < word.endMs;
+}
+
 function trackBadgeColor(trackRole: WireTrackRole): string {
   switch (trackRole) {
     case "local_mic":
@@ -169,6 +245,11 @@ export function TranscriptStream({
   const activeIndex = useMemo(
     () => findActiveLineIndex(lines, currentTimeMs),
     [lines, currentTimeMs],
+  );
+
+  const nextWordStartMsByRow = useMemo(
+    () => computeNextWordStartMsByRow(lines),
+    [lines],
   );
 
   const keepIndexes = useMemo(() => {
@@ -405,15 +486,24 @@ export function TranscriptStream({
 
                   <p className="leading-relaxed">
                     {line.words !== undefined && line.words.length > 0
-                      ? line.words.map((word, wordIdx) => {
-                          const wordActive =
-                            currentTimeMs !== undefined &&
-                            currentTimeMs >= word.startMs &&
-                            currentTimeMs <= word.endMs;
+                      ? line.words.map((word, wordIdx, allWords) => {
+                          const wordActive = isTranscriptWordActive(
+                            allWords,
+                            wordIdx,
+                            currentTimeMs,
+                            nextWordStartMsByRow[virtualRow.index],
+                          );
                           return (
                             <span
                               key={`${line.segmentId}-w-${wordIdx}`}
                               data-active-word={wordActive ? "true" : "false"}
+                              data-word-start-ms={word.startMs}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setFocusedIndex(virtualRow.index);
+                                onSeek(word.startMs, line.segmentId);
+                              }}
+                              className="cursor-pointer hover:underline"
                               style={
                                 wordActive
                                   ? {

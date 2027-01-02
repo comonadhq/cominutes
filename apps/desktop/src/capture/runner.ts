@@ -169,6 +169,7 @@ export function createMacosCaptureProcessRunner(
           terminalErrorNotified = true;
           request.onEvent({
             type: "error",
+            sessionId: request.sessionId,
             code: "helper_process_error",
             message: cause.message,
             recoverable: false,
@@ -252,6 +253,7 @@ export function createMacosCaptureProcessRunner(
           const detail = stderrText.trim();
           request.onEvent({
             type: "error",
+            sessionId: request.sessionId,
             code: lastHelperError?.code ?? "unexpected_exit",
             message:
               lastHelperError?.message ??

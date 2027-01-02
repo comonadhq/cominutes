@@ -12,9 +12,12 @@ import {
   MinutesArtefactSchema,
   WorkerJobArtifactSchema,
   deserializeStageJobInput,
+  nextMinutesRevisionFromHistory,
   parseAndSanitizeStageJobInput,
+  parseStageInputModelId,
   serializeStageJobInput,
   validateStageArtifactForCommit,
+  withQueueJobRevision,
   type MinutesArtefact,
   type QueueCoordinator,
   type QueueCoordinatorError,
@@ -1252,18 +1255,45 @@ export function createSqliteQueueCoordinator(
           const leased = leaseNextJob(loaded.value, worker, nowMs);
           if (!leased.ok) return leased;
 
-          const metaUpdate = await persistMetaUpdate(tx, leased.value.state);
+          let nextState = leased.value.state;
+          let lease = leased.value.lease;
+          if (lease !== undefined && lease.job.stage === "Minutes") {
+            const historyRes = await loadMinutesHistoryWithExecutor(
+              tx,
+              lease.job.recordingId,
+            );
+            if (!historyRes.ok) return historyRes;
+            const expectedRevision = nextMinutesRevisionFromHistory(
+              historyRes.value,
+            );
+            if (lease.job.nextArtefactRevision !== expectedRevision) {
+              nextState = withQueueJobRevision(
+                nextState,
+                lease.job.jobId,
+                expectedRevision,
+              );
+              lease = {
+                ...lease,
+                job: {
+                  ...lease.job,
+                  nextArtefactRevision: expectedRevision,
+                },
+              };
+            }
+          }
+
+          const metaUpdate = await persistMetaUpdate(tx, nextState);
           if (!metaUpdate.ok) return metaUpdate;
 
-          for (const jobId of leased.value.state.jobOrder) {
+          for (const jobId of nextState.jobOrder) {
             const before = getQueueJob(loaded.value, jobId);
-            const after = getQueueJob(leased.value.state, jobId);
+            const after = getQueueJob(nextState, jobId);
             if (after !== undefined && before !== after) {
               const updated = await persistJobUpdate(tx, after);
               if (!updated.ok) return updated;
             }
           }
-          return ok(leased.value.lease);
+          return ok(lease);
         },
       );
     },
@@ -1460,8 +1490,16 @@ export function createSqliteQueueCoordinator(
         );
         if (!validArtifact.ok) return validArtifact;
 
+        const stateForCommit =
+          artifact.stage === "Minutes"
+            ? withQueueJobRevision(
+                loaded.value,
+                jobId,
+                nextMinutesRevisionFromHistory(priorMinutesRes.value),
+              )
+            : loaded.value;
         const next = commitJobResult(
-          loaded.value,
+          stateForCommit,
           jobId,
           workerId,
           epoch,
@@ -1700,6 +1738,31 @@ export function createSqliteQueueCoordinator(
           });
         }
       });
+    },
+
+    async getJobInputModelId(
+      jobId: string,
+    ): Promise<Result<string | undefined, QueueCoordinatorError>> {
+      return sql.transaction<string | undefined, QueueCoordinatorError>(
+        async (tx) => {
+          const rowRes = await tx.get(
+            `SELECT input_payload_json FROM queue_jobs WHERE job_id = ?`,
+            [jobId],
+          );
+          if (!rowRes.ok) return rowRes;
+          if (rowRes.value === undefined) {
+            return err({ kind: "job-not-found", jobId });
+          }
+          const rawJson = readString(rowRes.value, "input_payload_json");
+          if (rawJson === undefined) {
+            return err({
+              kind: "corrupt-queue-row",
+              message: "Missing input_payload_json in queue_jobs",
+            });
+          }
+          return parseStageInputModelId(rawJson);
+        },
+      );
     },
   };
 }
