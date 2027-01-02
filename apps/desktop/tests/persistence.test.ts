@@ -2376,4 +2376,303 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("bootDesktopApp hides workspace window on native close, recreates and rebinds if destroyed on Open Workspace and second-instance, fans out telemetry to recreated workspace, and allows close on before-quit", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-main-close-"));
+    const userDataDir = join(workDir, "user-data");
+    const rendererHtmlPath = join(workDir, "index.html");
+    await writeFile(
+      rendererHtmlPath,
+      "<!doctype html><title>CoMinutes</title>",
+    );
+    await mkdir(join(userDataDir, "capture-staging", "sess-partial-recovery"), {
+      recursive: true,
+    });
+
+    const beforeQuitListeners: Array<
+      (event: { preventDefault(): void }) => void
+    > = [];
+    const secondInstanceListeners: Array<() => void> = [];
+    let trayToggle: (() => void) | undefined;
+    const bootErrors: string[] = [];
+
+    const makeControlledWindow = (initialVisible: boolean) => {
+      let visible = initialVisible;
+      let destroyed = false;
+      let focusCalls = 0;
+      let hideCalls = 0;
+      const loaded: Array<{
+        readonly filePath: string;
+        readonly query?: Record<string, string>;
+      }> = [];
+      const telemetry: CaptureTelemetryEvent[] = [];
+      const closeListeners: Array<(event: { preventDefault(): void }) => void> =
+        [];
+      const didFinishLoadListeners: Array<() => void> = [];
+
+      const win: MiniRecorderWindowLike = {
+        isDestroyed: () => destroyed,
+        isMinimized: () => false,
+        restore() {},
+        focus() {
+          focusCalls += 1;
+        },
+        show() {
+          visible = true;
+        },
+        hide() {
+          hideCalls += 1;
+          visible = false;
+        },
+        isVisible: () => visible,
+        on(event, listener) {
+          if (event === "close") {
+            closeListeners.push(listener);
+          }
+        },
+        async loadFile(filePath, options) {
+          loaded.push({
+            filePath,
+            ...(options?.query !== undefined ? { query: options.query } : {}),
+          });
+        },
+        async loadURL() {},
+        webContents: {
+          isDestroyed: () => destroyed,
+          send(_channel, payload) {
+            telemetry.push(payload);
+          },
+          on(event, listener) {
+            if (event === "did-finish-load") {
+              didFinishLoadListeners.push(listener);
+            }
+          },
+        },
+      };
+
+      return {
+        win,
+        isVisible: () => visible,
+        isDestroyed: () => destroyed,
+        getFocusCalls: () => focusCalls,
+        getHideCalls: () => hideCalls,
+        loaded,
+        telemetry,
+        emitClose(): { readonly prevented: boolean } {
+          let prevented = false;
+          const ev = {
+            preventDefault() {
+              prevented = true;
+            },
+          };
+          for (const listener of closeListeners) {
+            listener(ev);
+          }
+          if (!prevented) {
+            destroyed = true;
+            visible = false;
+          }
+          return { prevented };
+        },
+        emitDidFinishLoad(): void {
+          for (const listener of didFinishLoadListeners) {
+            listener();
+          }
+        },
+        forceDestroy(): void {
+          destroyed = true;
+          visible = false;
+        },
+      };
+    };
+
+    const createdMainWindows: Array<ReturnType<typeof makeControlledWindow>> =
+      [];
+    let returnDestroyedMainWindowOnce = false;
+    const miniWin = makeControlledWindow(false);
+
+    try {
+      const booted = await bootDesktopApp({
+        app: {
+          requestSingleInstanceLock: () => true,
+          quit() {},
+          async whenReady() {},
+          getPath: () => userDataDir,
+          on(
+            event: "second-instance" | "before-quit",
+            listener: (ev: { preventDefault(): void }) => void,
+          ) {
+            if (event === "before-quit") {
+              beforeQuitListeners.push(listener);
+            } else {
+              secondInstanceListeners.push(() => {
+                listener({ preventDefault() {} });
+              });
+            }
+          },
+        },
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath,
+        createMainWindow: () => {
+          const next = makeControlledWindow(true);
+          if (returnDestroyedMainWindowOnce) {
+            returnDestroyedMainWindowOnce = false;
+            next.forceDestroy();
+          }
+          createdMainWindows.push(next);
+          return next.win;
+        },
+        createMiniRecorderWindow: () => miniWin.win,
+        createTrayController: ({ onToggleMiniRecorder }) => {
+          trayToggle = onToggleMiniRecorder;
+          return {
+            setVariant() {},
+            getVariant: () => "idle",
+            handleTelemetry() {},
+            dispose() {},
+          };
+        },
+        onError: (message) => {
+          bootErrors.push(message);
+        },
+        createServices(options) {
+          return createDesktopServices({
+            ...options,
+            platform: "darwin",
+            disableFfmpeg: true,
+            captureRunner: createSyntheticTestCaptureRunner(() => 70_000),
+          });
+        },
+      });
+
+      expect(booted.status).toBe("started");
+      if (booted.status !== "started") return;
+      expect(createdMainWindows).toHaveLength(1);
+      const firstMain = createdMainWindows[0];
+      expect(firstMain).toBeDefined();
+      if (firstMain === undefined) return;
+
+      expect(firstMain.loaded).toEqual([{ filePath: rendererHtmlPath }]);
+      firstMain.emitDidFinishLoad();
+      expect(
+        firstMain.telemetry.some(
+          (ev) => ev.type === "error" && ev.code === "startup_recovery_partial",
+        ),
+      ).toBe(true);
+
+      const closeWhileRunning = firstMain.emitClose();
+      expect(closeWhileRunning.prevented).toBe(true);
+      expect(firstMain.isDestroyed()).toBe(false);
+      expect(firstMain.isVisible()).toBe(false);
+      expect(firstMain.getHideCalls()).toBe(1);
+
+      trayToggle?.();
+      expect(miniWin.isVisible()).toBe(true);
+
+      const restored = await booted.services.workspace.openWorkspaceWindow();
+      expect(restored).toEqual({ ok: true, value: { opened: true } });
+      expect(createdMainWindows).toHaveLength(1);
+      expect(firstMain.isVisible()).toBe(true);
+      expect(firstMain.getFocusCalls()).toBe(1);
+      expect(miniWin.isVisible()).toBe(false);
+
+      firstMain.forceDestroy();
+      expect(firstMain.isDestroyed()).toBe(true);
+
+      trayToggle?.();
+      expect(miniWin.isVisible()).toBe(true);
+
+      returnDestroyedMainWindowOnce = true;
+      await booted.services.workspace.openWorkspaceWindow();
+      expect(createdMainWindows).toHaveLength(2);
+      expect(miniWin.isVisible()).toBe(true);
+
+      const recreatedViaWorkspace =
+        await booted.services.workspace.openWorkspaceWindow();
+      expect(recreatedViaWorkspace).toEqual({
+        ok: true,
+        value: { opened: true },
+      });
+      expect(createdMainWindows).toHaveLength(3);
+      const secondMain = createdMainWindows[2];
+      expect(secondMain).toBeDefined();
+      if (secondMain === undefined) return;
+
+      expect(secondMain.isVisible()).toBe(true);
+      expect(secondMain.getFocusCalls()).toBe(1);
+      expect(secondMain.loaded).toEqual([{ filePath: rendererHtmlPath }]);
+      expect(miniWin.isVisible()).toBe(false);
+
+      secondMain.emitDidFinishLoad();
+      expect(
+        secondMain.telemetry.some(
+          (ev) => ev.type === "error" && ev.code === "startup_recovery_partial",
+        ),
+      ).toBe(true);
+
+      const started = await booted.services.capture.startRecording({
+        sessionId: "sess-recreated-workspace",
+        title: "Recreated Workspace Telemetry",
+        flushIntervalMs: 500,
+      });
+      expect(started.ok).toBe(true);
+      expect(secondMain.telemetry.some((ev) => ev.type === "ready")).toBe(true);
+      expect(firstMain.telemetry.some((ev) => ev.type === "ready")).toBe(false);
+
+      const stopped = await booted.services.capture.stopRecording();
+      expect(stopped.ok).toBe(true);
+      expect(secondMain.telemetry.some((ev) => ev.type === "sealed")).toBe(
+        true,
+      );
+
+      const recreatedCloseWhileRunning = secondMain.emitClose();
+      expect(recreatedCloseWhileRunning.prevented).toBe(true);
+      expect(secondMain.isDestroyed()).toBe(false);
+      expect(secondMain.isVisible()).toBe(false);
+
+      secondMain.forceDestroy();
+      expect(secondMain.isDestroyed()).toBe(true);
+
+      trayToggle?.();
+      expect(miniWin.isVisible()).toBe(true);
+
+      for (const listener of secondInstanceListeners) {
+        listener();
+      }
+      expect(createdMainWindows).toHaveLength(4);
+      const thirdMain = createdMainWindows[3];
+      expect(thirdMain).toBeDefined();
+      if (thirdMain === undefined) return;
+
+      expect(thirdMain.isVisible()).toBe(true);
+      expect(thirdMain.getFocusCalls()).toBe(1);
+      expect(thirdMain.loaded).toEqual([{ filePath: rendererHtmlPath }]);
+      expect(miniWin.isVisible()).toBe(false);
+
+      thirdMain.emitDidFinishLoad();
+      expect(
+        thirdMain.telemetry.some(
+          (ev) => ev.type === "error" && ev.code === "startup_recovery_partial",
+        ),
+      ).toBe(true);
+
+      for (const listener of beforeQuitListeners) {
+        listener({ preventDefault() {} });
+      }
+      const closeDuringQuit = thirdMain.emitClose();
+      expect(closeDuringQuit.prevented).toBe(false);
+      expect(thirdMain.isDestroyed()).toBe(true);
+
+      await booted.services.workspace.openWorkspaceWindow();
+      for (const listener of secondInstanceListeners) {
+        listener();
+      }
+      expect(createdMainWindows).toHaveLength(4);
+      expect(bootErrors).toHaveLength(1);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

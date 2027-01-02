@@ -46,6 +46,7 @@ export interface DesktopWindowLike {
   show?(): void;
   hide?(): void;
   isVisible?(): boolean;
+  on?(event: "close", listener: (event: WindowCloseEventLike) => void): unknown;
   loadFile(
     filePath: string,
     options?: { readonly query?: Record<string, string> },
@@ -112,33 +113,6 @@ export async function bootDesktopApp(
     return { status: "duplicate-instance" };
   }
 
-  let activeWindow: DesktopWindowLike | undefined;
-  let pendingFocus = false;
-  const focusMainWindow = (win: DesktopWindowLike): void => {
-    if (win.isDestroyed()) return;
-    if (win.isMinimized()) {
-      win.restore();
-    }
-    win.show?.();
-    win.focus();
-  };
-
-  deps.app.on("second-instance", () => {
-    if (activeWindow === undefined) {
-      pendingFocus = true;
-      return;
-    }
-    focusMainWindow(activeWindow);
-  });
-
-  await deps.app.whenReady();
-  const window = deps.createMainWindow();
-  activeWindow = window;
-  if (pendingFocus) {
-    pendingFocus = false;
-    focusMainWindow(window);
-  }
-
   const createServicesFn = deps.createServices ?? createDesktopServices;
   const registerIpcFn = deps.registerIpcHandlers ?? registerDesktopIpcHandlers;
   const rendererHtmlExistsFn = deps.rendererHtmlExists ?? existsSync;
@@ -148,6 +122,118 @@ export async function bootDesktopApp(
 
   let shutdownState: QuitShutdownState = "idle";
   const isQuitting = (): boolean => shutdownState !== "idle";
+
+  let mainWindow: DesktopWindowLike | undefined;
+  let miniWindow: MiniRecorderWindowLike | undefined;
+  let trayController: TrayController | undefined;
+  let activeServices: DesktopRuntimeServices | undefined;
+  let startupRecoveryBound = false;
+  let initialRendererLoaded = false;
+  let pendingFocus = false;
+
+  const focusMainWindow = (win: DesktopWindowLike): void => {
+    if (win.isDestroyed()) return;
+    if (win.isMinimized()) {
+      win.restore();
+    }
+    win.show?.();
+    win.focus();
+  };
+
+  const hasBackgroundShell = (): boolean =>
+    deps.createMiniRecorderWindow !== undefined || trayController !== undefined;
+
+  const bindMainWindow = (win: DesktopWindowLike): void => {
+    if (win.on === undefined) return;
+    win.on("close", (event) => {
+      if (isQuitting() || !hasBackgroundShell() || win.hide === undefined) {
+        return;
+      }
+      event.preventDefault();
+      win.hide();
+    });
+  };
+
+  const loadMainWindowRenderer = (win: DesktopWindowLike): Promise<void> => {
+    if (rendererHtmlExistsFn(deps.rendererHtmlPath)) {
+      return win.loadFile(deps.rendererHtmlPath);
+    }
+    return win.loadURL(
+      "data:text/html,<title>CoMinutes</title><p>CoMinutes desktop shell</p>",
+    );
+  };
+
+  const attachStartupRecovery = (win: DesktopWindowLike): void => {
+    if (
+      activeServices === undefined ||
+      !startupRecoveryBound ||
+      win.isDestroyed() ||
+      win.webContents.isDestroyed()
+    ) {
+      return;
+    }
+    const servicesRef = activeServices;
+    bindStartupRecoveryTelemetry(win.webContents, () =>
+      servicesRef.capture.getStartupRecovery(),
+    );
+  };
+
+  const ensureMainWindow = (): DesktopWindowLike | undefined => {
+    if (isQuitting()) {
+      return undefined;
+    }
+    if (mainWindow !== undefined && !mainWindow.isDestroyed()) {
+      return mainWindow;
+    }
+    const recreated = deps.createMainWindow();
+    mainWindow = recreated;
+    if (!recreated.isDestroyed()) {
+      bindMainWindow(recreated);
+      attachStartupRecovery(recreated);
+      if (initialRendererLoaded) {
+        void loadMainWindowRenderer(recreated).catch((cause: unknown) => {
+          logError(
+            `[cominutes:desktop] workspace window reload failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+          );
+        });
+      }
+    }
+    return recreated;
+  };
+
+  const showWorkspace = (): void => {
+    if (isQuitting()) return;
+    const win = ensureMainWindow();
+    if (win === undefined || win.isDestroyed()) {
+      return;
+    }
+    if (
+      miniWindow !== undefined &&
+      !miniWindow.isDestroyed() &&
+      miniWindow.isVisible?.() === true
+    ) {
+      miniWindow.hide?.();
+    }
+    focusMainWindow(win);
+  };
+
+  deps.app.on("second-instance", () => {
+    if (isQuitting()) return;
+    if (mainWindow === undefined) {
+      pendingFocus = true;
+      return;
+    }
+    showWorkspace();
+  });
+
+  await deps.app.whenReady();
+  const initialMainWindow = deps.createMainWindow();
+  mainWindow = initialMainWindow;
+  bindMainWindow(initialMainWindow);
+  if (pendingFocus) {
+    pendingFocus = false;
+    focusMainWindow(initialMainWindow);
+  }
 
   const bindMiniRecorderWindow = (win: MiniRecorderWindowLike): void => {
     win.on("close", (event) => {
@@ -172,23 +258,10 @@ export async function bootDesktopApp(
     );
   };
 
-  let miniWindow: MiniRecorderWindowLike | undefined =
-    deps.createMiniRecorderWindow?.();
+  miniWindow = deps.createMiniRecorderWindow?.();
   if (miniWindow !== undefined) {
     bindMiniRecorderWindow(miniWindow);
   }
-  let trayController: TrayController | undefined;
-
-  const showWorkspace = (): void => {
-    if (
-      miniWindow !== undefined &&
-      !miniWindow.isDestroyed() &&
-      miniWindow.isVisible?.() === true
-    ) {
-      miniWindow.hide?.();
-    }
-    focusMainWindow(window);
-  };
 
   const toggleMiniRecorder = (): void => {
     if (isQuitting()) return;
@@ -222,14 +295,19 @@ export async function bootDesktopApp(
     resourcesPath: deps.resourcesPath,
     ...(pickPlaudExportSource !== undefined
       ? {
-          pickPlaudExportSource: () => pickPlaudExportSource(window),
+          pickPlaudExportSource: () =>
+            pickPlaudExportSource(mainWindow ?? initialMainWindow),
         }
       : {}),
     openWorkspaceWindow: showWorkspace,
     onTelemetry(event) {
       trayController?.handleTelemetry(event);
-      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-        window.webContents.send(IPC_CHANNELS.captureTelemetry, event);
+      if (
+        mainWindow !== undefined &&
+        !mainWindow.isDestroyed() &&
+        !mainWindow.webContents.isDestroyed()
+      ) {
+        mainWindow.webContents.send(IPC_CHANNELS.captureTelemetry, event);
       }
       if (
         miniWindow !== undefined &&
@@ -240,6 +318,7 @@ export async function bootDesktopApp(
       }
     },
   });
+  activeServices = services;
 
   if (deps.protocol !== undefined) {
     deps.protocol.handle(MEDIA_PROTOCOL_SCHEME, async (req) => {
@@ -343,27 +422,21 @@ export async function bootDesktopApp(
     );
   }
 
-  bindStartupRecoveryTelemetry(window.webContents, () =>
-    services.capture.getStartupRecovery(),
-  );
+  startupRecoveryBound = true;
+  const currentMainWindow = mainWindow ?? initialMainWindow;
+  attachStartupRecovery(currentMainWindow);
 
-  if (rendererHtmlExistsFn(deps.rendererHtmlPath)) {
-    await window.loadFile(deps.rendererHtmlPath);
-    if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
-      await loadMiniRecorderRenderer(miniWindow);
-    }
-  } else {
-    await window.loadURL(
-      "data:text/html,<title>CoMinutes</title><p>CoMinutes desktop shell</p>",
-    );
-    if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
-      await loadMiniRecorderRenderer(miniWindow);
-    }
+  initialRendererLoaded = true;
+  if (!currentMainWindow.isDestroyed()) {
+    await loadMainWindowRenderer(currentMainWindow);
+  }
+  if (miniWindow !== undefined && !miniWindow.isDestroyed()) {
+    await loadMiniRecorderRenderer(miniWindow);
   }
 
   return {
     status: "started",
-    window,
+    window: mainWindow ?? initialMainWindow,
     ...(miniWindow !== undefined ? { miniWindow } : {}),
     services,
   };
