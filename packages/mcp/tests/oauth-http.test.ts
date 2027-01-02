@@ -364,6 +364,83 @@ describe("OAuth 2.1 PKCE and Streamable HTTP/SSE ExternalMcp client", () => {
     },
   );
 
+  test("answers server requests on SSE before the tools/list response", async () => {
+    const reply = Promise.withResolvers<unknown>();
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const rpc: unknown = await req.json();
+        if (!isRecord(rpc)) return new Response(null, { status: 400 });
+        const id = rpc["id"];
+        if (rpc["method"] === "initialize") {
+          return Response.json(
+            { jsonrpc: "2.0", id, result: {} },
+            {
+              headers: { "mcp-session-id": "fixture-session" },
+            },
+          );
+        }
+        if (rpc["method"] === "tools/list") {
+          const stream = new ReadableStream({
+            async start(controller) {
+              const send = (payload: unknown) =>
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    "data: " + JSON.stringify(payload) + "\n\n",
+                  ),
+                );
+              send({ jsonrpc: "2.0", id: "srv-1", method: "ping" });
+              await reply.promise;
+              send({
+                jsonrpc: "2.0",
+                id,
+                result: { tools: [{ name: "echo" }] },
+              });
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (rpc["method"] === undefined) {
+          reply.resolve({
+            method: req.method,
+            session: req.headers.get("mcp-session-id"),
+            rpc,
+          });
+        }
+        return new Response(null, { status: 202 });
+      },
+    });
+    servers.push(server);
+    const client = createHttpExternalMcpClient(
+      {
+        transport: "http",
+        serverId: "echo",
+        displayName: "Echo",
+        endpointUrl: "http://127.0.0.1:" + server.port + "/mcp",
+        timeoutMs: 1500,
+      },
+      { credentialStore: createInMemoryCredentialStore() },
+    );
+    try {
+      expect((await client.connect()).ok).toBe(true);
+      expect(await client.listTools()).toMatchObject({
+        ok: true,
+        value: [{ name: "echo" }],
+      });
+      expect(await reply.promise).toEqual({
+        method: "POST",
+        session: "fixture-session",
+        rpc: { jsonrpc: "2.0", id: "srv-1", result: {} },
+      });
+    } finally {
+      await client.close();
+    }
+  });
+
   test.each([64, 256, 2048])(
     "open SSE stream resolves a split response under a %i byte limit",
     async (maxResponseBytes) => {

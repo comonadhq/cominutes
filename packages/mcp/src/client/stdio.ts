@@ -9,6 +9,7 @@ import {
   parseJsonRpcMessage,
   parseToolCallResult,
   parseToolsListPage,
+  serverRequestReply,
   type CallExternalMcpToolInput,
   type ExternalMcpClientError,
   type ExternalMcpToolDefinition,
@@ -155,26 +156,25 @@ export function createStdioExternalMcpClient(
       return;
     }
     const msg = rpcRes.value;
-    if (msg.kind === "notification") {
-      return;
+    switch (msg.kind) {
+      case "notification":
+        return;
+      case "server-request":
+        writeLine(serverRequestReply(msg));
+        return;
+      case "response": {
+        const waiter = pending.get(msg.id);
+        if (waiter === undefined) return;
+        pending.delete(msg.id);
+        waiter.cleanup();
+        waiter.resolve(msg.outcome);
+        return;
+      }
+      default: {
+        const exhaustive: never = msg;
+        return exhaustive;
+      }
     }
-    const waiter = pending.get(msg.id);
-    if (waiter === undefined) {
-      return;
-    }
-    pending.delete(msg.id);
-    waiter.cleanup();
-    if (msg.kind === "error") {
-      waiter.resolve(
-        err({
-          kind: "jsonrpc-error",
-          code: msg.code,
-          message: msg.message,
-        }),
-      );
-      return;
-    }
-    waiter.resolve(ok(msg.result));
   }
 
   function onStdoutChunk(chunk: Buffer): void {

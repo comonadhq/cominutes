@@ -16,6 +16,8 @@ import {
   parseJsonRpcMessage,
   parseToolCallResult,
   parseToolsListPage,
+  serverRequestReply,
+  type ServerRequest,
   type CallExternalMcpToolInput,
   type ExternalMcpClientError,
   type ExternalMcpInitializeResult,
@@ -34,6 +36,7 @@ export type HttpExternalMcpClientOptions = {
 function parseSseFrame(
   block: string,
   expectedId: number,
+  onRequest: (request: ServerRequest) => void,
 ): Result<unknown, ExternalMcpClientError> | undefined {
   const dataLines: string[] = [];
   for (const line of block.split("\n")) {
@@ -59,19 +62,25 @@ function parseSseFrame(
   const rpcRes = parseJsonRpcMessage(parsedJson);
   if (!rpcRes.ok) return rpcRes;
   const msg = rpcRes.value;
-  if (msg.kind === "notification") return undefined;
-  if (msg.id !== expectedId) return undefined;
-  if (msg.kind === "error") {
-    return err({
-      kind: "jsonrpc-error",
-      code: msg.code,
-      message: msg.message,
-    });
+  switch (msg.kind) {
+    case "notification":
+      return undefined;
+    case "server-request":
+      onRequest(msg);
+      return undefined;
+    case "response":
+      return msg.id === expectedId ? msg.outcome : undefined;
+    default: {
+      const exhaustive: never = msg;
+      return exhaustive;
+    }
   }
-  return ok(msg.result);
 }
 
-function createSseReader(expectedId: number) {
+function createSseReader(
+  expectedId: number,
+  onRequest: (request: ServerRequest) => void,
+) {
   let block = "";
   let afterCr = false;
   let result: Result<unknown, ExternalMcpClientError> | undefined;
@@ -85,7 +94,7 @@ function createSseReader(expectedId: number) {
       if (!afterCr && char !== "\n") {
         block += char;
       } else if (block.endsWith("\n")) {
-        result = parseSseFrame(block, expectedId);
+        result = parseSseFrame(block, expectedId, onRequest);
         if (result !== undefined) return true;
         block = "";
       } else if (block.length > 0) {
@@ -201,20 +210,27 @@ export function createHttpExternalMcpClient(
     let accessToken = initialTokenRes.value;
 
     for (let attempt = 0; attempt < 2; attempt++) {
+      const post = async (
+        payload: Record<string, unknown>,
+        onEventStreamChunk?: (text: string) => boolean,
+      ) =>
+        fetchFn({
+          onEventStreamChunk,
+          url: validatedUrl.value.toString(),
+          method: "POST",
+          headers: buildBaseHeaders(accessToken),
+          body: JSON.stringify(payload),
+          timeoutMs,
+          maxResponseBytes,
+          signal: input.signal,
+        });
       const reader =
         input.expectedId === undefined
           ? undefined
-          : createSseReader(input.expectedId);
-      const transportRes = await fetchFn({
-        onEventStreamChunk: reader?.consume,
-        url: validatedUrl.value.toString(),
-        method: "POST",
-        headers: buildBaseHeaders(accessToken),
-        body: JSON.stringify(input.payload),
-        timeoutMs,
-        maxResponseBytes,
-        signal: input.signal,
-      });
+          : createSseReader(input.expectedId, (request) => {
+              void post(serverRequestReply(request)).catch(() => undefined);
+            });
+      const transportRes = await post(input.payload, reader?.consume);
       if (!transportRes.ok) {
         return transportRes;
       }
@@ -291,26 +307,13 @@ export function createHttpExternalMcpClient(
       const rpcRes = parseJsonRpcMessage(parsedJson);
       if (!rpcRes.ok) return rpcRes;
       const msg = rpcRes.value;
-      if (msg.kind === "notification") {
+      if (msg.kind !== "response" || msg.id !== input.expectedId) {
         return err({
           kind: "invalid-response",
-          message: "HTTP MCP JSON response missing JSON-RPC id",
+          message: "HTTP MCP expected a matching JSON-RPC response",
         });
       }
-      if (msg.id !== input.expectedId) {
-        return err({
-          kind: "invalid-response",
-          message: "HTTP MCP JSON-RPC response id mismatch",
-        });
-      }
-      if (msg.kind === "error") {
-        return err({
-          kind: "jsonrpc-error",
-          code: msg.code,
-          message: msg.message,
-        });
-      }
-      return ok(msg.result);
+      return msg.outcome;
     }
 
     return err({

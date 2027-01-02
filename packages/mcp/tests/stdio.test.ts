@@ -3,6 +3,7 @@ import {
   createExternalMcpRegistry,
   createInMemoryCredentialStore,
   createStdioExternalMcpClient,
+  parseJsonRpcMessage,
 } from "../src/index";
 
 const STDIO_MCP_FIXTURE_SCRIPT = `
@@ -131,6 +132,84 @@ describe("stdio ExternalMcp child-process client", () => {
       delete process.env["COMINUTES_TEST_AMBIENT_SECRET"];
     } else {
       process.env["COMINUTES_TEST_AMBIENT_SECRET"] = previousAmbient;
+    }
+  });
+
+  test.each([
+    { jsonrpc: "2.0", id: 1, method: "ping", result: {} },
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ping",
+      error: { code: 1, message: "error" },
+    },
+    { jsonrpc: "2.0", id: 1, result: {}, error: { code: 1, message: "error" } },
+    { id: 1, method: "ping" },
+    { jsonrpc: "2.0", id: 1 },
+    { jsonrpc: "2.0", result: {} },
+    { jsonrpc: "2.0", id: null, method: "ping" },
+  ])("rejects malformed JSON-RPC messages %j", (message) => {
+    expect(parseJsonRpcMessage(message)).toMatchObject({
+      ok: false,
+      error: { kind: "invalid-response" },
+    });
+  });
+
+  test("answers server requests during tool discovery and calls", async () => {
+    const script = `
+      const rl = require("node:readline").createInterface({input: process.stdin});
+      const send = payload => console.log(JSON.stringify({jsonrpc: "2.0", ...payload}));
+      const replies = [];
+      let pending;
+      rl.on("line", line => {
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") send({id: msg.id, result: {}});
+        if (msg.method === "tools/list") {
+          pending = msg.id;
+          send({id: "srv-1", method: "ping"});
+        }
+        if (msg.method === "tools/call") {
+          pending = msg.id;
+          send({id: msg.id, method: "ping", params: {}});
+          send({id: "srv-2", method: "roots/list"});
+        }
+        if (msg.method === undefined) {
+          replies.push(msg);
+          if (replies.length === 1) send({id: pending, result: {tools: [{name: "echo"}]}});
+          if (replies.length === 3) send({id: pending, result: {
+            content: [], structuredContent: {replies}
+          }});
+        }
+      });
+    `;
+    const client = createStdioExternalMcpClient({
+      transport: "stdio",
+      serverId: "echo",
+      displayName: "Echo",
+      command: process.execPath,
+      args: ["-e", script],
+      timeoutMs: 1500,
+    });
+    try {
+      expect((await client.connect()).ok).toBe(true);
+      expect(await client.listTools()).toMatchObject({
+        ok: true,
+        value: [{ name: "echo" }],
+      });
+      const call = await client.callTool({ name: "echo", arguments: {} });
+      expect(call.ok && call.value.structuredContent).toEqual({
+        replies: [
+          { jsonrpc: "2.0", id: "srv-1", result: {} },
+          { jsonrpc: "2.0", id: 3, result: {} },
+          {
+            jsonrpc: "2.0",
+            id: "srv-2",
+            error: { code: -32601, message: "Method not found" },
+          },
+        ],
+      });
+    } finally {
+      await client.close();
     }
   });
 

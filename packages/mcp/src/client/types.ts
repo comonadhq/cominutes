@@ -173,15 +173,35 @@ export function readOptionalBoolean(
   return typeof value === "boolean" ? value : undefined;
 }
 
+export type ServerRequest = {
+  readonly kind: "server-request";
+  readonly id: string | number;
+  readonly method: string;
+  readonly params?:
+    Readonly<Record<string, unknown>> | readonly unknown[] | undefined;
+};
+
 export type ParsedJsonRpcResponse =
-  | { readonly kind: "result"; readonly id: number; readonly result: unknown }
   | {
-      readonly kind: "error";
+      readonly kind: "response";
       readonly id: number;
-      readonly code: number;
-      readonly message: string;
+      readonly outcome: Result<
+        unknown,
+        Extract<ExternalMcpClientError, { kind: "jsonrpc-error" }>
+      >;
     }
-  | { readonly kind: "notification" };
+  | { readonly kind: "notification"; readonly method: string }
+  | ServerRequest;
+
+export function serverRequestReply({ id, method }: ServerRequest) {
+  return method === "ping"
+    ? { jsonrpc: "2.0", id, result: {} }
+    : {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: "Method not found" },
+      };
+}
 
 export function parseJsonRpcMessage(
   raw: unknown,
@@ -198,44 +218,67 @@ export function parseJsonRpcMessage(
       message: "Unsupported JSON-RPC version",
     });
   }
-  const rawId = raw["id"];
-  if (rawId === undefined || rawId === null) {
-    return ok({ kind: "notification" });
+  const id = raw["id"];
+  const hasResult = Object.hasOwn(raw, "result");
+  const hasError = Object.hasOwn(raw, "error");
+  if (Object.hasOwn(raw, "method")) {
+    const method = raw["method"];
+    const params = raw["params"];
+    if (
+      typeof method !== "string" ||
+      hasResult ||
+      hasError ||
+      (params !== undefined && !isPlainObject(params) && !Array.isArray(params))
+    ) {
+      return err({
+        kind: "invalid-response",
+        message: "Invalid JSON-RPC request or notification",
+      });
+    }
+    if (!Object.hasOwn(raw, "id")) return ok({ kind: "notification", method });
+    if (
+      typeof id === "string" ||
+      (typeof id === "number" && Number.isSafeInteger(id))
+    ) {
+      return ok({ kind: "server-request", id, method, params });
+    }
+    return err({
+      kind: "invalid-response",
+      message: "Invalid JSON-RPC request id",
+    });
   }
-  if (typeof rawId !== "number" || !Number.isSafeInteger(rawId)) {
+  if (typeof id !== "number" || !Number.isSafeInteger(id)) {
     return err({
       kind: "invalid-response",
       message: "JSON-RPC response id must be a safe integer",
     });
   }
-  const rawError = raw["error"];
-  if (rawError !== undefined && rawError !== null) {
-    if (!isPlainObject(rawError)) {
-      return err({
-        kind: "invalid-response",
-        message: "JSON-RPC error must be an object",
-      });
-    }
-    const code = rawError["code"];
-    const message = rawError["message"];
-    return ok({
-      kind: "error",
-      id: rawId,
-      code:
-        typeof code === "number" && Number.isSafeInteger(code) ? code : -32603,
-      message:
-        typeof message === "string"
-          ? redactErrorMessage(message)
-          : "JSON-RPC error",
-    });
-  }
-  if (!Object.hasOwn(raw, "result")) {
+  if (hasResult === hasError) {
     return err({
       kind: "invalid-response",
-      message: "JSON-RPC response missing result and error",
+      message: "JSON-RPC response requires exactly one result or error",
     });
   }
-  return ok({ kind: "result", id: rawId, result: raw["result"] });
+  if (hasResult)
+    return ok({ kind: "response", id, outcome: ok(raw["result"]) });
+  const error = raw["error"];
+  if (
+    !isPlainObject(error) ||
+    typeof error["code"] !== "number" ||
+    !Number.isSafeInteger(error["code"]) ||
+    typeof error["message"] !== "string"
+  ) {
+    return err({ kind: "invalid-response", message: "Invalid JSON-RPC error" });
+  }
+  return ok({
+    kind: "response",
+    id,
+    outcome: err({
+      kind: "jsonrpc-error",
+      code: error["code"],
+      message: redactErrorMessage(error["message"]),
+    }),
+  });
 }
 
 export function parseInitializeResult(
