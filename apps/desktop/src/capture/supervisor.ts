@@ -631,6 +631,7 @@ export function createDesktopCaptureSupervisor(
     registerLiveSession(sessionId, initialRootKey, sessionToken);
     let handedOffToRecording = false;
     let sessionTerminated = false;
+    const bufferedStartTelemetry: CaptureTelemetryEvent[] = [];
     let startSettled = false;
     let startTask:
       | Promise<Result<CaptureLifecycleState, CaptureSupervisorError>>
@@ -805,7 +806,8 @@ export function createDesktopCaptureSupervisor(
         }
 
         let bufferedFlushes = 0;
-        let bufferedVu: CaptureTelemetryEvent | undefined;
+        let bufferedVu:
+          Extract<CaptureTelemetryEvent, { readonly type: "vu" }> | undefined;
         let bufferedTerminalError:
           | Extract<CaptureTelemetryEvent, { readonly type: "error" }>
           | undefined;
@@ -834,80 +836,97 @@ export function createDesktopCaptureSupervisor(
             ) {
               return;
             }
-            if (event.type === "vu") {
-              if (
-                state.status === "Recording" &&
-                state.sessionId === sessionId
-              ) {
-                const updated = transitionCaptureState(state, {
-                  kind: "vu",
-                  vu: {
-                    localMic: event.localMic,
-                    systemAudio: event.systemAudio,
-                    timestampMs: event.timestampMs,
-                  },
-                });
-                if (updated.ok) state = updated.value;
-              } else if (
-                state.status === "Starting" &&
-                state.sessionId === sessionId
-              ) {
-                bufferedVu = event;
-              }
-            } else if (event.type === "chunk_flushed") {
-              if (
-                state.status === "Recording" &&
-                state.sessionId === sessionId
-              ) {
-                const updated = transitionCaptureState(state, {
-                  kind: "chunk-flushed",
-                });
-                if (updated.ok) state = updated.value;
-              } else if (
-                state.status === "Starting" &&
-                state.sessionId === sessionId
-              ) {
-                bufferedFlushes += 1;
-              }
-            } else if (event.type === "sealed") {
-              sessionTerminated = true;
-            } else if (event.type === "error" && isTerminalErrorEvent(event)) {
-              sessionTerminated = true;
-              if (
-                state.status === "Recording" &&
-                state.sessionId === sessionId
-              ) {
-                if (activeSessionToken === sessionToken) {
-                  activeSessionToken = undefined;
-                }
-                const handleToAbort = activeHandle;
-                activeHandle = undefined;
-                const failed = transitionCaptureState(state, {
-                  kind: "fail",
-                  code: event.code,
-                  message: event.message,
-                  failedAtMs: event.timestampMs,
-                });
-                if (failed.ok && stateSessionToken === sessionToken) {
-                  state = failed.value;
-                }
-                if (stoppingSessionId !== sessionId) {
-                  releaseLiveSession(sessionId, sessionToken);
-                }
-                if (handleToAbort !== undefined) {
-                  void handleToAbort.killAbruptly().catch(() => undefined);
-                }
-              } else if (
-                state.status === "Starting" &&
-                state.sessionId === sessionId
-              ) {
-                bufferedTerminalError = event;
-              }
-            }
             const forwardedEvent: CaptureTelemetryEvent =
               event.type === "error" && event.sessionId === undefined
                 ? { ...event, sessionId }
                 : event;
+            const isStartingPhase =
+              state.status === "Starting" && state.sessionId === sessionId;
+            switch (event.type) {
+              case "ready":
+              case "status":
+                if (isStartingPhase) {
+                  bufferedStartTelemetry.push(forwardedEvent);
+                  return;
+                }
+                break;
+              case "vu":
+                if (
+                  state.status === "Recording" &&
+                  state.sessionId === sessionId
+                ) {
+                  const updated = transitionCaptureState(state, {
+                    kind: "vu",
+                    vu: {
+                      localMic: event.localMic,
+                      systemAudio: event.systemAudio,
+                      timestampMs: event.timestampMs,
+                    },
+                  });
+                  if (updated.ok) state = updated.value;
+                } else if (isStartingPhase) {
+                  bufferedVu = event;
+                  bufferedStartTelemetry.push(forwardedEvent);
+                  return;
+                }
+                break;
+              case "chunk_flushed":
+                if (
+                  state.status === "Recording" &&
+                  state.sessionId === sessionId
+                ) {
+                  const updated = transitionCaptureState(state, {
+                    kind: "chunk-flushed",
+                  });
+                  if (updated.ok) state = updated.value;
+                } else if (isStartingPhase) {
+                  bufferedFlushes += 1;
+                  bufferedStartTelemetry.push(forwardedEvent);
+                  return;
+                }
+                break;
+              case "sealed":
+                sessionTerminated = true;
+                bufferedStartTelemetry.length = 0;
+                break;
+              case "error":
+                if (isTerminalErrorEvent(event)) {
+                  sessionTerminated = true;
+                  bufferedStartTelemetry.length = 0;
+                  if (
+                    state.status === "Recording" &&
+                    state.sessionId === sessionId
+                  ) {
+                    if (activeSessionToken === sessionToken) {
+                      activeSessionToken = undefined;
+                    }
+                    const handleToAbort = activeHandle;
+                    activeHandle = undefined;
+                    const failed = transitionCaptureState(state, {
+                      kind: "fail",
+                      code: event.code,
+                      message: event.message,
+                      failedAtMs: event.timestampMs,
+                    });
+                    if (failed.ok && stateSessionToken === sessionToken) {
+                      state = failed.value;
+                    }
+                    if (stoppingSessionId !== sessionId) {
+                      releaseLiveSession(sessionId, sessionToken);
+                    }
+                    if (handleToAbort !== undefined) {
+                      void handleToAbort.killAbruptly().catch(() => undefined);
+                    }
+                  } else if (isStartingPhase) {
+                    bufferedTerminalError = event;
+                  }
+                }
+                break;
+              default: {
+                const unhandled: never = event;
+                return unhandled;
+              }
+            }
             deps.onTelemetry?.(forwardedEvent);
           },
         };
@@ -915,12 +934,14 @@ export function createDesktopCaptureSupervisor(
         const started = await runnerRes.value.start(startReq);
         if (!started.ok) {
           sessionTerminated = true;
+          bufferedStartTelemetry.length = 0;
           rollbackStartState();
           return started;
         }
 
         if (shutdownTimedOut) {
           sessionTerminated = true;
+          bufferedStartTelemetry.length = 0;
           await started.value.killAbruptly().catch(() => undefined);
           return err({
             kind: "helper-error",
@@ -931,6 +952,7 @@ export function createDesktopCaptureSupervisor(
 
         if (bufferedTerminalError !== undefined) {
           sessionTerminated = true;
+          bufferedStartTelemetry.length = 0;
           if (activeSessionToken === sessionToken) {
             activeSessionToken = undefined;
           }
@@ -960,6 +982,7 @@ export function createDesktopCaptureSupervisor(
           stateSessionToken !== sessionToken
         ) {
           sessionTerminated = true;
+          bufferedStartTelemetry.length = 0;
           await started.value.killAbruptly().catch(() => undefined);
           return err({
             kind: "invalid-transition",
@@ -975,7 +998,7 @@ export function createDesktopCaptureSupervisor(
           });
           if (updated.ok) state = updated.value;
         }
-        if (bufferedVu !== undefined && bufferedVu.type === "vu") {
+        if (bufferedVu !== undefined) {
           const updated = transitionCaptureState(state, {
             kind: "vu",
             vu: {
@@ -988,10 +1011,23 @@ export function createDesktopCaptureSupervisor(
         }
         activeHandle = started.value;
         handedOffToRecording = true;
+        const startTelemetryToFlush = bufferedStartTelemetry.splice(0);
+        for (const bufferedEvent of startTelemetryToFlush) {
+          if (
+            sessionTerminated ||
+            activeSessionToken !== sessionToken ||
+            state.status !== "Recording" ||
+            state.sessionId !== sessionId
+          ) {
+            break;
+          }
+          deps.onTelemetry?.(bufferedEvent);
+        }
         return ok(state);
       } finally {
         if (!handedOffToRecording) {
           sessionTerminated = true;
+          bufferedStartTelemetry.length = 0;
           rollbackStartState();
           releaseLiveSession(sessionId, sessionToken);
         }

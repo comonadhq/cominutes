@@ -4943,4 +4943,351 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("buffers non-terminal start-phase telemetry until Recording and activeHandle are committed and discards it when start fails or aborts", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-start-buf-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    let clock = 1_760_480_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    try {
+      const observedOrder: Array<{
+        readonly type: CaptureTelemetryEvent["type"];
+        readonly stateStatus: ReturnType<
+          ReturnType<typeof createDesktopCaptureSupervisor>["getState"]
+        >["status"];
+      }> = [];
+      let stopOnReadyPromise:
+        | ReturnType<
+            ReturnType<typeof createDesktopCaptureSupervisor>["stopRecording"]
+          >
+        | undefined;
+      let startEmittedBeforeDelay: (() => void) | undefined;
+      const emittedBeforeDelay = new Promise<void>((resolve) => {
+        startEmittedBeforeDelay = resolve;
+      });
+      const baseRunner = createSyntheticTestCaptureRunner(tick);
+
+      const delayedReadyRunner: CaptureProcessRunner = {
+        async start(req) {
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: tick(),
+          });
+          req.onEvent({
+            type: "status",
+            state: "recording",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: tick(),
+          });
+          req.onEvent({
+            type: "chunk_flushed",
+            sessionId: req.sessionId,
+            track: "local_mic",
+            sequence: 1,
+            granulePosition: 48_000,
+            durationMs: 1_000,
+            byteLength: 512,
+            timestampMs: tick(),
+          });
+          req.onEvent({
+            type: "vu",
+            sessionId: req.sessionId,
+            localMic: {
+              track: "local_mic",
+              rms: 0.45,
+              peak: 0.72,
+              clipping: false,
+            },
+            systemAudio: {
+              track: "system_audio",
+              rms: 0.25,
+              peak: 0.41,
+              clipping: false,
+            },
+            timestampMs: tick(),
+          });
+          startEmittedBeforeDelay?.();
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          const oggPath = join(req.sessionDir, "local_mic.ogg");
+          const ogg = buildSyntheticOggOpus({
+            trackRole: "local_mic",
+            channelCount: 1,
+            frameCount: 50,
+          });
+          await writeFile(oggPath, ogg);
+          return ok({
+            async stopAndSeal() {
+              await Promise.resolve();
+              const sealedEvent: Extract<
+                CaptureTelemetryEvent,
+                { readonly type: "sealed" }
+              > = {
+                type: "sealed",
+                sessionId: req.sessionId,
+                durationMs: 1_000,
+                tracks: [
+                  {
+                    trackRole: "local_mic",
+                    filePath: oggPath,
+                    byteLength: ogg.byteLength,
+                    durationMs: 1_000,
+                    sampleRate: 48_000,
+                    channelCount: 1,
+                    waveformPeaks: [0.45],
+                  },
+                ],
+                recovered: false,
+                discardedTempFiles: 0,
+                discardedCorruptSegments: 0,
+                timestampMs: tick(),
+              };
+              req.onEvent(sealedEvent);
+              return ok(sealedEvent);
+            },
+            async killAbruptly() {
+              return undefined;
+            },
+          });
+        },
+        recover(sessionDir) {
+          return baseRunner.recover(sessionDir);
+        },
+      };
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-ok"),
+        platform: "darwin",
+        macosRunner: delayedReadyRunner,
+        nowMs: tick,
+        onTelemetry(event) {
+          observedOrder.push({
+            type: event.type,
+            stateStatus: supervisor.getState().status,
+          });
+          if (event.type === "ready" && stopOnReadyPromise === undefined) {
+            stopOnReadyPromise = supervisor.stopRecording();
+          }
+        },
+      });
+
+      const startPromise = supervisor.startRecording({
+        sessionId: "sess-delayed-ready",
+        title: "Delayed Ready Handshake",
+        flushIntervalMs: 1_000,
+      });
+      await emittedBeforeDelay;
+      expect(supervisor.getState()).toEqual({
+        status: "Starting",
+        sessionId: "sess-delayed-ready",
+      });
+      expect(observedOrder).toEqual([]);
+
+      const started = await startPromise;
+      expect(started.ok).toBe(true);
+      expect(stopOnReadyPromise).toBeDefined();
+      const stopped = await stopOnReadyPromise;
+      expect(stopped?.ok).toBe(true);
+      if (stopped?.ok) {
+        expect(stopped.value.recordingId).toBe("capture:sess-delayed-ready");
+      }
+      expect(supervisor.getState().status).toBe("Sealed");
+      expect(observedOrder.slice(0, 4)).toEqual([
+        { type: "ready", stateStatus: "Recording" },
+        { type: "status", stateStatus: "Recording" },
+        { type: "chunk_flushed", stateStatus: "Recording" },
+        { type: "vu", stateStatus: "Recording" },
+      ]);
+      expect(observedOrder[4]?.type).toBe("sealed");
+
+      const failedEvents: CaptureTelemetryEvent[] = [];
+      let failMode: "return-error" | "terminal-telemetry" = "return-error";
+      let killedFailedHandle = 0;
+      const failingStartRunner: CaptureProcessRunner = {
+        async start(req) {
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: tick(),
+          });
+          req.onEvent({
+            type: "vu",
+            sessionId: req.sessionId,
+            localMic: {
+              track: "local_mic",
+              rms: 0.3,
+              peak: 0.5,
+              clipping: false,
+            },
+            systemAudio: {
+              track: "system_audio",
+              rms: 0.1,
+              peak: 0.2,
+              clipping: false,
+            },
+            timestampMs: tick(),
+          });
+          if (failMode === "return-error") {
+            return err({
+              kind: "helper-error",
+              code: "startup_aborted",
+              message: "helper aborted before ready returned",
+            });
+          }
+          req.onEvent({
+            type: "error",
+            code: "io_error",
+            message: "disk full during startup",
+            recoverable: false,
+            timestampMs: tick(),
+          });
+          return ok({
+            async stopAndSeal() {
+              return err({
+                kind: "helper-error",
+                code: "unused",
+                message: "unused",
+              });
+            },
+            async killAbruptly() {
+              killedFailedHandle += 1;
+            },
+          });
+        },
+        recover(sessionDir) {
+          return baseRunner.recover(sessionDir);
+        },
+      };
+
+      const failSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-fail"),
+        platform: "darwin",
+        macosRunner: failingStartRunner,
+        nowMs: tick,
+        onTelemetry(event) {
+          failedEvents.push(event);
+        },
+      });
+
+      const failedReturn = await failSupervisor.startRecording({
+        sessionId: "sess-fail-return",
+        title: "Failed Start Return",
+        flushIntervalMs: 1_000,
+      });
+      expect(failedReturn.ok).toBe(false);
+      expect(failedEvents).toEqual([]);
+
+      failMode = "terminal-telemetry";
+      const failedTerminal = await failSupervisor.startRecording({
+        sessionId: "sess-fail-terminal",
+        title: "Failed Start Terminal Telemetry",
+        flushIntervalMs: 1_000,
+      });
+      expect(failedTerminal.ok).toBe(false);
+      expect(failSupervisor.getState().status).toBe("Failed");
+      expect(killedFailedHandle).toBe(1);
+      expect(failedEvents.map((e) => e.type)).toEqual(["error"]);
+      if (failedEvents[0]?.type === "error") {
+        expect(failedEvents[0].sessionId).toBe("sess-fail-terminal");
+        expect(failedEvents[0].code).toBe("io_error");
+      }
+
+      const shutdownEvents: CaptureTelemetryEvent[] = [];
+      let signalShutdownGate: (() => void) | undefined;
+      const shutdownGateEntered = new Promise<void>((resolve) => {
+        signalShutdownGate = resolve;
+      });
+      let releaseShutdownStart: (() => void) | undefined;
+      const allowShutdownStart = new Promise<void>((resolve) => {
+        releaseShutdownStart = resolve;
+      });
+      let killedShutdownHandle = 0;
+
+      const shutdownSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-shutdown"),
+        platform: "darwin",
+        macosRunner: {
+          async start(req) {
+            req.onEvent({
+              type: "ready",
+              sessionId: req.sessionId,
+              mode: req.mode,
+              flushIntervalMs: req.flushIntervalMs,
+              timestampMs: tick(),
+            });
+            req.onEvent({
+              type: "vu",
+              sessionId: req.sessionId,
+              localMic: {
+                track: "local_mic",
+                rms: 0.4,
+                peak: 0.6,
+                clipping: false,
+              },
+              systemAudio: {
+                track: "system_audio",
+                rms: 0.2,
+                peak: 0.3,
+                clipping: false,
+              },
+              timestampMs: tick(),
+            });
+            signalShutdownGate?.();
+            await allowShutdownStart;
+            return ok({
+              async stopAndSeal() {
+                return err({
+                  kind: "helper-error",
+                  code: "unused",
+                  message: "unused",
+                });
+              },
+              async killAbruptly() {
+                killedShutdownHandle += 1;
+              },
+            });
+          },
+          recover(sessionDir) {
+            return baseRunner.recover(sessionDir);
+          },
+        },
+        nowMs: tick,
+        onTelemetry(event) {
+          shutdownEvents.push(event);
+        },
+      });
+
+      const hungStartPromise = shutdownSupervisor.startRecording({
+        sessionId: "sess-shutdown-timeout",
+        title: "Shutdown Timeout Start",
+        flushIntervalMs: 1_000,
+      });
+      await shutdownGateEntered;
+      await shutdownSupervisor.shutdownForQuit(25);
+      releaseShutdownStart?.();
+      const shutdownStartRes = await hungStartPromise;
+      expect(shutdownStartRes.ok).toBe(false);
+      expect(killedShutdownHandle).toBe(1);
+      expect(shutdownEvents).toEqual([]);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -10,6 +10,7 @@ import { TranscriptStream } from "@cominutes/ui";
 import {
   buildSyntheticOggOpus,
   createSyntheticTestCaptureRunner,
+  type CaptureProcessRunner,
   type CaptureTelemetryEvent,
 } from "../src/capture/index";
 import type { SafeStorageAdapter } from "../src/credentials/index";
@@ -574,10 +575,14 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
           miniSlot.container.querySelector('[aria-label="Stop Recording"]'),
         ).not.toBeNull();
 
+        const liveCaptureState = services.capture.getState();
+        expect(liveCaptureState.status).toBe("Recording");
+        if (liveCaptureState.status !== "Recording") return;
+
         await dom.flush(() => {
           inProcess.emitTelemetry({
             type: "vu",
-            sessionId: "cross-window-session",
+            sessionId: liveCaptureState.sessionId,
             localMic: {
               track: "local_mic",
               rms: 0.71,
@@ -628,6 +633,126 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         );
       });
     } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Mini-Recorder Stop Recording succeeds immediately on ready even when runner.start() resolves 50 ms after emitting ready", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-start-race-"));
+    let clock = 1_760_410_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+    let emitBridgeTelemetry:
+      ((event: CaptureTelemetryEvent) => void) | undefined;
+
+    const baseRunner = createSyntheticTestCaptureRunner(tick);
+    const delayedStartRunner: CaptureProcessRunner = {
+      async start(req) {
+        const started = await baseRunner.start(req);
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        return started;
+      },
+      recover(sessionDir) {
+        return baseRunner.recover(sessionDir);
+      },
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      captureRunner: delayedStartRunner,
+      disableFfmpeg: true,
+      nowMs: tick,
+      onTelemetry: (event) => {
+        emitBridgeTelemetry?.(event);
+      },
+    });
+
+    try {
+      const inProcess = createInProcessPreloadApi(services);
+      emitBridgeTelemetry = inProcess.emitTelemetry;
+
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const mainSlot = dom.createSlot("main-window-delayed-start");
+        const miniSlot = dom.createSlot("mini-recorder-delayed-start");
+
+        await mainSlot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await miniSlot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "menubar",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            mainSlot.container.querySelector(
+              '[aria-label="Start Recording"]',
+            ) !== null &&
+            miniSlot.container.querySelector(
+              '[data-component="mini-recorder-view"]',
+            ) !== null,
+          "both windows mounted for delayed-start race test",
+        );
+
+        const startInMain = mainSlot.container.querySelector(
+          '[aria-label="Start Recording"]',
+        );
+        await dom.flush(() => {
+          startInMain?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+
+        await dom.waitFor(
+          () =>
+            miniSlot.container
+              .querySelector('[data-component="mini-recorder-view"]')
+              ?.getAttribute("data-recording") === "true",
+          "Mini-Recorder enters data-recording=true after delayed runner.start() commits",
+          1_500,
+        );
+
+        const stateOnMiniRecording = services.capture.getState();
+        const stopInMini = miniSlot.container.querySelector(
+          '[aria-label="Stop Recording"]',
+        );
+        expect(stopInMini).not.toBeNull();
+        await dom.flush(() => {
+          stopInMini?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+
+        await dom.waitFor(
+          () =>
+            services.capture.getState().status === "Sealed" &&
+            miniSlot.container
+              .querySelector('[data-component="mini-recorder-view"]')
+              ?.getAttribute("data-recording") === "false" &&
+            mainSlot.container.querySelector(
+              '[aria-label="Start Recording"]',
+            ) !== null &&
+            mainSlot.container.querySelector(
+              '[data-track-role="local_mic"]',
+            ) !== null,
+          "Immediate Stop Recording upon Mini-Recorder ready seals cleanly",
+          1_500,
+        );
+        expect(stateOnMiniRecording.status).toBe("Recording");
+      });
+    } finally {
+      if (services.capture.hasActiveOrPendingCapture()) {
+        await services.capture.simulateCrashForTest();
+      }
       services.close();
       await rm(workDir, { recursive: true, force: true });
     }
