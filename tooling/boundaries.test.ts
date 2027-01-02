@@ -84,7 +84,28 @@ describe("core runtime boundary [control:boundaries-reject-runtime]", () => {
       findForbiddenImports(
         'import type { Database } from "bun:sqlite";\nexport * from "electron";\nconst mod = require("expo-av");\nconst dyn = import("cloudflare:workers");\n',
       ),
-    ).toEqual(["bun:sqlite", "electron", "expo-av", "cloudflare:workers"]);
+    ).toEqual(["electron", "expo-av", "cloudflare:workers", "bun:sqlite"]);
+  });
+
+  test("handles import.meta, regex literals, JSX apostrophes and inline type imports", () => {
+    expect(
+      findForbiddenImports(
+        'if (import.meta.main) { const mod = await import("bun:sqlite"); }',
+      ),
+    ).toEqual(["bun:sqlite"]);
+    expect(
+      findForbiddenImports('if (ready) /import "electron"/.test(text);'),
+    ).toEqual([]);
+    expect(
+      findForbiddenImports(
+        'export function View() { return <div>It\'s OK</div>; }\nconst m = import("electron");',
+      ),
+    ).toEqual(["electron"]);
+    expect(
+      findForbiddenImports(
+        'import { type Database } from "bun:sqlite";\nconst tpl = `\nimport type { X } from "electron";\n`;',
+      ),
+    ).toEqual(["bun:sqlite"]);
   });
 });
 

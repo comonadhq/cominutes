@@ -63,7 +63,7 @@ Done when. 4 of 44 CoMinutes invariants have passing bootstrap tests, and no cli
 ### M1 Mac records meetings like Plaud Desktop, transcribes, and generates structured Minutes ASAP
 
 State. now
-Demo. The Mac app records dual tracks or imports ProtocolV20 Plaud audio, transcribes with local or third-party providers, generates cited `Minutes` and searches under 30 ms.
+Demo. The Mac app records dual tracks or syncs Plaud devices over BLE, transcribes with local or third-party providers, generates cited `Minutes` and searches under 30 ms.
 Proof. `bun run check && bun test packages/core packages/ui packages/worker apps/desktop`
 Depends on. None.
 Blocks.
@@ -71,7 +71,7 @@ Blocks.
 - B02 Local-first storage, orthogonal policies, FTS5 search, causal sync log and device identity live in packages/core. Lane. a. Depends on. B01. Brief. B02.md. Ticket. #3.
 - B08 Zero-Effect packages/ui on @ui-sdk, DesignTokens, AgentBridge and the local CLI door exist. Lane. b. Depends on. B02. Brief. B08.md. Ticket. #17.
 - B05 Multi-provider ProviderRegistry runs local and third-party inference, generates Minutes and enforces fencing. Lane. a. Depends on. B02. Brief. B05.md. Ticket. #6.
-- B04 The Mac Electron app records dual tracks, imports ProtocolV20 Plaud files and delivers the Meetings and Minutes UI. Lane. b. Depends on. B02, B08. Brief. B04.md. Ticket. #5.
+- B04 The Mac Electron app records dual tracks, syncs Plaud devices and delivers the Meetings and Minutes UI. Lane. b. Depends on. B02, B08. Brief. B04.md. Ticket. #5.
 
 ### M2 One designated Vault Hub delivers reliable multi-device sync and safe handover
 

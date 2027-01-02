@@ -253,10 +253,15 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     };
 
     let counter = 0;
-    const store = createBlobStore({
+    const storeReader = createBlobStore({
       fs: mem.adapter,
       hash: controlledHash,
-      nextTempName: () => `tmp-race-${++counter}`,
+      nextTempName: () => `tmp-reader-${++counter}`,
+    });
+    const storeRepairer = createBlobStore({
+      fs: mem.adapter,
+      hash: nodeSha256,
+      nextTempName: () => `tmp-repairer-${++counter}`,
     });
 
     const canonicalPath = blobRelativePath(goodBlobIdRes.value);
@@ -265,9 +270,9 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
       new TextEncoder().encode("OggS-corrupted-now"),
     );
 
-    const verifyPromise = store.getVerifiedBlob(goodBlobIdRes.value);
+    const verifyPromise = storeReader.getVerifiedBlob(goodBlobIdRes.value);
     await hashStarted;
-    const repairPromise = store.putBlob({ chunks: [original] });
+    const repairPromise = storeRepairer.putBlob({ chunks: [original] });
     releasePausedHash?.();
 
     const [verifyRes, repairRes] = await Promise.all([
@@ -277,7 +282,7 @@ describe("SHA-256 blob store and integrity [control:blob-integrity]", () => {
     expect(verifyRes.ok).toBe(false);
     expect(repairRes.ok).toBe(true);
 
-    const finalRead = await store.getVerifiedBlob(goodBlobIdRes.value);
+    const finalRead = await storeReader.getVerifiedBlob(goodBlobIdRes.value);
     expect(finalRead.ok).toBe(true);
     if (!finalRead.ok) return;
     expect(new TextDecoder().decode(finalRead.value)).toBe(

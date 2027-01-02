@@ -16,92 +16,14 @@ const FORBIDDEN_RAW_UI_SDK = /^@ui-sdk(?:\/|$)/;
 const FORBIDDEN_CONTRACT_DEPS =
   /^(?:@cominutes\/(?:core|runtime|hub|worker|mcp|db|supabase)(?:\/|$))/;
 
-type LexToken =
-  | { readonly kind: "ident"; readonly value: string }
-  | { readonly kind: "string"; readonly value: string }
-  | { readonly kind: "punct"; readonly value: string }
-  | { readonly kind: "other" };
+const TSX_TRANSPILER = new Bun.Transpiler({ loader: "tsx" });
 
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  "return",
-  "case",
-  "throw",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-  "yield",
-  "await",
-  "else",
-  "do",
-]);
-
-function canStartRegex(prev: LexToken | undefined): boolean {
-  if (prev === undefined) return true;
-  if (prev.kind === "ident") return REGEX_PRECEDING_KEYWORDS.has(prev.value);
-  if (prev.kind === "punct") {
-    return prev.value !== ")" && prev.value !== "]";
-  }
-  return false;
-}
-
-function isIdentStart(ch: string): boolean {
-  return (
-    (ch >= "a" && ch <= "z") ||
-    (ch >= "A" && ch <= "Z") ||
-    ch === "_" ||
-    ch === "$"
-  );
-}
-
-function isIdentPart(ch: string): boolean {
-  return isIdentStart(ch) || (ch >= "0" && ch <= "9");
-}
-
-function readQuotedString(
-  source: string,
-  start: number,
-  quote: string,
-): { readonly value: string; readonly next: number } {
-  let i = start + 1;
-  let value = "";
-  while (i < source.length) {
-    const ch = source[i] ?? "";
-    if (ch === "\\") {
-      const escaped = source[i + 1] ?? "";
-      value += escaped;
-      i += 2;
-      continue;
-    }
-    if (ch === quote) {
-      return { value, next: i + 1 };
-    }
-    value += ch;
-    i += 1;
-  }
-  return { value, next: i };
-}
-
-function tokenizeSource(source: string): LexToken[] {
-  const tokens: LexToken[] = [];
-  const templateBraceStack: number[] = [];
-  let braceDepth = 0;
+function stripBlockAndLineComments(source: string): string {
+  let out = "";
   let i = 0;
-
-  const push = (token: LexToken): void => {
-    tokens.push(token);
-  };
-
   while (i < source.length) {
     const ch = source[i] ?? "";
     const next = source[i + 1] ?? "";
-
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      i += 1;
-      continue;
-    }
     if (ch === "/" && next === "/") {
       i += 2;
       while (i < source.length && source[i] !== "\n") i += 1;
@@ -113,293 +35,78 @@ function tokenizeSource(source: string): LexToken[] {
         i + 1 < source.length &&
         !(source[i] === "*" && source[i + 1] === "/")
       ) {
+        if (source[i] === "\n") out += "\n";
         i += 1;
       }
       i += 2;
       continue;
     }
-    if (ch === "/" && canStartRegex(tokens[tokens.length - 1])) {
-      i += 1;
-      let inClass = false;
-      while (i < source.length) {
-        const r = source[i] ?? "";
-        if (r === "\\") {
-          i += 2;
-          continue;
-        }
-        if (r === "[") inClass = true;
-        else if (r === "]") inClass = false;
-        else if (r === "/" && !inClass) {
-          i += 1;
-          while (i < source.length && isIdentStart(source[i] ?? "")) i += 1;
-          break;
-        } else if (r === "\n") {
-          break;
-        }
-        i += 1;
-      }
-      push({ kind: "other" });
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      const read = readQuotedString(source, i, ch);
-      push({ kind: "string", value: read.value });
-      i = read.next;
-      continue;
-    }
     if (ch === "`") {
+      out += " ";
       i += 1;
-      let literal = "";
-      let hasInterpolation = false;
       while (i < source.length) {
         const t = source[i] ?? "";
         if (t === "\\") {
-          literal += source[i + 1] ?? "";
           i += 2;
           continue;
         }
-        if (t === "$" && source[i + 1] === "{") {
-          hasInterpolation = true;
-          templateBraceStack.push(braceDepth);
-          braceDepth += 1;
-          i += 2;
-          push({ kind: "other" });
-          break;
+        if (t === "\n") {
+          out += "\n";
         }
         if (t === "`") {
           i += 1;
-          if (!hasInterpolation) {
-            push({ kind: "string", value: literal });
-          } else {
-            push({ kind: "other" });
-          }
           break;
         }
-        literal += t;
         i += 1;
       }
       continue;
     }
-    if (ch === "{") {
-      braceDepth += 1;
-      push({ kind: "punct", value: "{" });
+    if (ch === '"' || ch === "'") {
+      out += ch;
       i += 1;
-      continue;
-    }
-    if (ch === "}") {
-      braceDepth = Math.max(0, braceDepth - 1);
-      const topTemplate = templateBraceStack[templateBraceStack.length - 1];
-      if (topTemplate !== undefined && braceDepth === topTemplate) {
-        templateBraceStack.pop();
-        i += 1;
-        while (i < source.length) {
-          const t = source[i] ?? "";
-          if (t === "\\") {
-            i += 2;
-            continue;
-          }
-          if (t === "$" && source[i + 1] === "{") {
-            templateBraceStack.push(braceDepth);
-            braceDepth += 1;
-            i += 2;
-            break;
-          }
-          if (t === "`") {
-            i += 1;
-            break;
-          }
-          i += 1;
+      while (i < source.length) {
+        const q = source[i] ?? "";
+        if (q === "\\") {
+          out += q + (source[i + 1] ?? "");
+          i += 2;
+          continue;
         }
-        push({ kind: "other" });
-        continue;
+        out += q;
+        i += 1;
+        if (q === ch || q === "\n") break;
       }
-      push({ kind: "punct", value: "}" });
-      i += 1;
       continue;
     }
-    if (isIdentStart(ch)) {
-      let end = i + 1;
-      while (end < source.length && isIdentPart(source[end] ?? "")) end += 1;
-      push({ kind: "ident", value: source.slice(i, end) });
-      i = end;
-      continue;
-    }
-    if (ch >= "0" && ch <= "9") {
-      let end = i + 1;
-      while (
-        end < source.length &&
-        (isIdentPart(source[end] ?? "") || source[end] === ".")
-      ) {
-        end += 1;
-      }
-      push({ kind: "other" });
-      i = end;
-      continue;
-    }
-    push({ kind: "punct", value: ch });
+    out += ch;
     i += 1;
   }
-
-  return tokens;
+  return out;
 }
 
-function isPropertyAccess(tokens: readonly LexToken[], index: number): boolean {
-  const prev = index > 0 ? tokens[index - 1] : undefined;
-  return prev !== undefined && prev.kind === "punct" && prev.value === ".";
-}
-
-function skipBraceGroup(tokens: readonly LexToken[], start: number): number {
-  let depth = 0;
-  let i = start;
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    if (tok?.kind === "punct" && tok.value === "{") depth += 1;
-    else if (tok?.kind === "punct" && tok.value === "}") {
-      depth -= 1;
-      if (depth === 0) return i + 1;
-    }
-    i += 1;
-  }
-  return i;
-}
+const TYPE_ONLY_IMPORT_EXPORT_RE =
+  /^[ \t]*(?:import|export)[ \t]+(?:type[ \t]+[\s\S]*?|\{[^}]*\btype\b[^}]*\})[ \t]+from[ \t]*["']([^"']+)["']/gm;
 
 function extractImportSpecifiers(source: string): string[] {
-  const tokens = tokenizeSource(source);
   const specifiers: string[] = [];
-  let i = 0;
+  const seen = new Set<string>();
 
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    if (tok === undefined || tok.kind !== "ident") {
-      i += 1;
-      continue;
+  const add = (spec: string): void => {
+    if (!seen.has(spec)) {
+      seen.add(spec);
+      specifiers.push(spec);
     }
-    if (isPropertyAccess(tokens, i)) {
-      i += 1;
-      continue;
-    }
+  };
 
-    if (tok.value === "require") {
-      const open = tokens[i + 1];
-      const arg = tokens[i + 2];
-      if (
-        open?.kind === "punct" &&
-        open.value === "(" &&
-        arg?.kind === "string"
-      ) {
-        specifiers.push(arg.value);
-        i += 3;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
+  for (const imp of TSX_TRANSPILER.scanImports(source)) {
+    add(imp.path);
+  }
 
-    if (tok.value === "import") {
-      const next = tokens[i + 1];
-      if (next?.kind === "string") {
-        specifiers.push(next.value);
-        i += 2;
-        continue;
-      }
-      if (next?.kind === "punct" && next.value === "(") {
-        const arg = tokens[i + 2];
-        if (arg?.kind === "string") {
-          specifiers.push(arg.value);
-          i += 3;
-          continue;
-        }
-        i += 2;
-        continue;
-      }
-      let j = i + 1;
-      while (j < tokens.length) {
-        const cur = tokens[j];
-        if (cur === undefined) break;
-        if (cur.kind === "punct" && cur.value === "{") {
-          j = skipBraceGroup(tokens, j);
-          continue;
-        }
-        if (cur.kind === "punct" && cur.value === ";") {
-          j += 1;
-          break;
-        }
-        if (cur.kind === "ident" && cur.value === "from") {
-          const spec = tokens[j + 1];
-          if (spec?.kind === "string") {
-            specifiers.push(spec.value);
-            j += 2;
-            break;
-          }
-        }
-        if (cur.kind === "ident" && cur.value === "require") {
-          const open = tokens[j + 1];
-          const spec = tokens[j + 2];
-          if (
-            open?.kind === "punct" &&
-            open.value === "(" &&
-            spec?.kind === "string"
-          ) {
-            specifiers.push(spec.value);
-            j += 3;
-            break;
-          }
-        }
-        if (
-          cur.kind === "ident" &&
-          (cur.value === "import" || cur.value === "export")
-        ) {
-          break;
-        }
-        j += 1;
-      }
-      i = j;
-      continue;
+  const withoutComments = stripBlockAndLineComments(source);
+  for (const match of withoutComments.matchAll(TYPE_ONLY_IMPORT_EXPORT_RE)) {
+    const spec = match[1];
+    if (spec !== undefined) {
+      add(spec);
     }
-
-    if (tok.value === "export") {
-      let j = i + 1;
-      const maybeType = tokens[j];
-      if (maybeType?.kind === "ident" && maybeType.value === "type") {
-        j += 1;
-      }
-      const clause = tokens[j];
-      if (clause?.kind === "punct" && clause.value === "{") {
-        j = skipBraceGroup(tokens, j);
-        const fromTok = tokens[j];
-        const spec = tokens[j + 1];
-        if (
-          fromTok?.kind === "ident" &&
-          fromTok.value === "from" &&
-          spec?.kind === "string"
-        ) {
-          specifiers.push(spec.value);
-          i = j + 2;
-          continue;
-        }
-      } else if (clause?.kind === "punct" && clause.value === "*") {
-        j += 1;
-        const asTok = tokens[j];
-        if (asTok?.kind === "ident" && asTok.value === "as") {
-          j += 2;
-        }
-        const fromTok = tokens[j];
-        const spec = tokens[j + 1];
-        if (
-          fromTok?.kind === "ident" &&
-          fromTok.value === "from" &&
-          spec?.kind === "string"
-        ) {
-          specifiers.push(spec.value);
-          i = j + 2;
-          continue;
-        }
-      }
-      i += 1;
-      continue;
-    }
-
-    i += 1;
   }
 
   return specifiers;

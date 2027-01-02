@@ -230,6 +230,7 @@ export type BlobIoError =
     };
 
 export type BlobFsAdapter = {
+  readonly lockScopeKey?: string;
   readonly writeTemp: (
     tempName: string,
     chunks: readonly Uint8Array[],
@@ -237,6 +238,9 @@ export type BlobFsAdapter = {
   readonly renameAtomic: (
     from: string,
     to: string,
+  ) => Promise<Result<void, BlobIoError>>;
+  readonly syncParentDir?: (
+    relativePath: string,
   ) => Promise<Result<void, BlobIoError>>;
   readonly readFile: (
     relativePath: string,

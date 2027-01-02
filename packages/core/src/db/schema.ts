@@ -40,7 +40,10 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS blobs (
     blob_id TEXT PRIMARY KEY CHECK(length(blob_id) = 64),
     status TEXT NOT NULL CHECK(status IN ('Verified', 'Referenced', 'Quarantined')),
-    byte_length INTEGER NOT NULL CHECK(byte_length > 0),
+    byte_length INTEGER NOT NULL CHECK(
+      (status = 'Quarantined' AND byte_length >= 0) OR
+      (status != 'Quarantined' AND byte_length > 0)
+    ),
     relative_path TEXT NOT NULL,
     format TEXT NOT NULL DEFAULT 'ogg_opus_48k' CHECK(format = 'ogg_opus_48k'),
     created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0)
@@ -92,10 +95,19 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     BEGIN
       SELECT RAISE(ABORT, 'cannot attach quarantined blob');
     END;`,
+  `CREATE TRIGGER IF NOT EXISTS forbid_blob_id_mutation
+    BEFORE UPDATE OF blob_id ON blobs
+    WHEN NEW.blob_id != OLD.blob_id
+    BEGIN
+      SELECT RAISE(ABORT, 'blob_id is immutable');
+    END;`,
   `CREATE TRIGGER IF NOT EXISTS forbid_quarantine_referenced_blob
-    BEFORE UPDATE OF status ON blobs
+    BEFORE UPDATE ON blobs
     WHEN NEW.status = 'Quarantined'
-      AND EXISTS (SELECT 1 FROM recording_tracks WHERE blob_id = OLD.blob_id)
+      AND EXISTS (
+        SELECT 1 FROM recording_tracks
+        WHERE blob_id = NEW.blob_id OR blob_id = OLD.blob_id
+      )
     BEGIN
       SELECT RAISE(ABORT, 'cannot quarantine referenced blob');
     END;`,
@@ -125,7 +137,7 @@ export const VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     actual_blob_id TEXT NOT NULL CHECK(length(actual_blob_id) = 64),
     quarantine_path TEXT NOT NULL,
     reason TEXT NOT NULL CHECK(reason IN ('digest-mismatch', 'corrupt-chunk', 'empty-payload')),
-    byte_length INTEGER NOT NULL CHECK(byte_length > 0),
+    byte_length INTEGER NOT NULL CHECK(byte_length >= 0),
     recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms >= 0)
   );`,
   `CREATE TABLE IF NOT EXISTS transcript_segments (

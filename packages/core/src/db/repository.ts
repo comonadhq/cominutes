@@ -467,8 +467,8 @@ export function createVaultRepository(
           if (!ins.ok) return ins;
         } else {
           const upd = await tx.run(
-            `UPDATE blobs SET status = 'Quarantined', relative_path = ? WHERE blob_id = ?`,
-            [blob.quarantinePath, targetBlobId],
+            `UPDATE blobs SET status = 'Quarantined', byte_length = ?, relative_path = ? WHERE blob_id = ?`,
+            [byteLength, blob.quarantinePath, targetBlobId],
           );
           if (!upd.ok) return upd;
         }

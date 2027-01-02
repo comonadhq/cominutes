@@ -17,14 +17,7 @@ import {
   type Result,
 } from "@cominutes/core";
 
-const UNSUPPORTED_DIR_SYNC_CODES = new Set([
-  "EINVAL",
-  "EROFS",
-  "ENOTSUP",
-  "EOPNOTSUPP",
-  "EBADF",
-  "EPERM",
-]);
+const UNSUPPORTED_DIR_SYNC_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP"]);
 
 function isWithin(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
@@ -123,8 +116,31 @@ export function createBunBlobFsAdapter(
   const syncDir = options?.syncDir ?? defaultSyncDirectory;
   const openFile = options?.openFile ?? open;
   const unlinkFile = options?.unlinkFile ?? unlink;
+  const lockScopeKey = resolve(rootDir);
+
+  async function syncDirChecked(
+    dirPath: string,
+    reportedPath: string,
+  ): Promise<Result<void, BlobIoError>> {
+    try {
+      await syncDir(dirPath);
+      return ok(undefined);
+    } catch (syncErr) {
+      const code = errorCode(syncErr);
+      if (code !== undefined && UNSUPPORTED_DIR_SYNC_CODES.has(code)) {
+        return ok(undefined);
+      }
+      return err({
+        kind: "io-error",
+        path: reportedPath,
+        message: `Directory fsync failed: ${errorMessage(syncErr)}`,
+      });
+    }
+  }
 
   return {
+    lockScopeKey,
+
     async writeTemp(
       tempName: string,
       chunks: readonly Uint8Array[],
@@ -206,19 +222,7 @@ export function createBunBlobFsAdapter(
         const destDir = dirname(toAbs.value);
         await mkdir(destDir, { recursive: true, mode: 0o700 });
         await rename(fromAbs.value, toAbs.value);
-        try {
-          await syncDir(destDir);
-        } catch (syncErr) {
-          const code = errorCode(syncErr);
-          if (code === undefined || !UNSUPPORTED_DIR_SYNC_CODES.has(code)) {
-            return err({
-              kind: "io-error",
-              path: to,
-              message: `Directory fsync failed: ${errorMessage(syncErr)}`,
-            });
-          }
-        }
-        return ok(undefined);
+        return await syncDirChecked(destDir, to);
       } catch (cause) {
         return err({
           kind: "io-error",
@@ -226,6 +230,14 @@ export function createBunBlobFsAdapter(
           message: errorMessage(cause),
         });
       }
+    },
+
+    async syncParentDir(
+      relativePath: string,
+    ): Promise<Result<void, BlobIoError>> {
+      const absRes = await resolveSafePath(rootDir, relativePath);
+      if (!absRes.ok) return absRes;
+      return syncDirChecked(dirname(absRes.value), relativePath);
     },
 
     async readFile(

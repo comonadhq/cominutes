@@ -427,33 +427,60 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
       });
       expect(forged.ok).toBe(false);
 
-      // Directory fsync EIO propagates as IO error
+      // Persistent directory fsync EIO rejects both initial putBlob and retry dedup
+      let syncAttempts = 0;
       const eioFs = createBunBlobFsAdapter(dir, {
         async syncDir(): Promise<void> {
+          syncAttempts += 1;
           const error = Object.assign(new Error("disk I/O error"), {
             code: "EIO",
           });
           throw error;
         },
       });
-      const written = await eioFs.writeTemp("eio-src", [
-        new TextEncoder().encode("payload"),
-      ]);
-      expect(written.ok).toBe(true);
-      if (written.ok) {
-        const renamed = await eioFs.renameAtomic(written.value, "blobs/dest");
-        expect(renamed.ok).toBe(false);
+      let eioCounter = 0;
+      const eioStore = createBlobStore({
+        fs: eioFs,
+        hash: crypto,
+        nextTempName: () => `eio-${++eioCounter}`,
+      });
+      const eioPayload = new TextEncoder().encode("eio-retry-payload");
+      const eioAttempt1 = await eioStore.putBlob({ chunks: [eioPayload] });
+      const eioAttempt2 = await eioStore.putBlob({ chunks: [eioPayload] });
+      expect(eioAttempt1.ok).toBe(false);
+      expect(eioAttempt2.ok).toBe(false);
+      expect(syncAttempts).toBe(2);
+
+      // EROFS and EPERM on directory fsync propagate instead of being suppressed
+      for (const code of ["EROFS", "EPERM"] as const) {
+        const strictFs = createBunBlobFsAdapter(dir, {
+          async syncDir(): Promise<void> {
+            throw Object.assign(new Error(`sync ${code}`), { code });
+          },
+        });
+        const strictTmp = await strictFs.writeTemp(`strict-${code}`, [
+          new TextEncoder().encode(`strict-${code}`),
+        ]);
+        expect(strictTmp.ok).toBe(true);
+        if (strictTmp.ok) {
+          const strictRes = await strictFs.renameAtomic(
+            strictTmp.value,
+            `blobs/strict-${code}`,
+          );
+          expect(strictRes.ok).toBe(false);
+        }
       }
 
-      // Close failure still unlinks temporary file
-      let unlinkedPaths: string[] = [];
+      // Close failure still unlinks temporary file and surfaces exact close error
+      const unlinkedPaths: string[] = [];
       const closeFailFs = createBunBlobFsAdapter(dir, {
         openFile: async (path, flags, mode) => {
           const { open } = await import("node:fs/promises");
           const realHandle = await open(path, flags, mode);
+          const originalClose = realHandle.close.bind(realHandle);
           return Object.assign(realHandle, {
             close: async () => {
-              await realHandle.close();
+              await originalClose();
               throw new Error("close EIO");
             },
           });
@@ -468,6 +495,9 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
         new TextEncoder().encode("payload"),
       ]);
       expect(failedClose.ok).toBe(false);
+      if (!failedClose.ok && failedClose.error.kind === "io-error") {
+        expect(failedClose.error.message).toContain("close EIO");
+      }
       expect(unlinkedPaths.length).toBe(1);
 
       sql.close();
@@ -584,7 +614,7 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
       });
       expect(reattachQuarantined.ok).toBe(false);
 
-      // Re-attach blobA then deleteRecording demotes blobA back to Verified
+      // Re-attach blobA, verify UPDATE OR REPLACE blob_id mutation is blocked
       expect(
         (
           await repo.attachTrack({
@@ -594,14 +624,60 @@ describe("Bun runtime local vault storage, concurrency, FTS5 and containment", (
           })
         ).ok,
       ).toBe(true);
-      expect((await repo.deleteRecording("rec-snap")).ok).toBe(true);
-      const blobAAfterDelete = await sql.get(
-        `SELECT status FROM blobs WHERE blob_id = ?`,
-        [blobA.value.blobId],
+      const mutatePk = await sql.run(
+        `UPDATE OR REPLACE blobs SET blob_id = ? WHERE blob_id = ?`,
+        [blobA.value.blobId, blobB.value.blobId],
       );
-      expect(blobAAfterDelete).toEqual({
+      expect(mutatePk.ok).toBe(false);
+
+      // Zero-byte corruption invalidates cleanly with byte_length = 0
+      const zeroInv = await repo.invalidateCorruptBlob(
+        {
+          status: "Quarantined",
+          expectedBlobId: blobA.value.blobId,
+          actualBlobId: blobB.value.blobId,
+          quarantinePath: `quarantine/sha256/00/${blobB.value.blobId}`,
+          reason: "corrupt-chunk",
+        },
+        0,
+        1_700_000_003_000,
+      );
+      expect(zeroInv).toEqual({ ok: true, value: { detachedTracks: 1 } });
+
+      // Delete recording clears remaining rows cleanly and demotes referenced blobs
+      const blobC = await blobStore.putBlob({
+        chunks: [new TextEncoder().encode("OggS-snap-C")],
+      });
+      expect(blobC.ok).toBe(true);
+      if (!blobC.ok) return;
+      expect((await repo.recordBlob(blobC.value, 1_700_000_003_100)).ok).toBe(
+        true,
+      );
+      expect(
+        (
+          await repo.attachTrack({
+            recordingId: "rec-snap",
+            trackRole: "local_mic",
+            blobId: blobC.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect((await repo.deleteRecording("rec-snap")).ok).toBe(true);
+      const blobCAfterDelete = await sql.get(
+        `SELECT status FROM blobs WHERE blob_id = ?`,
+        [blobC.value.blobId],
+      );
+      expect(blobCAfterDelete).toEqual({
         ok: true,
         value: { status: "Verified" },
+      });
+      const blobAAfterZero = await sql.get(
+        `SELECT status, byte_length FROM blobs WHERE blob_id = ?`,
+        [blobA.value.blobId],
+      );
+      expect(blobAAfterZero).toEqual({
+        ok: true,
+        value: { status: "Quarantined", byte_length: 0 },
       });
 
       sql.close();

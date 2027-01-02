@@ -77,8 +77,31 @@ async function cleanupTemp(
   return primary;
 }
 
+const adapterLockTables = new WeakMap<
+  BlobFsAdapter,
+  Map<string, Promise<void>>
+>();
+const scopedLockTables = new Map<string, Map<string, Promise<void>>>();
+
+function getLockTable(fs: BlobFsAdapter): Map<string, Promise<void>> {
+  if (fs.lockScopeKey !== undefined) {
+    let table = scopedLockTables.get(fs.lockScopeKey);
+    if (table === undefined) {
+      table = new Map<string, Promise<void>>();
+      scopedLockTables.set(fs.lockScopeKey, table);
+    }
+    return table;
+  }
+  let table = adapterLockTables.get(fs);
+  if (table === undefined) {
+    table = new Map<string, Promise<void>>();
+    adapterLockTables.set(fs, table);
+  }
+  return table;
+}
+
 export function createBlobStore(deps: BlobStoreDeps): BlobStore {
-  const blobLocks = new Map<string, Promise<void>>();
+  const blobLocks = getLockTable(deps.fs);
 
   function withBlobLock<T>(blobId: BlobId, work: () => Promise<T>): Promise<T> {
     const key = String(blobId);
@@ -197,6 +220,17 @@ export function createBlobStore(deps: BlobStoreDeps): BlobStore {
             );
           }
           if (existingDigestRes.value === actualBlobId) {
+            if (deps.fs.syncParentDir !== undefined) {
+              const synced = await deps.fs.syncParentDir(relativePath);
+              if (!synced.ok) {
+                return err(
+                  await cleanupTemp(deps.fs, tempPath, {
+                    kind: "io",
+                    error: synced.error,
+                  }),
+                );
+              }
+            }
             const cleaned = await deps.fs.remove(tempPath);
             if (!cleaned.ok) {
               return err({ kind: "io", error: cleaned.error });
