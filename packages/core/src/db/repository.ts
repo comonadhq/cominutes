@@ -2144,7 +2144,14 @@ export function createVaultRepository(
         for (const item of input.blobs) {
           const insBlob = await tx.run(
             `INSERT INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
-             VALUES (?, 'Verified', ?, ?, 'ogg_opus_48k', ?)`,
+             VALUES (?, 'Verified', ?, ?, 'ogg_opus_48k', ?)
+             ON CONFLICT(blob_id) DO UPDATE SET
+               status = excluded.status,
+               byte_length = excluded.byte_length,
+               relative_path = excluded.relative_path,
+               format = excluded.format,
+               created_at_ms = excluded.created_at_ms
+             WHERE blobs.status = 'Quarantined'`,
             [
               item.blob.blobId,
               item.blob.byteLength,
@@ -2153,6 +2160,14 @@ export function createVaultRepository(
             ],
           );
           if (!insBlob.ok) return insBlob;
+          if (insBlob.value.changes !== 1) {
+            return err({
+              kind: "conflict",
+              entity: "blob",
+              id: item.blob.blobId,
+              message: "Blob already exists in non-quarantined state",
+            });
+          }
         }
 
         for (const recording of input.recordings) {

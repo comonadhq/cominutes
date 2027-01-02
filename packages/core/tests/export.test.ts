@@ -2705,4 +2705,132 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
       sql.close();
     }
   });
+
+  test("restoreVault replaces matching Quarantined blob rows while preserving quarantine audit events", async () => {
+    const source = createTestVault();
+    const target = createTestVault();
+    try {
+      expect((await source.repository.initialize()).ok).toBe(true);
+      expect((await target.repository.initialize()).ok).toBe(true);
+
+      const refBytes = new TextEncoder().encode("OggS-referenced-good-blob");
+      const unrefBytes = new TextEncoder().encode(
+        "OggS-unreferenced-good-blob",
+      );
+      const refBlob = await source.blobStore.putBlob({ chunks: [refBytes] });
+      const unrefBlob = await source.blobStore.putBlob({
+        chunks: [unrefBytes],
+      });
+      expect(refBlob.ok && unrefBlob.ok).toBe(true);
+      if (!refBlob.ok || !unrefBlob.ok) return;
+
+      expect(
+        (await source.repository.recordBlob(refBlob.value, 1_700_000_000_000))
+          .ok,
+      ).toBe(true);
+      expect(
+        (await source.repository.recordBlob(unrefBlob.value, 1_700_000_000_100))
+          .ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.createRecording({
+            recordingId: "rec-q-replace",
+            title: "Quarantine replacement test",
+            source: "desktop_macos",
+            durationMs: 4000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.attachTrack({
+            recordingId: "rec-q-replace",
+            trackRole: "local_mic",
+            blobId: refBlob.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: source.blobStore,
+        repository: source.repository,
+        hash: sha256Adapter,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+
+      const invRef = await target.repository.invalidateCorruptBlob(
+        {
+          status: "Quarantined",
+          expectedBlobId: refBlob.value.blobId,
+          actualBlobId: unrefBlob.value.blobId,
+          quarantinePath: `quarantine/sha256/00/${unrefBlob.value.blobId}`,
+          reason: "corrupt-chunk",
+        },
+        0,
+        1_700_000_015_000,
+      );
+      expect(invRef).toEqual(ok({ detachedTracks: 0 }));
+
+      const recUnrefQ = await target.repository.recordQuarantinedBlob(
+        {
+          status: "Quarantined",
+          expectedBlobId: undefined,
+          actualBlobId: unrefBlob.value.blobId,
+          quarantinePath: `quarantine/sha256/11/${unrefBlob.value.blobId}`,
+          reason: "digest-mismatch",
+        },
+        12,
+        1_700_000_016_000,
+      );
+      expect(recUnrefQ.ok).toBe(true);
+
+      const restored = await restoreVault(exported.value, {
+        blobStore: target.blobStore,
+        repository: target.repository,
+        hash: sha256Adapter,
+        restoredAtMs: 1_700_000_020_000,
+      });
+      expect(restored.ok).toBe(true);
+      if (!restored.ok) return;
+      expect(restored.value.blobCount).toBe(2);
+      expect(restored.value.recordingCount).toBe(1);
+
+      const blobsAfter = await target.repository.listBlobs();
+      expect(blobsAfter.ok).toBe(true);
+      if (!blobsAfter.ok) return;
+      const refAfter = blobsAfter.value.find(
+        (b) => b.blobId === refBlob.value.blobId,
+      );
+      const unrefAfter = blobsAfter.value.find(
+        (b) => b.blobId === unrefBlob.value.blobId,
+      );
+      expect(refAfter?.status).toBe("Referenced");
+      expect(refAfter?.byteLength).toBe(refBytes.byteLength);
+      expect(refAfter?.relativePath).toBe(refBlob.value.relativePath);
+      expect(unrefAfter?.status).toBe("Verified");
+      expect(unrefAfter?.byteLength).toBe(unrefBytes.byteLength);
+      expect(unrefAfter?.relativePath).toBe(unrefBlob.value.relativePath);
+
+      const eventsAfter = await target.repository.listBlobQuarantineEvents();
+      expect(eventsAfter.ok).toBe(true);
+      if (!eventsAfter.ok) return;
+      expect(eventsAfter.value.length).toBe(2);
+      expect(eventsAfter.value[0]?.expectedBlobId).toBe(refBlob.value.blobId);
+      expect(eventsAfter.value[1]?.actualBlobId).toBe(unrefBlob.value.blobId);
+
+      expect(
+        await target.blobStore.getVerifiedBlob(refBlob.value.blobId),
+      ).toEqual(ok(refBytes));
+      expect(
+        await target.blobStore.getVerifiedBlob(unrefBlob.value.blobId),
+      ).toEqual(ok(unrefBytes));
+    } finally {
+      source.sql.close();
+      target.sql.close();
+    }
+  });
 });
