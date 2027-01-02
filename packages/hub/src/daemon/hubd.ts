@@ -1,12 +1,6 @@
 #!/usr/bin/env bun
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { constants, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { link, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -303,17 +297,26 @@ export function parseHubdArgs(
   });
 }
 
-async function loadOrCreateHubIdentity(
-  vaultDir: string,
+async function loadHubIdentity(
+  identityPath: string,
   crypto: Ed25519CryptoAdapter,
 ): Promise<Result<DeviceIdentity, HubDaemonError>> {
-  const identityPath = join(vaultDir, "hub-identity.json");
-  if (existsSync(identityPath)) {
+  try {
+    const file = await open(
+      identityPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
     try {
-      const raw: unknown = JSON.parse(readFileSync(identityPath, "utf8"));
-      if (!isPlainRecord(raw)) {
+      if ((await file.stat()).isFile() === false) {
         return err({
-          kind: "identity-error",
+          kind: "storage-error",
+          message: "hub-identity.json must be a regular file",
+        });
+      }
+      const raw: unknown = JSON.parse(await file.readFile("utf8"));
+      if (isPlainRecord(raw) === false) {
+        return err({
+          kind: "storage-error",
           message: "hub-identity.json must contain a JSON object",
         });
       }
@@ -321,20 +324,20 @@ async function loadOrCreateHubIdentity(
       const keyRes = parseEd25519PublicKeyHex(raw["publicKeyHex"]);
       const pkcs8Base64 = raw["privateKeyDerBase64"];
       if (
-        !idRes.ok ||
-        !keyRes.ok ||
+        idRes.ok === false ||
+        keyRes.ok === false ||
         typeof pkcs8Base64 !== "string" ||
         pkcs8Base64.length === 0
       ) {
         return err({
-          kind: "identity-error",
+          kind: "storage-error",
           message: "hub-identity.json fields are invalid",
         });
       }
       const derived = await deriveDeviceId(keyRes.value, crypto);
-      if (!derived.ok || derived.value !== idRes.value) {
+      if (derived.ok === false || derived.value !== idRes.value) {
         return err({
-          kind: "identity-error",
+          kind: "storage-error",
           message: "hub-identity.json DeviceId does not match public key",
         });
       }
@@ -344,12 +347,24 @@ async function loadOrCreateHubIdentity(
         publicKeyHex: keyRes.value,
         privateKeyDer,
       });
-    } catch (cause) {
-      return err({
-        kind: "identity-error",
-        message: `Failed to load hub-identity.json: ${errorMessage(cause)}`,
-      });
+    } finally {
+      await file.close();
     }
+  } catch {
+    return err({
+      kind: "storage-error",
+      message: "Failed to load hub-identity.json",
+    });
+  }
+}
+
+async function loadOrCreateHubIdentity(
+  vaultDir: string,
+  crypto: Ed25519CryptoAdapter,
+): Promise<Result<DeviceIdentity, HubDaemonError>> {
+  const identityPath = join(vaultDir, "hub-identity.json");
+  if (existsSync(identityPath)) {
+    return loadHubIdentity(identityPath, crypto);
   }
 
   const created = await generateDeviceIdentity(crypto);
@@ -372,11 +387,33 @@ async function loadOrCreateHubIdentity(
     null,
     2,
   );
-  const tmpPath = `${identityPath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = join(
+    vaultDir,
+    `.hub-identity.${globalThis.crypto.randomUUID()}.tmp`,
+  );
   try {
-    writeFileSync(tmpPath, serialized, { mode: 0o600 });
-    chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, identityPath);
+    const file = await open(tmpPath, "wx", 0o600);
+    try {
+      try {
+        await file.writeFile(serialized);
+      } finally {
+        await file.close();
+      }
+      try {
+        await link(tmpPath, identityPath);
+      } catch (cause) {
+        if (
+          cause instanceof Error &&
+          "code" in cause &&
+          cause.code === "EEXIST"
+        ) {
+          return loadHubIdentity(identityPath, crypto);
+        }
+        throw cause;
+      }
+    } finally {
+      await unlink(tmpPath);
+    }
   } catch (cause) {
     return err({
       kind: "fs-error",

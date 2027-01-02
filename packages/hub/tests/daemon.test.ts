@@ -1,5 +1,13 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +76,84 @@ describe("Standalone cominutes-hubd Bun daemon [I2.2, I2.5, A4, A5, A6]", () => 
     expect(parseHubdArgs(["--tls-cert", "/tmp/cert.pem"]).ok).toBe(false);
     expect(parseHubdArgs(["--unknown"]).ok).toBe(false);
   });
+
+  test("concurrent first starts retain one Vault Hub identity across restart", async () => {
+    const vaultDir = mkdtempSync(join(tmpdir(), "cominutes-hubd-race-"));
+    const config = { vaultDir, port: 0 };
+    try {
+      const starts = await Promise.all([
+        startHubDaemon(config),
+        startHubDaemon(config),
+      ]);
+      const winner = starts.find((start) => start.ok);
+      try {
+        if (winner === undefined) throw new Error("Neither daemon started");
+        const deviceId = winner.value.identity.deviceId;
+        const persisted: unknown = await Bun.file(
+          join(vaultDir, "hub-identity.json"),
+        ).json();
+        if (
+          typeof persisted === "object" &&
+          persisted &&
+          "deviceId" in persisted
+        ) {
+          expect(persisted.deviceId).toBe(deviceId);
+        } else {
+          throw new Error("Missing persisted device ID");
+        }
+        expect(starts.find((start) => start.ok === false)).toMatchObject({
+          error: {
+            kind: "start-failed",
+            error: { kind: "hub-already-active", activeHubDeviceId: deviceId },
+          },
+        });
+        expect(statSync(join(vaultDir, "hub-identity.json")).mode & 0o777).toBe(
+          0o600,
+        );
+        expect(
+          readdirSync(vaultDir).filter((name) => name.includes("hub-identity")),
+        ).toEqual(["hub-identity.json"]);
+      } finally {
+        for (const start of starts) {
+          if (start.ok) await start.value.stop();
+          else if (start.error.kind === "start-failed")
+            await start.error.cleanup?.();
+        }
+      }
+      const restarted = await startHubDaemon(config);
+      if (restarted.ok === false) throw new Error("Daemon restart failed");
+      try {
+        expect(restarted.value.identity.deviceId).toBe(
+          winner.value.identity.deviceId,
+        );
+      } finally {
+        await restarted.value.stop();
+      }
+    } finally {
+      rmSync(vaultDir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["directory", "symlink", "invalid JSON"])(
+    "rejects a hub identity stored as %s",
+    async (kind) => {
+      const vaultDir = mkdtempSync(join(tmpdir(), "cominutes-hubd-invalid-"));
+      const path = join(vaultDir, "hub-identity.json");
+      try {
+        if (kind === "directory") mkdirSync(path);
+        else if (kind === "symlink")
+          symlinkSync(join(vaultDir, "missing"), path);
+        else writeFileSync(path, "{");
+        const started = await startHubDaemon({ vaultDir, port: 0 });
+        if (started.ok) await started.value.stop();
+        expect(started.ok ? "started" : started.error.kind).toBe(
+          "storage-error",
+        );
+      } finally {
+        rmSync(vaultDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("starts cominutes-hubd on ephemeral port 0, runs authenticated health + worker queue roundtrip, persists across restart and drains with 0 open listeners [I2.2, I2.5, A4, A5]", async () => {
     const vaultDir = mkdtempSync(join(tmpdir(), "cominutes-hubd-e2e-"));
