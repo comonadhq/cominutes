@@ -104,6 +104,78 @@ function mustListenerId(raw: string) {
   return res.value;
 }
 
+describe("Hub HTTP client transport errors", () => {
+  for (const failure of ["fetch", "body"]) {
+    test.each(["health", "sync", "blob", "worker", "pairing"])(
+      `returns a Result for a ${failure} rejection during %s`,
+      async (operation) => {
+        const crypto = createNodeEd25519CryptoAdapter();
+        const generated = await generateDeviceIdentity(crypto);
+        if (generated.ok === false)
+          throw new Error("Identity generation failed");
+        const identity = generated.value;
+        const worker = parseWorkerId("worker-transport");
+        if (worker.ok === false) throw new Error("Invalid worker ID");
+        const fetchFn = Object.assign(
+          async () => {
+            if (failure === "fetch") throw new Error("Hub offline");
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.error(new Error("Disconnected"));
+                },
+              }),
+            );
+          },
+          { preconnect: fetch.preconnect },
+        );
+        const client = createHubHttpClient({
+          baseUrl: "http://127.0.0.1:8742",
+          identity,
+          route: "loopback",
+          crypto,
+          fetchFn,
+        });
+        const calls = {
+          health: () => client.health(),
+          sync: () => client.exchangeSyncOps([]),
+          blob: () => client.getBlob("ab".repeat(32)),
+          worker: () =>
+            client.workerHeartbeat({
+              jobId: "job-transport",
+              workerId: worker.value,
+              epoch: 1,
+              fencingToken: 1,
+            }),
+          pairing: () =>
+            client.completePairing({
+              sessionId: `pair_${"01".repeat(16)}`,
+              hubDeviceId: identity.deviceId,
+              challengeHex: "cd".repeat(32),
+              verificationCode: "123456",
+              candidateDeviceId: identity.deviceId,
+              candidatePublicKeyHex: identity.publicKeyHex,
+              candidateLabel: "Test device",
+              signatureHex: "ef".repeat(64),
+            }),
+        };
+        expect(await calls[operation]()).toEqual({
+          ok: false,
+          error: {
+            kind: "transport-error",
+            status: 0,
+            code: "transport-error",
+            message:
+              failure === "fetch"
+                ? "Hub request failed"
+                : "Failed to read the hub response",
+          },
+        });
+      },
+    );
+  }
+});
+
 describe("VaultHub activation rollback, drain, sync ops and LocalOnly worker barrier [I2.2, I2.5, A4, A5, A6]", () => {
   test("rolls back failed activation cleanly to ClientOnly with 0 partial listeners leaked [I2.2]", async () => {
     const crypto = createNodeEd25519CryptoAdapter();

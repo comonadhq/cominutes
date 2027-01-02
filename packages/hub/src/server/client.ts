@@ -36,10 +36,29 @@ import {
   type HubRoute,
 } from "../transport/index";
 
-export type HubHttpClientError = {
+export type HubHttpClientError =
+  | {
+      readonly kind: "transport-error";
+      readonly status: 0;
+      readonly code: "transport-error";
+      readonly message: string;
+    }
+  | {
+      readonly kind: "signing-error";
+      readonly status: 0;
+      readonly code: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "response-error";
+      readonly status: number;
+      readonly code: string;
+      readonly message: string;
+    };
+
+type HubResponse = {
   readonly status: number;
-  readonly code: string;
-  readonly message: string;
+  readonly bytes: Uint8Array;
 };
 
 export type HubHealthResponse = {
@@ -181,10 +200,15 @@ function parseErrorPayload(status: number, raw: unknown): HubHttpClientError {
     const code = raw["error"]["code"];
     const message = raw["error"]["message"];
     if (typeof code === "string" && typeof message === "string") {
-      return { status, code, message };
+      return { kind: "response-error", status, code, message };
     }
   }
-  return { status, code: "http-error", message: `HTTP ${status}` };
+  return {
+    kind: "response-error",
+    status,
+    code: "http-error",
+    message: `HTTP ${status}`,
+  };
 }
 
 function parseDeviceRecordJson(raw: unknown): DeviceRecord | undefined {
@@ -291,17 +315,40 @@ export function createHubHttpClient(
   const nowMs = options.nowMs ?? (() => Date.now());
   const fetchFn = options.fetchFn ?? fetch;
 
+  async function request(
+    path: string,
+    init: RequestInit,
+  ): Promise<Result<HubResponse, HubHttpClientError>> {
+    let response: Response;
+    try {
+      response = await fetchFn(`${baseUrl}${path}`, init);
+    } catch {
+      return err({
+        kind: "transport-error",
+        status: 0,
+        code: "transport-error",
+        message: "Hub request failed",
+      });
+    }
+    try {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return ok({ status: response.status, bytes });
+    } catch {
+      return err({
+        kind: "transport-error",
+        status: 0,
+        code: "transport-error",
+        message: "Failed to read the hub response",
+      });
+    }
+  }
+
   async function sendSigned(
     method: HubHttpMethod,
     path: string,
     body: Uint8Array,
     contentType?: string,
-  ): Promise<
-    Result<
-      { readonly status: number; readonly bytes: Uint8Array },
-      HubHttpClientError
-    >
-  > {
+  ): Promise<Result<HubResponse, HubHttpClientError>> {
     const nonce = bytesToHex(options.crypto.randomBytes(16));
     const envelopeRes = await signRequestEnvelope(
       {
@@ -316,6 +363,7 @@ export function createHubHttpClient(
     );
     if (!envelopeRes.ok) {
       return err({
+        kind: "signing-error",
         status: 0,
         code: envelopeRes.error.kind,
         message: "Failed to sign request envelope",
@@ -328,13 +376,11 @@ export function createHubHttpClient(
     if (contentType !== undefined) {
       headers["content-type"] = contentType;
     }
-    const response = await fetchFn(`${baseUrl}${path}`, {
+    return request(path, {
       method,
       headers,
       ...(method === "GET" ? {} : { body: Buffer.from(body) }),
     });
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    return ok({ status: response.status, bytes });
   }
 
   async function sendSignedJson(
@@ -358,6 +404,7 @@ export function createHubHttpClient(
       parsed = JSON.parse(new TextDecoder().decode(res.value.bytes));
     } catch {
       return err({
+        kind: "response-error",
         status: res.value.status,
         code: "invalid-json-response",
         message: "Response was not valid JSON",
@@ -368,6 +415,7 @@ export function createHubHttpClient(
     }
     if (!isPlainRecord(parsed)) {
       return err({
+        kind: "response-error",
         status: res.value.status,
         code: "invalid-response",
         message: "Expected JSON object response",
@@ -391,6 +439,7 @@ export function createHubHttpClient(
         !routeRes.ok
       ) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Malformed health payload",
@@ -404,9 +453,9 @@ export function createHubHttpClient(
       });
     },
 
-    async completePairing(request) {
-      const body = new TextEncoder().encode(JSON.stringify(request));
-      const response = await fetchFn(`${baseUrl}/v1/pair/complete`, {
+    async completePairing(proof) {
+      const body = new TextEncoder().encode(JSON.stringify(proof));
+      const res = await request("/v1/pair/complete", {
         method: "POST",
         headers: {
           "content-type": "application/json; charset=utf-8",
@@ -414,12 +463,14 @@ export function createHubHttpClient(
         },
         body: Buffer.from(body),
       });
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (res.ok === false) return res;
+      const response = res.value;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(new TextDecoder().decode(bytes));
+        parsed = JSON.parse(new TextDecoder().decode(response.bytes));
       } catch {
         return err({
+          kind: "response-error",
           status: response.status,
           code: "invalid-json-response",
           message: "Pairing response was not valid JSON",
@@ -430,6 +481,7 @@ export function createHubHttpClient(
       }
       if (!isPlainRecord(parsed)) {
         return err({
+          kind: "response-error",
           status: response.status,
           code: "invalid-response",
           message: "Malformed pairing response",
@@ -445,6 +497,7 @@ export function createHubHttpClient(
         typeof epoch !== "number"
       ) {
         return err({
+          kind: "response-error",
           status: response.status,
           code: "invalid-response",
           message: "Invalid paired device response",
@@ -465,6 +518,7 @@ export function createHubHttpClient(
         !Array.isArray(rawPeers)
       ) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Malformed peers response",
@@ -475,6 +529,7 @@ export function createHubHttpClient(
         const parsed = parseDeviceRecordJson(item);
         if (parsed === undefined) {
           return err({
+            kind: "response-error",
             status: 200,
             code: "invalid-response",
             message: "Invalid peer record in list",
@@ -498,6 +553,7 @@ export function createHubHttpClient(
         typeof releasedLeases !== "number"
       ) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Malformed revoke peer response",
@@ -522,6 +578,7 @@ export function createHubHttpClient(
         !Array.isArray(rawOps)
       ) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Malformed sync ops response",
@@ -532,6 +589,7 @@ export function createHubHttpClient(
         const parsed = parseSyncOp(rawOp);
         if (!parsed.ok) {
           return err({
+            kind: "response-error",
             status: 200,
             code: "invalid-response",
             message: "Invalid SyncOp in response",
@@ -560,6 +618,7 @@ export function createHubHttpClient(
         parsed = JSON.parse(new TextDecoder().decode(res.value.bytes));
       } catch {
         return err({
+          kind: "response-error",
           status: res.value.status,
           code: "invalid-json-response",
           message: "Invalid putBlob JSON response",
@@ -570,6 +629,7 @@ export function createHubHttpClient(
       }
       if (!isPlainRecord(parsed)) {
         return err({
+          kind: "response-error",
           status: res.value.status,
           code: "invalid-response",
           message: "Malformed putBlob response",
@@ -584,6 +644,7 @@ export function createHubHttpClient(
         typeof status !== "string"
       ) {
         return err({
+          kind: "response-error",
           status: res.value.status,
           code: "invalid-response",
           message: "Invalid putBlob fields",
@@ -623,6 +684,7 @@ export function createHubHttpClient(
         lease === undefined
       ) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Malformed worker lease response",
@@ -643,6 +705,7 @@ export function createHubHttpClient(
       const rawStageInput = res.value["stageInput"];
       if (!isPlainRecord(rawStageInput)) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Missing stageInput",
@@ -652,6 +715,7 @@ export function createHubHttpClient(
       const recordingId = rawStageInput["recordingId"];
       if (stage === undefined || typeof recordingId !== "string") {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Invalid stageInput metadata",
@@ -664,6 +728,7 @@ export function createHubHttpClient(
       );
       if (!sanitized.ok) {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: `Invalid stageInput: ${sanitized.error.kind}`,
@@ -678,6 +743,7 @@ export function createHubHttpClient(
       const artefactRevision = res.value["artefactRevision"];
       if (typeof artefactRevision !== "number") {
         return err({
+          kind: "response-error",
           status: 200,
           code: "invalid-response",
           message: "Missing artefactRevision",
