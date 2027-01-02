@@ -1,11 +1,11 @@
 import {
+  lstat,
   mkdir,
   open,
   readdir,
   readFile,
   rm,
   rmdir,
-  stat,
   unlink,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -819,13 +819,13 @@ export function createDesktopCaptureSupervisor(
           continue;
         }
         const sessionDir = join(deps.stagingRootDir, entryName);
-        let entryStat: Awaited<ReturnType<typeof stat>>;
+        let entryStat: Awaited<ReturnType<typeof lstat>>;
         try {
-          entryStat = await stat(sessionDir);
+          entryStat = await lstat(sessionDir);
         } catch {
           continue;
         }
-        if (!entryStat.isDirectory()) continue;
+        if (entryStat.isSymbolicLink() || !entryStat.isDirectory()) continue;
         if (isSessionProtectedFromRecovery(entryName)) {
           continue;
         }

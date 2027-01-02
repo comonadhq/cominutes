@@ -10,6 +10,7 @@ import {
   readFile,
   readlink,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2855,6 +2856,90 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
       releaseRecover?.();
       for (const handle of handlesToCleanup) {
         await handle.killAbruptly();
+      }
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("ignores symlink entries in stagingRootDir during recoverInterruptedSessions so live captures seal cleanly", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-symlink-rec-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    let flushedCount = 0;
+    let resolveEnoughFlushes: (() => void) | undefined;
+    const enoughFlushes = new Promise<void>((resolve) => {
+      resolveEnoughFlushes = resolve;
+    });
+
+    const supervisor = createDesktopCaptureSupervisor({
+      blobStore: fixture.blobStore,
+      vault: fixture.vault,
+      stagingRootDir: stagingDir,
+      platform: "linux",
+      runner: createSyntheticTestCaptureRunner(() => 15_000),
+      nowMs: () => 15_000,
+      onTelemetry(event) {
+        if (event.type === "chunk_flushed") {
+          flushedCount += 1;
+          if (flushedCount >= 6) {
+            resolveEnoughFlushes?.();
+          }
+        }
+      },
+    });
+
+    try {
+      await mkdir(stagingDir, { recursive: true });
+      const aliasPath = join(stagingDir, "link");
+      await symlink("active", aliasPath);
+
+      const started = await supervisor.startRecording({
+        sessionId: "active",
+        title: "Live Capture Behind Symlink",
+        flushIntervalMs: 100,
+      });
+      expect(started.ok).toBe(true);
+      expect(supervisor.getState().status).toBe("Recording");
+
+      const recovery = await supervisor.recoverInterruptedSessions();
+      expect(recovery).toEqual({
+        ok: true,
+        value: { recovered: [], failed: [] },
+      });
+      expect(supervisor.getState().status).toBe("Recording");
+      expect((await lstat(aliasPath)).isSymbolicLink()).toBe(true);
+
+      const notYetInVault = await fixture.vault.getRecording("capture:active");
+      expect(notYetInVault.ok).toBe(false);
+
+      await Promise.race([
+        enoughFlushes,
+        new Promise<void>((_, reject) => {
+          setTimeout(
+            () => reject(new Error("Timed out waiting for active flush ticks")),
+            5_000,
+          );
+        }),
+      ]);
+
+      const sealed = await supervisor.stopRecording();
+      expect(sealed.ok).toBe(true);
+      if (!sealed.ok) return;
+      expect(sealed.value.recordingId).toBe("capture:active");
+      expect(sealed.value.durationMs).toBeGreaterThanOrEqual(300);
+      expect(sealed.value.tracks).toHaveLength(2);
+      expect(supervisor.getState().status).toBe("Sealed");
+
+      const stored = await fixture.vault.getRecording("capture:active");
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+      expect(stored.value.durationMs).toBe(sealed.value.durationMs);
+      expect(stored.value.tracks).toHaveLength(2);
+    } finally {
+      if (supervisor.getState().status === "Recording") {
+        await supervisor.simulateCrashForTest();
       }
       fixture.close();
       await rm(workDir, { recursive: true, force: true });
