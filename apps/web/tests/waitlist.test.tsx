@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { subscribe } from "../api/waitlist";
+import endpoint from "../../../api/waitlist";
 import { act } from "react";
 import { mount, page } from "./dom";
 import { Waitlist } from "../src/Waitlist";
@@ -8,6 +9,9 @@ const domain = "example.com";
 const reader = "reader@" + domain;
 const site = "https://example.com";
 const config = { key: "fixture", topic: "release" };
+test("the Vercel route rejects a GET before contacting Resend", async () => {
+  expect((await endpoint.fetch(new Request(site))).status).toBe(405);
+});
 function post(data: unknown, origin = site) {
   return new Request(site + "/api/waitlist", {
     method: "POST",

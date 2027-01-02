@@ -51,11 +51,20 @@ test("[control:web-deploy] Vercel scopes multi-commit pushes to landing inputs",
     expect(ignored(other)).toBe(1);
     expect(ignored("")).toBe(1);
     git("branch", "main", base);
-    git("remote", "add", "origin", cwd);
     git("update-ref", "-d", "refs/remotes/origin/main");
+    git(
+      "config",
+      "url." + cwd + ".insteadOf",
+      "https://github.com/comonadhq/cominutes.git",
+    );
     expect(ignored("")).toBe(1);
-    const theme = commit("packages/ui/src/tokens/index.ts");
+    git("branch", "-f", "main", docs);
+    commit("apps/mobile/app.tsx");
+    expect(ignored("")).toBe(0);
+    const api = commit("api/waitlist.ts");
     expect(ignored(docs)).toBe(1);
+    const theme = commit("packages/ui/src/tokens/index.ts");
+    expect(ignored(api)).toBe(1);
     commit("formal/LocalOnlyBarrier.tla");
     expect(ignored(theme)).toBe(1);
   } finally {

@@ -52,7 +52,15 @@
       "obligation": "WEB-DEPLOY-1"
     },
     {
-      "path": "apps/web/vercel.json",
+      "path": "vercel.json",
+      "obligation": "WEB-DEPLOY-1"
+    },
+    {
+      "path": "api/waitlist.ts",
+      "obligation": "WEB-WAITLIST-1"
+    },
+    {
+      "path": "api/tsconfig.json",
       "obligation": "WEB-DEPLOY-1"
     },
     {
