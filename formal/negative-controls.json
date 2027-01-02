@@ -1,0 +1,40 @@
+{
+  "controls": [
+    {
+      "model": "WorkerFencing",
+      "file": "formal/WorkerFencing.tla",
+      "action": "Commit",
+      "original": "/\\ m.epoch = epoch /\\ m.epoch = activeEpoch",
+      "replacement": "/\\ TRUE",
+      "defect": "Dropping only the epoch guard lets a stale prior-epoch token commit after handover.",
+      "expect": {
+        "kind": "invariant",
+        "name": "NoStaleCommit"
+      }
+    },
+    {
+      "model": "LocalOnlyBarrier",
+      "file": "formal/LocalOnlyBarrier.tla",
+      "action": "CommitCloudAudio",
+      "original": "/\\ audioPolicy = \"CloudAllowed\" /\\ g = audioGen",
+      "replacement": "/\\ TRUE",
+      "defect": "In-flight cloud audio commits after downgrade to LocalOnly.",
+      "expect": {
+        "kind": "invariant",
+        "name": "NoForbiddenAudioCommit"
+      }
+    },
+    {
+      "model": "LocalOnlyBarrier",
+      "file": "formal/LocalOnlyBarrier.tla",
+      "action": "SendMirror",
+      "original": "/\\ visibility \\in MirrorOk",
+      "replacement": "/\\ TRUE",
+      "defect": "LocalOnly or HubMcpOnly data reaches the Mode 2 mirror.",
+      "expect": {
+        "kind": "invariant",
+        "name": "LocalOnlyOrHubMcpNeverMirrored"
+      }
+    }
+  ]
+}

@@ -3,7 +3,8 @@
   "specs": [
     "docs/bootstrap-spec.md",
     "docs/b02-s1-spec.md",
-    "docs/b02-s2-spec.md"
+    "docs/b02-s2-spec.md",
+    "docs/b05-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -12,6 +13,11 @@
     "packages/core/tests/blobs.test.ts",
     "packages/core/tests/sync.test.ts",
     "packages/core/tests/export.test.ts",
+    "packages/core/tests/queue.test.ts",
+    "packages/worker/tests/runner.test.ts",
+    "packages/worker/tests/providers.test.ts",
+    "packages/worker/tests/minutes.test.ts",
+    "packages/worker/tests/category-laws.test.ts",
     "apps/desktop/tests/security.test.ts",
     "apps/desktop/tests/bundle.test.ts",
     "tooling/release-workflow.test.ts",
@@ -24,11 +30,11 @@
     },
     {
       "criterion": "LOCALONLY-1",
-      "controls": ["local-only-barrier"]
+      "controls": ["local-only-barrier", "queue-local-only-barrier"]
     },
     {
       "criterion": "FENCING-1",
-      "controls": ["fencing-stale-reject"]
+      "controls": ["fencing-stale-reject", "queue-fencing-stale-reject"]
     },
     {
       "criterion": "HUB-1",
@@ -53,6 +59,24 @@
     {
       "criterion": "EXPORT-1",
       "controls": ["vault-export-restore"]
+    },
+    {
+      "criterion": "WORKERS-1",
+      "controls": [
+        "queue-routing-policy",
+        "worker-queue-fencing",
+        "b05-law-id-left",
+        "b05-law-id-right",
+        "b05-law-assoc"
+      ]
+    },
+    {
+      "criterion": "PROVIDERS-1",
+      "controls": ["provider-registry-locality"]
+    },
+    {
+      "criterion": "MINUTES-1",
+      "controls": ["minutes-citations"]
     }
   ],
   "exemptions": [
