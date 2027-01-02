@@ -17,6 +17,7 @@ export type ScopePathModule = {
 export type ScopePathDeps = {
   readonly pathMod?: ScopePathModule;
   readonly cwd?: () => string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly lstatSync?: (target: string) => ScopePathStat;
   readonly readlinkSync?: (target: string) => string;
   readonly realpathNative?: (target: string) => string;
@@ -32,6 +33,10 @@ function defaultReadlink(target: string): string {
   return String(readlinkSync(target));
 }
 
+function isUncRoot(root: string): boolean {
+  return root.length > 2 && root.startsWith("\\\\");
+}
+
 function normalizeWin32Root(rawRoot: string): string {
   const slashesFixed = rawRoot.replaceAll("/", "\\");
   if (
@@ -44,11 +49,7 @@ function normalizeWin32Root(rawRoot: string): string {
       ? `${drive}:\\`
       : `${drive}:${slashesFixed.slice(2)}`;
   }
-  if (
-    slashesFixed.length > 2 &&
-    slashesFixed.startsWith("\\\\") &&
-    !slashesFixed.endsWith("\\")
-  ) {
+  if (isUncRoot(slashesFixed) && !slashesFixed.endsWith("\\")) {
     return `${slashesFixed}\\`;
   }
   return slashesFixed;
@@ -71,6 +72,50 @@ function normalizeResolvedPath(
   return `${normalizedRoot}${rest}`;
 }
 
+function canonicalizeRoot(
+  root: string,
+  isWin32: boolean,
+  pathMod: ScopePathModule,
+  realpathNativeFn: (target: string) => string,
+): string {
+  if (!isWin32) {
+    return root;
+  }
+  const parsedRoot = pathMod.parse(root).root;
+  if (parsedRoot !== root || !isUncRoot(root)) {
+    return root;
+  }
+  try {
+    const real = normalizeResolvedPath(realpathNativeFn(root), true, pathMod);
+    const realRoot = pathMod.parse(real).root;
+    if (real === realRoot) {
+      return normalizeWin32Root(realRoot);
+    }
+    if (real.length > realRoot.length && real.endsWith("\\")) {
+      return real.slice(0, -1);
+    }
+    return real;
+  } catch {
+    return normalizeWin32Root(root).toLowerCase();
+  }
+}
+
+function lookupDriveCwd(
+  driveLetter: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const wanted = `=${driveLetter.toUpperCase()}:`;
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === wanted) {
+      const value = env[key];
+      if (typeof value === "string" && value.length > 0) {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
 function splitSegments(raw: string, isWin32: boolean): string[] {
   if (raw.length === 0) {
     return [];
@@ -83,6 +128,7 @@ function resolveRootAndSegments(
   baseDir: string,
   isWin32: boolean,
   pathMod: ScopePathModule,
+  env: Readonly<Record<string, string | undefined>>,
 ): { readonly root: string; readonly segments: string[] } {
   const parsedRoot = pathMod.parse(input).root;
   if (parsedRoot.length === 0) {
@@ -120,6 +166,23 @@ function resolveRootAndSegments(
         segments: splitSegments(remainder, true),
       };
     }
+    const driveCwd = lookupDriveCwd(targetDrive, env);
+    if (driveCwd !== undefined) {
+      const driveCwdRoot = pathMod.parse(driveCwd).root;
+      if (
+        driveCwdRoot.length >= 3 &&
+        driveCwdRoot[1] === ":" &&
+        (driveCwdRoot[0] ?? "").toUpperCase() === targetDrive
+      ) {
+        return {
+          root: `${targetDrive}:\\`,
+          segments: [
+            ...splitSegments(driveCwd.slice(driveCwdRoot.length), true),
+            ...splitSegments(remainder, true),
+          ],
+        };
+      }
+    }
     return {
       root: `${targetDrive}:\\`,
       segments: splitSegments(remainder, true),
@@ -146,13 +209,24 @@ function canonicalBaseDir(
   }
   const normalized = normalizeResolvedPath(resolved, isWin32, pathMod);
   const root = pathMod.parse(normalized).root;
+  const canonicalRoot = canonicalizeRoot(
+    root,
+    isWin32,
+    pathMod,
+    realpathNativeFn,
+  );
+  const withCanonicalRoot =
+    canonicalRoot !== root
+      ? `${canonicalRoot}${normalized.slice(root.length)}`
+      : normalized;
   if (
-    normalized.length > root.length &&
-    (normalized.endsWith("/") || (isWin32 && normalized.endsWith("\\")))
+    withCanonicalRoot.length > canonicalRoot.length &&
+    (withCanonicalRoot.endsWith("/") ||
+      (isWin32 && withCanonicalRoot.endsWith("\\")))
   ) {
-    return normalized.slice(0, -1);
+    return withCanonicalRoot.slice(0, -1);
   }
-  return normalized;
+  return withCanonicalRoot;
 }
 
 export function canonicalScopePath(
@@ -161,14 +235,26 @@ export function canonicalScopePath(
 ): string {
   const pathMod = deps?.pathMod ?? nodePath;
   const cwdFn = deps?.cwd ?? process.cwd;
+  const env = deps?.env ?? process.env;
   const lstatFn = deps?.lstatSync ?? lstatSync;
   const readlinkFn = deps?.readlinkSync ?? defaultReadlink;
   const realpathNativeFn = deps?.realpathNative ?? defaultRealpathNative;
   const isWin32 = pathMod.sep === "\\";
 
   const baseDir = canonicalBaseDir(cwdFn, realpathNativeFn, isWin32, pathMod);
-  const initial = resolveRootAndSegments(targetPath, baseDir, isWin32, pathMod);
-  let resolved = initial.root;
+  const initial = resolveRootAndSegments(
+    targetPath,
+    baseDir,
+    isWin32,
+    pathMod,
+    env,
+  );
+  let resolved = canonicalizeRoot(
+    initial.root,
+    isWin32,
+    pathMod,
+    realpathNativeFn,
+  );
   const queue = [...initial.segments];
   let hops = 0;
 
@@ -201,8 +287,14 @@ export function canonicalScopePath(
           resolved,
           isWin32,
           pathMod,
+          env,
         );
-        resolved = next.root;
+        resolved = canonicalizeRoot(
+          next.root,
+          isWin32,
+          pathMod,
+          realpathNativeFn,
+        );
         queue.unshift(...next.segments);
         continue;
       } catch {

@@ -2208,4 +2208,133 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       "/private/future",
     );
   });
+
+  test("resolves Windows cross-drive relative paths via env and canonicalizes UNC roots for lock coordination", async () => {
+    const missingFs = {
+      lstatSync: () => {
+        throw new Error("ENOENT");
+      },
+      readlinkSync: () => {
+        throw new Error("ENOENT");
+      },
+      realpathNative: () => {
+        throw new Error("ENOENT");
+      },
+    };
+
+    const crossDriveDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      env: { "=D:": "D:\\work" },
+      ...missingFs,
+    };
+    expect(canonicalScopePath("D:vault.sqlite", crossDriveDeps)).toBe(
+      canonicalScopePath("D:\\work\\vault.sqlite", crossDriveDeps),
+    );
+    expect(canonicalScopePath("D:vault.sqlite", crossDriveDeps)).toBe(
+      "D:\\work\\vault.sqlite",
+    );
+    expect(
+      canonicalScopePath("d:vault.sqlite", {
+        ...crossDriveDeps,
+        env: { "=d:": "d:\\work" },
+      }),
+    ).toBe("D:\\work\\vault.sqlite");
+    expect(canonicalScopePath("E:vault.sqlite", crossDriveDeps)).toBe(
+      "E:\\vault.sqlite",
+    );
+
+    const driveSymlinkDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      env: { "=D:": "D:\\alias" },
+      lstatSync: (target: string) => {
+        if (target === "D:\\alias") {
+          return { isSymbolicLink: () => true };
+        }
+        throw new Error("ENOENT");
+      },
+      readlinkSync: (target: string) => {
+        if (target === "D:\\alias") return "D:\\real\\sub";
+        throw new Error("ENOENT");
+      },
+      realpathNative: () => {
+        throw new Error("ENOENT");
+      },
+    };
+    expect(
+      canonicalScopePath("D:..\\future\\vault.sqlite", driveSymlinkDeps),
+    ).toBe("D:\\real\\future\\vault.sqlite");
+
+    const uncDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      lstatSync: () => {
+        throw new Error("ENOENT");
+      },
+      readlinkSync: () => {
+        throw new Error("ENOENT");
+      },
+      realpathNative: (target: string) => {
+        if (target.toLowerCase() === "\\\\server\\share\\") {
+          return "\\\\server\\share\\";
+        }
+        throw new Error("ENOENT");
+      },
+    };
+    const upperUncKey = canonicalScopePath(
+      "\\\\SERVER\\Share\\missing\\vault",
+      uncDeps,
+    );
+    const lowerUncKey = canonicalScopePath(
+      "\\\\server\\share\\missing\\vault",
+      uncDeps,
+    );
+    expect(upperUncKey).toBe(lowerUncKey);
+    expect(upperUncKey).toBe("\\\\server\\share\\missing\\vault");
+
+    const offlineUncDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      ...missingFs,
+    };
+    expect(
+      canonicalScopePath("\\\\SERVER\\Share\\missing\\vault", offlineUncDeps),
+    ).toBe(
+      canonicalScopePath("\\\\server\\share\\missing\\vault", offlineUncDeps),
+    );
+
+    const backingDir = mkdtempSync(join(tmpdir(), "cominutes-unc-barrier-"));
+    try {
+      const crypto = createNodeCryptoAdapter();
+      const baseFs = createBunBlobFsAdapter(backingDir);
+      let seqUpper = 0;
+      let seqLower = 0;
+      const storeUpper = createBlobStore({
+        fs: { ...baseFs, lockScopeKey: upperUncKey },
+        hash: crypto,
+        nextTempName: () => `tmp-unc-u-${++seqUpper}`,
+      });
+      const storeLower = createBlobStore({
+        fs: { ...baseFs, lockScopeKey: lowerUncKey },
+        hash: crypto,
+        nextTempName: () => `tmp-unc-l-${++seqLower}`,
+      });
+
+      const exclusive = await storeUpper.acquireExclusiveRestore();
+      let lowerDone = false;
+      const lowerPut = storeLower
+        .putBlob({ chunks: [new TextEncoder().encode("OggS-unc-lock")] })
+        .then((res) => {
+          lowerDone = true;
+          return res;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(lowerDone).toBe(false);
+      exclusive.release();
+      expect((await lowerPut).ok).toBe(true);
+    } finally {
+      rmSync(backingDir, { recursive: true, force: true });
+    }
+  });
 });
