@@ -3,9 +3,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -133,6 +135,84 @@ describe("Standalone cominutes-hubd Bun daemon [I2.2, I2.5, A4, A5, A6]", () => 
       rmSync(vaultDir, { recursive: true, force: true });
     }
   });
+
+  for (const startup of ["restart", "concurrent EEXIST"]) {
+    test.each(["corrupt DER", "mismatched key", "noncanonical base64"])(
+      `rejects a stored private key with %s on ${startup}`,
+      async (defect) => {
+        const vaultDir = mkdtempSync(join(tmpdir(), "cominutes-hubd-key-"));
+        const path = join(vaultDir, "hub-identity.json");
+        try {
+          const first = await startHubDaemon({ vaultDir, port: 0 });
+          if (!first.ok) throw new Error("Initial daemon start failed");
+          const { identity } = first.value;
+          expect((await first.value.stop()).ok).toBe(true);
+          const privateKeyDerBase64 =
+            defect === "corrupt DER"
+              ? "AQID"
+              : defect === "mismatched key"
+                ? Buffer.from(
+                    createNodeEd25519CryptoAdapter().generateEd25519KeyPair()
+                      .privateKeyDer,
+                  ).toString("base64")
+                : `${Buffer.from(identity.privateKeyDer).toString("base64")}!`;
+          const bytes = Buffer.from(
+            JSON.stringify({
+              version: 1,
+              deviceId: identity.deviceId,
+              publicKeyHex: identity.publicKeyHex,
+              privateKeyDerBase64,
+            }),
+          );
+          const id = parseListenerHandleId("hubd-key-check");
+          if (!id.ok) throw new Error("Invalid listener ID");
+          const listener = createBunHttpListenerFactory({
+            id: id.value,
+            route: "loopback",
+            hostname: "127.0.0.1",
+            port: 0,
+          });
+          const bind = spyOn(listener, "start");
+          if (startup === "restart") writeFileSync(path, bytes);
+          else unlinkSync(path);
+          const pending = startHubDaemon({ vaultDir, listeners: [listener] });
+          if (startup === "concurrent EEXIST") {
+            writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+          }
+          const started = await pending;
+          try {
+            expect(
+              started.ok
+                ? started.value.hub.getState().status
+                : started.error.kind,
+            ).toBe("storage-error");
+            expect(bind).toHaveBeenCalledTimes(0);
+            expect(readFileSync(path).equals(bytes)).toBe(true);
+            const sql = createBunSqliteAdapter(join(vaultDir, "vault.sqlite"));
+            try {
+              expect(
+                await sql.get(
+                  "SELECT active_state, active_controller_id FROM hub_meta WHERE singleton = 1",
+                ),
+              ).toEqual({
+                ok: true,
+                value: {
+                  active_state: "ClientOnly",
+                  active_controller_id: null,
+                },
+              });
+            } finally {
+              sql.close();
+            }
+          } finally {
+            if (started.ok) await started.value.stop();
+          }
+        } finally {
+          rmSync(vaultDir, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 
   test.each(["directory", "symlink", "invalid JSON"])(
     "rejects a hub identity stored as %s",

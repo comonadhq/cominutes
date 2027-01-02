@@ -341,11 +341,25 @@ async function loadHubIdentity(
           message: "hub-identity.json DeviceId does not match public key",
         });
       }
-      const privateKeyDer = new Uint8Array(Buffer.from(pkcs8Base64, "base64"));
+      const privateKeyDer = Buffer.from(pkcs8Base64, "base64");
+      if (privateKeyDer.toString("base64") !== pkcs8Base64) {
+        return err({
+          kind: "storage-error",
+          message: "hub-identity.json private key must use canonical base64",
+        });
+      }
+      const probe = Buffer.from("cominutes-hubd identity check");
+      const signature = crypto.signEd25519(probe, privateKeyDer);
+      if (!crypto.verifyEd25519(probe, signature, keyRes.value)) {
+        return err({
+          kind: "storage-error",
+          message: "hub-identity.json private key does not match public key",
+        });
+      }
       return ok({
         deviceId: idRes.value,
         publicKeyHex: keyRes.value,
-        privateKeyDer,
+        privateKeyDer: new Uint8Array(privateKeyDer),
       });
     } finally {
       await file.close();
