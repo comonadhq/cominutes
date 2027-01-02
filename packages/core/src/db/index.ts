@@ -21,6 +21,7 @@ export {
   type CreateRecordingInput,
   type RecordingRecord,
   type RecordingTrack,
+  type RestoreTransactionError,
   type RestoreVaultSnapshotInput,
   type TranscriptSearchHit,
   type TranscriptSegmentInput,
@@ -29,5 +30,6 @@ export {
   type VaultRepository,
   type VaultRepositoryError,
   type VaultRepositoryOptions,
+  type VaultRestoreContext,
   type VaultSnapshot,
 } from "./repository";

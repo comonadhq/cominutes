@@ -24,6 +24,8 @@ export {
   type BlobStore,
   type BlobStoreDeps,
   type BlobStoreError,
+  type ExclusiveBlobStore,
+  type ExclusiveRestoreHandle,
   type PutBlobInput,
 } from "./store";
 export {

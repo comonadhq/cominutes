@@ -7,6 +7,8 @@ import {
   type BlobStoreError,
   type BlobVerified,
   type CryptoHashAdapter,
+  type ExclusiveBlobStore,
+  type ExclusiveRestoreHandle,
   type WaveformPeaks,
 } from "../blobs/index";
 import {
@@ -19,6 +21,7 @@ import {
   type VaultRepositoryError,
 } from "../db/index";
 import {
+  deriveDeviceId,
   parseDeviceId,
   parseEd25519PublicKeyHex,
   type DeviceRecord,
@@ -1305,49 +1308,20 @@ async function restoreVaultLocked(
     return err({ kind: "repository-error", error: initRes.error });
   }
 
-  const existingSnapshot = await deps.repository.readVaultSnapshot();
-  if (!existingSnapshot.ok) {
-    return err({ kind: "repository-error", error: existingSnapshot.error });
-  }
-  const hasLiveBlobs = existingSnapshot.value.blobs.some(
-    (b) => b.status !== "Quarantined",
-  );
-  if (
-    hasLiveBlobs ||
-    existingSnapshot.value.recordings.length > 0 ||
-    existingSnapshot.value.transcriptSegments.length > 0 ||
-    existingSnapshot.value.devices.length > 0 ||
-    existingSnapshot.value.syncOps.length > 0 ||
-    existingSnapshot.value.ftsIndexRowCount > 0
-  ) {
-    return err({ kind: "target-vault-not-empty" });
-  }
-
   const integrityRes = validateArchiveReferentialIntegrity(archive);
   if (!integrityRes.ok) return integrityRes;
   const syncLog = integrityRes.value;
 
-  for (const entry of archive.payload.blobs) {
-    const hasRes = await deps.blobStore.hasBlob(entry.blobId);
-    if (!hasRes.ok) {
-      return err({ kind: "blob-store-error", error: hasRes.error });
-    }
-    if (hasRes.value) {
-      const checkExisting = await deps.blobStore.getVerifiedBlob(entry.blobId);
-      if (!checkExisting.ok && checkExisting.error.kind === "quarantined") {
-        return err({ kind: "target-blob-corrupt", blobId: entry.blobId });
+  const decodedBlobs: Array<{
+    readonly entry: VaultArchiveBlobEntry;
+    readonly bytes: Uint8Array;
+  }> = [];
+  let precheckTamperedBlob:
+    | {
+        readonly entry: VaultArchiveBlobEntry;
+        readonly bytes: Uint8Array;
       }
-      return err({ kind: "target-vault-not-empty" });
-    }
-  }
-
-  const hasAnyTargetBlobs = await deps.blobStore.hasAnyBlobs();
-  if (!hasAnyTargetBlobs.ok) {
-    return err({ kind: "blob-store-error", error: hasAnyTargetBlobs.error });
-  }
-  if (hasAnyTargetBlobs.value) {
-    return err({ kind: "target-vault-not-empty" });
-  }
+    | undefined;
 
   for (const entry of archive.payload.blobs) {
     const decoded = decodeBase64(entry.bytesBase64);
@@ -1360,32 +1334,8 @@ async function restoreVaultLocked(
     const bytes = decoded.value;
     const actualHex = await deps.hash.sha256Hex([bytes]);
     if (actualHex !== entry.blobId) {
-      const quarantineRes = await deps.blobStore.putBlob({
-        chunks: [bytes],
-        expectedBlobId: entry.blobId,
-      });
-      if (!quarantineRes.ok && quarantineRes.error.kind === "quarantined") {
-        const recordRes = await deps.repository.recordBlobQuarantineEvent(
-          quarantineRes.error.state,
-          bytes.byteLength,
-          deps.restoredAtMs,
-        );
-        if (!recordRes.ok) {
-          return err({ kind: "repository-error", error: recordRes.error });
-        }
-        return err({
-          kind: "blob-tampered",
-          expectedBlobId: entry.blobId,
-          quarantined: quarantineRes.error.state,
-        });
-      }
-      if (!quarantineRes.ok) {
-        return err({ kind: "blob-store-error", error: quarantineRes.error });
-      }
-      return err({
-        kind: "invalid-archive",
-        message: "Blob hash verification failed unexpectedly",
-      });
+      precheckTamperedBlob = { entry, bytes };
+      break;
     }
     if (bytes.byteLength !== entry.byteLength) {
       return err({
@@ -1393,34 +1343,50 @@ async function restoreVaultLocked(
         message: "Decoded blob byte length disagrees with manifest",
       });
     }
+    decodedBlobs.push({ entry, bytes });
   }
 
-  const actualDigestRes = await computeEnvelopeDigest(
-    {
-      format: archive.format,
-      version: archive.version,
-      exportedAtMs: archive.exportedAtMs,
-      hostedServicesEnabled: archive.hostedServicesEnabled,
-      manifest: {
-        blobCount: archive.manifest.blobCount,
-        totalBlobBytes: archive.manifest.totalBlobBytes,
-        recordingCount: archive.manifest.recordingCount,
-        transcriptSegmentCount: archive.manifest.transcriptSegmentCount,
-        deviceCount: archive.manifest.deviceCount,
-        syncOpCount: archive.manifest.syncOpCount,
-        blobIds: archive.manifest.blobIds,
+  if (precheckTamperedBlob === undefined) {
+    const actualDigestRes = await computeEnvelopeDigest(
+      {
+        format: archive.format,
+        version: archive.version,
+        exportedAtMs: archive.exportedAtMs,
+        hostedServicesEnabled: archive.hostedServicesEnabled,
+        manifest: {
+          blobCount: archive.manifest.blobCount,
+          totalBlobBytes: archive.manifest.totalBlobBytes,
+          recordingCount: archive.manifest.recordingCount,
+          transcriptSegmentCount: archive.manifest.transcriptSegmentCount,
+          deviceCount: archive.manifest.deviceCount,
+          syncOpCount: archive.manifest.syncOpCount,
+          blobIds: archive.manifest.blobIds,
+        },
+        payload: archive.payload,
       },
-      payload: archive.payload,
-    },
-    deps.hash,
-  );
-  if (!actualDigestRes.ok) return actualDigestRes;
-  if (actualDigestRes.value !== archive.manifest.contentSha256) {
-    return err({
-      kind: "manifest-tampered",
-      expectedDigest: archive.manifest.contentSha256,
-      actualDigest: actualDigestRes.value,
-    });
+      deps.hash,
+    );
+    if (!actualDigestRes.ok) return actualDigestRes;
+    if (actualDigestRes.value !== archive.manifest.contentSha256) {
+      return err({
+        kind: "manifest-tampered",
+        expectedDigest: archive.manifest.contentSha256,
+        actualDigest: actualDigestRes.value,
+      });
+    }
+
+    for (const device of archive.payload.devices) {
+      const derived = await deriveDeviceId(device.publicKeyHex, deps.hash);
+      if (!derived.ok || derived.value !== device.deviceId) {
+        return err({
+          kind: "repository-error",
+          error: {
+            kind: "invalid-device",
+            message: "DeviceId does not match Ed25519 public key",
+          },
+        });
+      }
+    }
   }
 
   const tombstonedIds = new Set(
@@ -1434,122 +1400,284 @@ async function restoreVaultLocked(
   );
 
   const writtenBlobIds: BlobId[] = [];
-  const verifiedBlobs: Array<{
-    readonly blob: BlobVerified;
-    readonly createdAtMs: number;
-  }> = [];
+  let exclusive: ExclusiveRestoreHandle | undefined;
+  let exclusiveReleasedInTx = false;
+  let pendingQuarantine:
+    | {
+        readonly state: BlobQuarantined;
+        readonly byteLength: number;
+        readonly failOnAuditError: boolean;
+      }
+    | undefined;
 
-  const failWithCleanup = async (
+  const cleanupWrittenBlobs = async (
+    store: ExclusiveBlobStore,
     cause: VaultArchiveError,
-  ): Promise<Result<RestoreVaultReport, VaultArchiveError>> => {
+  ): Promise<VaultArchiveError> => {
     const cleanupErrors: BlobCleanupFailure[] = [];
     for (const blobId of writtenBlobIds) {
-      const removed = await deps.blobStore.removeBlob(blobId);
+      const removed = await store.removeBlob(blobId);
       if (!removed.ok) {
         cleanupErrors.push({ blobId, error: removed.error });
       }
     }
+    writtenBlobIds.length = 0;
     if (cleanupErrors.length > 0) {
-      return err({
+      return {
         kind: "restore-cleanup-failed",
         cause,
         cleanupErrors,
-      });
+      };
     }
-    return err(cause);
+    return cause;
   };
 
-  for (const entry of archive.payload.blobs) {
-    const decoded = decodeBase64(entry.bytesBase64);
-    if (!decoded.ok) {
-      return failWithCleanup({
-        kind: "invalid-archive",
-        message: "Failed decoding verified base64 blob",
-      });
-    }
-    const stored = await deps.blobStore.putBlob({
-      chunks: [decoded.value],
-      expectedBlobId: entry.blobId,
-      rejectIfExists: true,
-    });
-    if (!stored.ok) {
-      if (stored.error.kind === "already-exists") {
-        return failWithCleanup({ kind: "target-vault-not-empty" });
+  let outcome: Result<RestoreVaultReport, VaultArchiveError>;
+  try {
+    const txRes = await deps.repository.runRestoreTransaction<
+      RestoreVaultReport,
+      VaultArchiveError
+    >(async (ctx) => {
+      const hasLiveRes = await ctx.hasAnyLiveData();
+      if (!hasLiveRes.ok) {
+        return err({ kind: "repository-error", error: hasLiveRes.error });
       }
-      if (stored.error.kind === "quarantined") {
-        await deps.repository.recordBlobQuarantineEvent(
-          stored.error.state,
-          decoded.value.byteLength,
-          deps.restoredAtMs,
+      if (hasLiveRes.value) {
+        return err({ kind: "target-vault-not-empty" });
+      }
+
+      const handle = await deps.blobStore.acquireExclusiveRestore();
+      exclusive = handle;
+
+      const abortInsideTx = async (
+        cause: VaultArchiveError,
+      ): Promise<Result<RestoreVaultReport, VaultArchiveError>> => {
+        const finalError = await cleanupWrittenBlobs(handle.store, cause);
+        exclusiveReleasedInTx = true;
+        handle.release();
+        return err(finalError);
+      };
+
+      for (const entry of archive.payload.blobs) {
+        const hasRes = await handle.store.hasBlob(entry.blobId);
+        if (!hasRes.ok) {
+          return abortInsideTx({
+            kind: "blob-store-error",
+            error: hasRes.error,
+          });
+        }
+        if (hasRes.value) {
+          const checkExisting = await handle.store.getVerifiedBlob(
+            entry.blobId,
+          );
+          if (!checkExisting.ok && checkExisting.error.kind === "quarantined") {
+            return abortInsideTx({
+              kind: "target-blob-corrupt",
+              blobId: entry.blobId,
+            });
+          }
+          return abortInsideTx({ kind: "target-vault-not-empty" });
+        }
+      }
+
+      const hasAnyTargetBlobs = await handle.store.hasAnyBlobs();
+      if (!hasAnyTargetBlobs.ok) {
+        return abortInsideTx({
+          kind: "blob-store-error",
+          error: hasAnyTargetBlobs.error,
+        });
+      }
+      if (hasAnyTargetBlobs.value) {
+        return abortInsideTx({ kind: "target-vault-not-empty" });
+      }
+
+      if (precheckTamperedBlob !== undefined) {
+        const quarantineRes = await handle.store.putBlob({
+          chunks: [precheckTamperedBlob.bytes],
+          expectedBlobId: precheckTamperedBlob.entry.blobId,
+        });
+        if (!quarantineRes.ok && quarantineRes.error.kind === "quarantined") {
+          pendingQuarantine = {
+            state: quarantineRes.error.state,
+            byteLength: precheckTamperedBlob.bytes.byteLength,
+            failOnAuditError: true,
+          };
+          return abortInsideTx({
+            kind: "blob-tampered",
+            expectedBlobId: precheckTamperedBlob.entry.blobId,
+            quarantined: quarantineRes.error.state,
+          });
+        }
+        if (!quarantineRes.ok) {
+          return abortInsideTx({
+            kind: "blob-store-error",
+            error: quarantineRes.error,
+          });
+        }
+        return abortInsideTx({
+          kind: "invalid-archive",
+          message: "Blob hash verification failed unexpectedly",
+        });
+      }
+
+      const verifiedBlobs: Array<{
+        readonly blob: BlobVerified;
+        readonly createdAtMs: number;
+      }> = [];
+
+      for (const item of decodedBlobs) {
+        const stored = await handle.store.putBlob({
+          chunks: [item.bytes],
+          expectedBlobId: item.entry.blobId,
+          rejectIfExists: true,
+        });
+        if (!stored.ok) {
+          if (stored.error.kind === "already-exists") {
+            return abortInsideTx({ kind: "target-vault-not-empty" });
+          }
+          if (stored.error.kind === "quarantined") {
+            pendingQuarantine = {
+              state: stored.error.state,
+              byteLength: item.bytes.byteLength,
+              failOnAuditError: false,
+            };
+            return abortInsideTx({
+              kind: "blob-tampered",
+              expectedBlobId: item.entry.blobId,
+              quarantined: stored.error.state,
+            });
+          }
+          return abortInsideTx({
+            kind: "blob-store-error",
+            error: stored.error,
+          });
+        }
+        writtenBlobIds.push(stored.value.blobId);
+
+        const verifiedOnDisk = await handle.store.getVerifiedBlob(
+          item.entry.blobId,
         );
-        return failWithCleanup({
-          kind: "blob-tampered",
-          expectedBlobId: entry.blobId,
-          quarantined: stored.error.state,
+        if (!verifiedOnDisk.ok) {
+          if (verifiedOnDisk.error.kind === "quarantined") {
+            pendingQuarantine = {
+              state: verifiedOnDisk.error.state,
+              byteLength: item.bytes.byteLength,
+              failOnAuditError: false,
+            };
+            return abortInsideTx({
+              kind: "blob-tampered",
+              expectedBlobId: item.entry.blobId,
+              quarantined: verifiedOnDisk.error.state,
+            });
+          }
+          return abortInsideTx({
+            kind: "blob-store-error",
+            error: verifiedOnDisk.error,
+          });
+        }
+        if (verifiedOnDisk.value.byteLength !== item.entry.byteLength) {
+          return abortInsideTx({
+            kind: "target-blob-corrupt",
+            blobId: item.entry.blobId,
+          });
+        }
+
+        verifiedBlobs.push({
+          blob: stored.value,
+          createdAtMs: item.entry.createdAtMs,
         });
       }
-      return failWithCleanup({ kind: "blob-store-error", error: stored.error });
-    }
-    writtenBlobIds.push(stored.value.blobId);
 
-    const verifiedOnDisk = await deps.blobStore.getVerifiedBlob(entry.blobId);
-    if (!verifiedOnDisk.ok) {
-      if (verifiedOnDisk.error.kind === "quarantined") {
-        return failWithCleanup({
-          kind: "blob-tampered",
-          expectedBlobId: entry.blobId,
-          quarantined: verifiedOnDisk.error.state,
+      const writeRes = await ctx.writeSnapshot({
+        blobs: verifiedBlobs,
+        recordings: liveRecordings,
+        transcriptSegments: liveSegments,
+        devices: archive.payload.devices,
+        syncOps: archive.payload.syncOps,
+      });
+      if (!writeRes.ok) {
+        if (writeRes.error.kind === "target-vault-not-empty") {
+          return abortInsideTx({ kind: "target-vault-not-empty" });
+        }
+        if (writeRes.error.kind === "sync-op-conflict") {
+          return abortInsideTx({
+            kind: "sync-op-conflict",
+            opId: writeRes.error.opId,
+          });
+        }
+        return abortInsideTx({
+          kind: "repository-error",
+          error: writeRes.error,
         });
       }
-      return failWithCleanup({
-        kind: "blob-store-error",
-        error: verifiedOnDisk.error,
-      });
-    }
-    if (verifiedOnDisk.value.byteLength !== entry.byteLength) {
-      return failWithCleanup({
-        kind: "target-blob-corrupt",
-        blobId: entry.blobId,
-      });
-    }
 
-    verifiedBlobs.push({
-      blob: stored.value,
-      createdAtMs: entry.createdAtMs,
+      return ok({
+        blobCount: verifiedBlobs.length,
+        recordingCount: liveRecordings.length,
+        transcriptSegmentCount: liveSegments.length,
+        deviceCount: archive.payload.devices.length,
+        syncOpCount: archive.payload.syncOps.length,
+        syncLog,
+      });
     });
+
+    if (txRes.ok) {
+      outcome = txRes;
+    } else {
+      switch (txRes.error.kind) {
+        case "callback-error":
+          outcome = err(txRes.error.error);
+          break;
+        case "sql-error": {
+          const baseErr: VaultArchiveError = {
+            kind: "repository-error",
+            error: txRes.error.error,
+          };
+          if (exclusive !== undefined && !exclusiveReleasedInTx) {
+            const cleanedErr = await cleanupWrittenBlobs(
+              exclusive.store,
+              baseErr,
+            );
+            outcome = err(cleanedErr);
+          } else {
+            outcome = err(baseErr);
+          }
+          break;
+        }
+        default: {
+          const exhaustive: never = txRes.error;
+          outcome = err(exhaustive);
+        }
+      }
+    }
+  } catch (cause) {
+    if (exclusive !== undefined && !exclusiveReleasedInTx) {
+      const baseErr: VaultArchiveError = {
+        kind: "repository-error",
+        error: {
+          kind: "sql-error",
+          message: cause instanceof Error ? cause.message : String(cause),
+        },
+      };
+      await cleanupWrittenBlobs(exclusive.store, baseErr);
+    }
+    throw cause;
+  } finally {
+    exclusive?.release();
   }
 
-  const commitRes = await deps.repository.restoreVaultSnapshot({
-    blobs: verifiedBlobs,
-    recordings: liveRecordings,
-    transcriptSegments: liveSegments,
-    devices: archive.payload.devices,
-    syncOps: archive.payload.syncOps,
-  });
-  if (!commitRes.ok) {
-    if (commitRes.error.kind === "target-vault-not-empty") {
-      return failWithCleanup({ kind: "target-vault-not-empty" });
+  if (pendingQuarantine !== undefined) {
+    const recordRes = await deps.repository.recordBlobQuarantineEvent(
+      pendingQuarantine.state,
+      pendingQuarantine.byteLength,
+      deps.restoredAtMs,
+    );
+    if (!recordRes.ok && pendingQuarantine.failOnAuditError) {
+      return err({ kind: "repository-error", error: recordRes.error });
     }
-    if (commitRes.error.kind === "sync-op-conflict") {
-      return failWithCleanup({
-        kind: "sync-op-conflict",
-        opId: commitRes.error.opId,
-      });
-    }
-    return failWithCleanup({
-      kind: "repository-error",
-      error: commitRes.error,
-    });
   }
 
-  return ok({
-    blobCount: verifiedBlobs.length,
-    recordingCount: liveRecordings.length,
-    transcriptSegmentCount: liveSegments.length,
-    deviceCount: archive.payload.devices.length,
-    syncOpCount: archive.payload.syncOps.length,
-    syncLog,
-  });
+  return outcome;
 }
 
 export async function restoreVault(

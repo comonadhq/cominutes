@@ -1554,7 +1554,8 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
   test("concurrent restore finishing between preflight and putBlob returns target-vault-not-empty and preserves committed blob", async () => {
     const source = createTestVault();
     const targetMemFs = createMemoryFs();
-    const targetSql = createMemorySqliteAdapter();
+    const targetSqlA = createMemorySqliteAdapter();
+    const targetSqlB = createMemorySqliteAdapter();
     try {
       expect((await source.repository.initialize()).ok).toBe(true);
       const bytes = new TextEncoder().encode("OggS-concurrent-restore-blob");
@@ -1601,7 +1602,7 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
         nextTempName: () => `tmp-b-${++tmpSeq}`,
       });
       const repoB = createVaultRepository({
-        ...targetSql,
+        ...targetSqlB,
         lockScopeKey: "race-b-db",
       });
 
@@ -1629,7 +1630,7 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
         nextTempName: () => `tmp-a-${++tmpSeq}`,
       });
       const repoA = createVaultRepository({
-        ...targetSql,
+        ...targetSqlA,
         lockScopeKey: "race-a-db",
       });
 
@@ -1649,7 +1650,8 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
       expect(recs.value.length).toBe(1);
     } finally {
       source.sql.close();
-      targetSql.close();
+      targetSqlA.close();
+      targetSqlB.close();
     }
   });
 
@@ -2070,7 +2072,8 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
   test("two-instance restore racing right before exclusive promotion never deletes the winning restore's committed blob", async () => {
     const source = createTestVault();
     const targetMemFs = createMemoryFs();
-    const targetSql = createMemorySqliteAdapter();
+    const targetSqlA = createMemorySqliteAdapter();
+    const targetSqlB = createMemorySqliteAdapter();
     try {
       expect((await source.repository.initialize()).ok).toBe(true);
       const bytes = new TextEncoder().encode("OggS-exclusive-promotion-blob");
@@ -2117,7 +2120,7 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
         nextTempName: () => `tmp-excl-b-${++tmpSeq}`,
       });
       const repoB = createVaultRepository({
-        ...targetSql,
+        ...targetSqlB,
         lockScopeKey: "proc-b-db",
       });
 
@@ -2145,7 +2148,7 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
         nextTempName: () => `tmp-excl-a-${++tmpSeq}`,
       });
       const repoA = createVaultRepository({
-        ...targetSql,
+        ...targetSqlA,
         lockScopeKey: "proc-a-db",
       });
 
@@ -2161,7 +2164,8 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
       expect(readB).toEqual(ok(bytes));
     } finally {
       source.sql.close();
-      targetSql.close();
+      targetSqlA.close();
+      targetSqlB.close();
     }
   });
 
@@ -2831,6 +2835,453 @@ describe("Vault export and restore engine (I2.9, A3) [control:vault-export-resto
     } finally {
       source.sql.close();
       target.sql.close();
+    }
+  });
+
+  test("coordinates failing restore rollback with ordinary writer so committed tracks never lose their blob", async () => {
+    const source = createTestVault();
+    const targetMemFs = createMemoryFs();
+    const targetSql = createMemorySqliteAdapter();
+    try {
+      expect((await source.repository.initialize()).ok).toBe(true);
+      const blob1Bytes = new TextEncoder().encode("OggS-shared-blob-01");
+      const blob2Bytes = new TextEncoder().encode("OggS-shared-blob-02");
+      const blob1 = await source.blobStore.putBlob({ chunks: [blob1Bytes] });
+      const blob2 = await source.blobStore.putBlob({ chunks: [blob2Bytes] });
+      expect(blob1.ok && blob2.ok).toBe(true);
+      if (!blob1.ok || !blob2.ok) return;
+
+      expect(
+        (await source.repository.recordBlob(blob1.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (await source.repository.recordBlob(blob2.value, 1_700_000_000_100)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.createRecording({
+            recordingId: "rec-archive",
+            title: "Archive recording",
+            source: "desktop_macos",
+            durationMs: 2000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.attachTrack({
+            recordingId: "rec-archive",
+            trackRole: "local_mic",
+            blobId: blob1.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.attachTrack({
+            recordingId: "rec-archive",
+            trackRole: "system_audio",
+            blobId: blob2.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: source.blobStore,
+        repository: source.repository,
+        hash: sha256Adapter,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+
+      const firstEntry = exported.value.payload.blobs[0];
+      expect(firstEntry).toBeDefined();
+      if (firstEntry === undefined) return;
+      const firstBytes =
+        firstEntry.blobId === blob1.value.blobId ? blob1Bytes : blob2Bytes;
+
+      const targetRepo = createVaultRepository(targetSql);
+      expect((await targetRepo.initialize()).ok).toBe(true);
+
+      let tmpSeq = 0;
+      const sharedWriterStore = createBlobStore({
+        fs: { ...targetMemFs.adapter, lockScopeKey: "shared-coord-root" },
+        hash: sha256Adapter,
+        nextTempName: () => `tmp-shared-writer-${++tmpSeq}`,
+      });
+
+      let sharedWriterPromise: Promise<void> | undefined;
+      let promoteCount = 0;
+      const restoreFsShared: BlobFsAdapter = {
+        ...targetMemFs.adapter,
+        lockScopeKey: "shared-coord-root",
+        async promoteExclusive(from, to) {
+          promoteCount++;
+          if (promoteCount === 1) {
+            return targetMemFs.adapter.promoteExclusive(from, to);
+          }
+          sharedWriterPromise = (async () => {
+            const put = await sharedWriterStore.putBlob({
+              chunks: [firstBytes],
+            });
+            expect(put.ok).toBe(true);
+            if (!put.ok) return;
+            expect(
+              (await targetRepo.recordBlob(put.value, 1_700_000_050_000)).ok,
+            ).toBe(true);
+            expect(
+              (
+                await targetRepo.createRecording({
+                  recordingId: "rec-ordinary-writer",
+                  title: "Ordinary concurrent write",
+                  source: "desktop_macos",
+                  durationMs: 1500,
+                  createdAtMs: 1_700_000_050_000,
+                })
+              ).ok,
+            ).toBe(true);
+            expect(
+              (
+                await targetRepo.attachTrack({
+                  recordingId: "rec-ordinary-writer",
+                  trackRole: "local_mic",
+                  blobId: put.value.blobId,
+                })
+              ).ok,
+            ).toBe(true);
+          })();
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          return err({
+            kind: "io-error",
+            path: to,
+            message: "injected second blob promote failure",
+          });
+        },
+      };
+      const coordRestoreStore = createBlobStore({
+        fs: restoreFsShared,
+        hash: sha256Adapter,
+        nextTempName: () => `tmp-coord-restore-${++tmpSeq}`,
+      });
+
+      const restoreRes = await restoreVault(exported.value, {
+        blobStore: coordRestoreStore,
+        repository: targetRepo,
+        hash: sha256Adapter,
+        restoredAtMs: 1_700_000_060_000,
+      });
+      expect(restoreRes.ok).toBe(false);
+      expect(sharedWriterPromise).toBeDefined();
+      await sharedWriterPromise;
+
+      const rec = await targetRepo.getRecording("rec-ordinary-writer");
+      expect(rec.ok).toBe(true);
+      if (!rec.ok) return;
+      expect(rec.value.tracks.length).toBe(1);
+      const trackBlobId = rec.value.tracks[0]?.blobId;
+      expect(trackBlobId).toBe(firstEntry.blobId);
+      if (trackBlobId === undefined) return;
+      expect(await sharedWriterStore.getVerifiedBlob(trackBlobId)).toEqual(
+        ok(firstBytes),
+      );
+    } finally {
+      source.sql.close();
+      targetSql.close();
+    }
+  });
+
+  test("coordinates COMMIT-failure rollback with ordinary writer so committed tracks stay readable", async () => {
+    const source = createTestVault();
+    const targetMemFs = createMemoryFs();
+    const targetRawSql = createMemorySqliteAdapter();
+    try {
+      expect((await source.repository.initialize()).ok).toBe(true);
+      const bytes = new TextEncoder().encode("OggS-commit-rollback-race");
+      const blob = await source.blobStore.putBlob({ chunks: [bytes] });
+      expect(blob.ok).toBe(true);
+      if (!blob.ok) return;
+
+      expect(
+        (await source.repository.recordBlob(blob.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.createRecording({
+            recordingId: "rec-commit-race",
+            title: "Commit race",
+            source: "desktop_macos",
+            durationMs: 1000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.attachTrack({
+            recordingId: "rec-commit-race",
+            trackRole: "local_mic",
+            blobId: blob.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: source.blobStore,
+        repository: source.repository,
+        hash: sha256Adapter,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+
+      const scopeKey = "commit-fail-race-root";
+      let tmpSeq = 0;
+      const restoreStore = createBlobStore({
+        fs: { ...targetMemFs.adapter, lockScopeKey: scopeKey },
+        hash: sha256Adapter,
+        nextTempName: () => `tmp-cf-r-${++tmpSeq}`,
+      });
+      const writerStore = createBlobStore({
+        fs: { ...targetMemFs.adapter, lockScopeKey: scopeKey },
+        hash: sha256Adapter,
+        nextTempName: () => `tmp-cf-w-${++tmpSeq}`,
+      });
+
+      const writerRepo = createVaultRepository(targetRawSql);
+      expect((await writerRepo.initialize()).ok).toBe(true);
+
+      let writerPromise: Promise<void> | undefined;
+      let failNextRestoreCommit = true;
+      const commitFailSql: SqlAdapter = {
+        ...targetRawSql,
+        async transaction<A, E>(
+          fn: (tx: SqlExecutor) => Promise<Result<A, E>>,
+        ): Promise<Result<A, E | SqlError>> {
+          let sawBlobInsert = false;
+          const inner = await targetRawSql.transaction<
+            A,
+            E | { readonly kind: "forced-commit-fail" }
+          >(async (tx) => {
+            const trackingTx: SqlExecutor = {
+              ...tx,
+              run(sql, params) {
+                if (sql.includes("INTO blobs")) {
+                  sawBlobInsert = true;
+                }
+                return tx.run(sql, params);
+              },
+            };
+            const res = await fn(trackingTx);
+            if (res.ok && sawBlobInsert && failNextRestoreCommit) {
+              failNextRestoreCommit = false;
+              return err({ kind: "forced-commit-fail" });
+            }
+            return res;
+          });
+          if (!inner.ok && sawBlobInsert) {
+            writerPromise = (async () => {
+              const put = await writerStore.putBlob({ chunks: [bytes] });
+              expect(put.ok).toBe(true);
+              if (!put.ok) return;
+              expect(
+                (await writerRepo.recordBlob(put.value, 1_700_000_050_000)).ok,
+              ).toBe(true);
+              expect(
+                (
+                  await writerRepo.createRecording({
+                    recordingId: "rec-after-commit-fail",
+                    title: "Writer after commit failure",
+                    source: "desktop_macos",
+                    durationMs: 1200,
+                    createdAtMs: 1_700_000_050_000,
+                  })
+                ).ok,
+              ).toBe(true);
+              expect(
+                (
+                  await writerRepo.attachTrack({
+                    recordingId: "rec-after-commit-fail",
+                    trackRole: "local_mic",
+                    blobId: put.value.blobId,
+                  })
+                ).ok,
+              ).toBe(true);
+            })();
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return err({
+              kind: "sql-error",
+              message: "injected COMMIT failure",
+            });
+          }
+          if (!inner.ok) {
+            const e = inner.error;
+            if (
+              typeof e === "object" &&
+              e !== null &&
+              "kind" in e &&
+              e.kind === "forced-commit-fail"
+            ) {
+              return err({
+                kind: "sql-error",
+                message: "injected COMMIT failure",
+              });
+            }
+            return err(e);
+          }
+          return inner;
+        },
+      };
+
+      const restoreRepo = createVaultRepository(commitFailSql);
+      const restoreRes = await restoreVault(exported.value, {
+        blobStore: restoreStore,
+        repository: restoreRepo,
+        hash: sha256Adapter,
+        restoredAtMs: 1_700_000_060_000,
+      });
+      expect(restoreRes.ok).toBe(false);
+      expect(writerPromise).toBeDefined();
+      await writerPromise;
+
+      const rec = await writerRepo.getRecording("rec-after-commit-fail");
+      expect(rec.ok).toBe(true);
+      if (!rec.ok) return;
+      expect(rec.value.tracks.length).toBe(1);
+      expect(await writerStore.getVerifiedBlob(blob.value.blobId)).toEqual(
+        ok(bytes),
+      );
+    } finally {
+      source.sql.close();
+      targetRawSql.close();
+    }
+  });
+
+  test("waits for active ordinary writer before acquiring exclusive restore barrier and preserves pre-existing blob", async () => {
+    const source = createTestVault();
+    const targetMemFs = createMemoryFs();
+    const targetSql = createMemorySqliteAdapter();
+    try {
+      expect((await source.repository.initialize()).ok).toBe(true);
+      const bytes = new TextEncoder().encode("OggS-preexisting-writer-race");
+      const blob = await source.blobStore.putBlob({ chunks: [bytes] });
+      expect(blob.ok).toBe(true);
+      if (!blob.ok) return;
+
+      expect(
+        (await source.repository.recordBlob(blob.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.createRecording({
+            recordingId: "rec-pre-archive",
+            title: "Pre-existing race archive",
+            source: "desktop_macos",
+            durationMs: 1000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await source.repository.attachTrack({
+            recordingId: "rec-pre-archive",
+            trackRole: "local_mic",
+            blobId: blob.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: source.blobStore,
+        repository: source.repository,
+        hash: sha256Adapter,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+
+      const scopeKey = "pre-existing-writer-root";
+      let writerInPutBlob: () => void = () => {};
+      const writerStarted = new Promise<void>((resolve) => {
+        writerInPutBlob = resolve;
+      });
+      let releaseWriter: () => void = () => {};
+      const writerGate = new Promise<void>((resolve) => {
+        releaseWriter = resolve;
+      });
+
+      let tmpSeq = 0;
+      const writerStore = createBlobStore({
+        fs: {
+          ...targetMemFs.adapter,
+          lockScopeKey: scopeKey,
+          async writeTemp(tempName, chunks) {
+            const res = await targetMemFs.adapter.writeTemp(tempName, chunks);
+            writerInPutBlob();
+            await writerGate;
+            return res;
+          },
+        },
+        hash: sha256Adapter,
+        nextTempName: () => `tmp-pre-w-${++tmpSeq}`,
+      });
+      const restoreStore = createBlobStore({
+        fs: { ...targetMemFs.adapter, lockScopeKey: scopeKey },
+        hash: sha256Adapter,
+        nextTempName: () => `tmp-pre-r-${++tmpSeq}`,
+      });
+      const targetRepo = createVaultRepository(targetSql);
+      expect((await targetRepo.initialize()).ok).toBe(true);
+
+      const writerPromise = (async () => {
+        const put = await writerStore.putBlob({ chunks: [bytes] });
+        expect(put.ok).toBe(true);
+        if (!put.ok) return false;
+        const recBlob = await targetRepo.recordBlob(
+          put.value,
+          1_700_000_020_000,
+        );
+        if (!recBlob.ok) return false;
+        const rec = await targetRepo.createRecording({
+          recordingId: "rec-pre-writer",
+          title: "In-flight writer",
+          source: "desktop_macos",
+          durationMs: 900,
+          createdAtMs: 1_700_000_020_000,
+        });
+        if (!rec.ok) return false;
+        const track = await targetRepo.attachTrack({
+          recordingId: "rec-pre-writer",
+          trackRole: "local_mic",
+          blobId: put.value.blobId,
+        });
+        return track.ok;
+      })();
+
+      await writerStarted;
+      const restorePromise = restoreVault(exported.value, {
+        blobStore: restoreStore,
+        repository: targetRepo,
+        hash: sha256Adapter,
+        restoredAtMs: 1_700_000_030_000,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      releaseWriter();
+
+      const [restoreRes, writerOk] = await Promise.all([
+        restorePromise,
+        writerPromise,
+      ]);
+      expect(restoreRes).toEqual(err({ kind: "target-vault-not-empty" }));
+      expect(writerOk).toBe(true);
+      expect(await restoreStore.getVerifiedBlob(blob.value.blobId)).toEqual(
+        ok(bytes),
+      );
+    } finally {
+      source.sql.close();
+      targetSql.close();
     }
   });
 });

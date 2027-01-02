@@ -181,6 +181,17 @@ export type VaultRepositoryError =
   | { readonly kind: "invalid-sync-op"; readonly message: string }
   | { readonly kind: "target-vault-not-empty" };
 
+export type RestoreTransactionError<E> =
+  | { readonly kind: "callback-error"; readonly error: E }
+  | { readonly kind: "sql-error"; readonly error: SqlError };
+
+export type VaultRestoreContext = {
+  readonly hasAnyLiveData: () => Promise<Result<boolean, VaultRepositoryError>>;
+  readonly writeSnapshot: (
+    input: RestoreVaultSnapshotInput,
+  ) => Promise<Result<void, VaultRepositoryError>>;
+};
+
 export type VaultRepository = {
   readonly lockScopeKey: string;
   readonly initialize: () => Promise<Result<void, VaultRepositoryError>>;
@@ -275,6 +286,9 @@ export type VaultRepository = {
   readonly restoreVaultSnapshot: (
     input: RestoreVaultSnapshotInput,
   ) => Promise<Result<void, VaultRepositoryError>>;
+  readonly runRestoreTransaction: <A, E>(
+    fn: (ctx: VaultRestoreContext) => Promise<Result<A, E>>,
+  ) => Promise<Result<A, RestoreTransactionError<E>>>;
 };
 
 export type VaultRepositoryOptions = {
@@ -2114,135 +2128,193 @@ export function createVaultRepository(
       }
 
       return sql.transaction<void, VaultRepositoryError>(async (tx) => {
-        const existingBlobs = await readBlobsQuery(tx);
-        if (!existingBlobs.ok) return existingBlobs;
-        const existingRecordings = await readRecordingsQuery(tx);
-        if (!existingRecordings.ok) return existingRecordings;
-        const existingSegments = await readTranscriptSegmentsQuery(tx);
-        if (!existingSegments.ok) return existingSegments;
-        const existingDevices = await readDevicesQuery(tx);
-        if (!existingDevices.ok) return existingDevices;
-        const existingOps = await readSyncOpsQuery(tx);
-        if (!existingOps.ok) return existingOps;
-        const existingFtsCount = await readFtsIndexRowCountQuery(tx);
-        if (!existingFtsCount.ok) return existingFtsCount;
-
-        const hasLiveBlobs = existingBlobs.value.some(
-          (b) => b.status !== "Quarantined",
-        );
-        if (
-          hasLiveBlobs ||
-          existingRecordings.value.length > 0 ||
-          existingSegments.value.length > 0 ||
-          existingDevices.value.length > 0 ||
-          existingOps.value.length > 0 ||
-          existingFtsCount.value > 0
-        ) {
+        const hasLive = await hasAnyLiveDataTx(tx);
+        if (!hasLive.ok) return hasLive;
+        if (hasLive.value) {
           return err({ kind: "target-vault-not-empty" });
         }
-
-        for (const item of input.blobs) {
-          const insBlob = await tx.run(
-            `INSERT INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
-             VALUES (?, 'Verified', ?, ?, 'ogg_opus_48k', ?)
-             ON CONFLICT(blob_id) DO UPDATE SET
-               status = excluded.status,
-               byte_length = excluded.byte_length,
-               relative_path = excluded.relative_path,
-               format = excluded.format,
-               created_at_ms = excluded.created_at_ms
-             WHERE blobs.status = 'Quarantined'`,
-            [
-              item.blob.blobId,
-              item.blob.byteLength,
-              item.blob.relativePath,
-              item.createdAtMs,
-            ],
-          );
-          if (!insBlob.ok) return insBlob;
-          if (insBlob.value.changes !== 1) {
-            return err({
-              kind: "conflict",
-              entity: "blob",
-              id: item.blob.blobId,
-              message: "Blob already exists in non-quarantined state",
-            });
-          }
-        }
-
-        for (const recording of input.recordings) {
-          const insRec = await tx.run(
-            `INSERT INTO recordings (
-               recording_id, title, source,
-               audio_inference_policy, text_inference_policy, mcp_visibility,
-               policy_version, duration_ms, created_at_ms, updated_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              recording.recordingId,
-              recording.title,
-              recording.source,
-              recording.policy.inference.audio,
-              recording.policy.inference.text,
-              recording.policy.visibility,
-              recording.policyVersion,
-              recording.durationMs,
-              recording.createdAtMs,
-              recording.updatedAtMs,
-            ],
-          );
-          if (!insRec.ok) return insRec;
-
-          for (const track of recording.tracks) {
-            const peaksJson =
-              track.waveformPeaks !== undefined
-                ? serializeWaveformPeaks(track.waveformPeaks)
-                : null;
-            const insTrack = await tx.run(
-              `INSERT INTO recording_tracks (recording_id, track_role, blob_id, waveform_peaks_json)
-               VALUES (?, ?, ?, ?)`,
-              [recording.recordingId, track.trackRole, track.blobId, peaksJson],
-            );
-            if (!insTrack.ok) return insTrack;
-
-            const promoteRes = await tx.run(
-              `UPDATE blobs SET status = 'Referenced' WHERE blob_id = ? AND status = 'Verified'`,
-              [track.blobId],
-            );
-            if (!promoteRes.ok) return promoteRes;
-          }
-        }
-
-        for (const seg of input.transcriptSegments) {
-          const insSeg = await tx.run(
-            `INSERT INTO transcript_segments
-               (segment_id, recording_id, track_role, speaker_label, start_ms, end_ms, text, revision)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              seg.segmentId,
-              seg.recordingId,
-              seg.trackRole,
-              seg.speakerLabel ?? null,
-              seg.startMs,
-              seg.endMs,
-              seg.text,
-              seg.revision,
-            ],
-          );
-          if (!insSeg.ok) return insSeg;
-        }
-
-        for (const device of input.devices) {
-          const insDev = await insertDeviceRecordRow(tx, device);
-          if (!insDev.ok) return insDev;
-        }
-
-        for (const op of input.syncOps) {
-          const insOp = await insertSyncOpRow(tx, op);
-          if (!insOp.ok) return insOp;
-        }
-
-        return ok(undefined);
+        return writeVaultSnapshotTx(tx, input);
       });
     },
+
+    async runRestoreTransaction<A, E>(
+      fn: (ctx: VaultRestoreContext) => Promise<Result<A, E>>,
+    ): Promise<Result<A, RestoreTransactionError<E>>> {
+      const res = await sql.transaction<
+        A,
+        { readonly kind: "callback-error"; readonly error: E }
+      >(async (tx) => {
+        const ctx: VaultRestoreContext = {
+          hasAnyLiveData: () => hasAnyLiveDataTx(tx),
+          async writeSnapshot(
+            input: RestoreVaultSnapshotInput,
+          ): Promise<Result<void, VaultRepositoryError>> {
+            const valid = validateRestoreVaultSnapshotInput(input);
+            if (!valid.ok) return valid;
+            for (const device of input.devices) {
+              const derived = await deriveDeviceId(device.publicKeyHex, hash);
+              if (!derived.ok || derived.value !== device.deviceId) {
+                return err({
+                  kind: "invalid-device",
+                  message: "DeviceId does not match Ed25519 public key",
+                });
+              }
+            }
+            const hasLive = await hasAnyLiveDataTx(tx);
+            if (!hasLive.ok) return hasLive;
+            if (hasLive.value) {
+              return err({ kind: "target-vault-not-empty" });
+            }
+            return writeVaultSnapshotTx(tx, input);
+          },
+        };
+        const inner = await fn(ctx);
+        if (!inner.ok) {
+          return err({ kind: "callback-error", error: inner.error });
+        }
+        return inner;
+      });
+      if (res.ok) return res;
+      if (res.error.kind === "callback-error") {
+        return err(res.error);
+      }
+      return err({ kind: "sql-error", error: res.error });
+    },
   };
+}
+
+async function hasAnyLiveDataTx(
+  tx: SqlExecutor,
+): Promise<Result<boolean, VaultRepositoryError>> {
+  const existingBlobs = await readBlobsQuery(tx);
+  if (!existingBlobs.ok) return existingBlobs;
+  const existingRecordings = await readRecordingsQuery(tx);
+  if (!existingRecordings.ok) return existingRecordings;
+  const existingSegments = await readTranscriptSegmentsQuery(tx);
+  if (!existingSegments.ok) return existingSegments;
+  const existingDevices = await readDevicesQuery(tx);
+  if (!existingDevices.ok) return existingDevices;
+  const existingOps = await readSyncOpsQuery(tx);
+  if (!existingOps.ok) return existingOps;
+  const existingFtsCount = await readFtsIndexRowCountQuery(tx);
+  if (!existingFtsCount.ok) return existingFtsCount;
+
+  const hasLiveBlobs = existingBlobs.value.some(
+    (b) => b.status !== "Quarantined",
+  );
+  return ok(
+    hasLiveBlobs ||
+      existingRecordings.value.length > 0 ||
+      existingSegments.value.length > 0 ||
+      existingDevices.value.length > 0 ||
+      existingOps.value.length > 0 ||
+      existingFtsCount.value > 0,
+  );
+}
+
+async function writeVaultSnapshotTx(
+  tx: SqlExecutor,
+  input: RestoreVaultSnapshotInput,
+): Promise<Result<void, VaultRepositoryError>> {
+  for (const item of input.blobs) {
+    const insBlob = await tx.run(
+      `INSERT INTO blobs (blob_id, status, byte_length, relative_path, format, created_at_ms)
+       VALUES (?, 'Verified', ?, ?, 'ogg_opus_48k', ?)
+       ON CONFLICT(blob_id) DO UPDATE SET
+         status = excluded.status,
+         byte_length = excluded.byte_length,
+         relative_path = excluded.relative_path,
+         format = excluded.format,
+         created_at_ms = excluded.created_at_ms
+       WHERE blobs.status = 'Quarantined'`,
+      [
+        item.blob.blobId,
+        item.blob.byteLength,
+        item.blob.relativePath,
+        item.createdAtMs,
+      ],
+    );
+    if (!insBlob.ok) return insBlob;
+    if (insBlob.value.changes !== 1) {
+      return err({
+        kind: "conflict",
+        entity: "blob",
+        id: item.blob.blobId,
+        message: "Blob already exists in non-quarantined state",
+      });
+    }
+  }
+
+  for (const recording of input.recordings) {
+    const insRec = await tx.run(
+      `INSERT INTO recordings (
+         recording_id, title, source,
+         audio_inference_policy, text_inference_policy, mcp_visibility,
+         policy_version, duration_ms, created_at_ms, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        recording.recordingId,
+        recording.title,
+        recording.source,
+        recording.policy.inference.audio,
+        recording.policy.inference.text,
+        recording.policy.visibility,
+        recording.policyVersion,
+        recording.durationMs,
+        recording.createdAtMs,
+        recording.updatedAtMs,
+      ],
+    );
+    if (!insRec.ok) return insRec;
+
+    for (const track of recording.tracks) {
+      const peaksJson =
+        track.waveformPeaks !== undefined
+          ? serializeWaveformPeaks(track.waveformPeaks)
+          : null;
+      const insTrack = await tx.run(
+        `INSERT INTO recording_tracks (recording_id, track_role, blob_id, waveform_peaks_json)
+         VALUES (?, ?, ?, ?)`,
+        [recording.recordingId, track.trackRole, track.blobId, peaksJson],
+      );
+      if (!insTrack.ok) return insTrack;
+
+      const promoteRes = await tx.run(
+        `UPDATE blobs SET status = 'Referenced' WHERE blob_id = ? AND status = 'Verified'`,
+        [track.blobId],
+      );
+      if (!promoteRes.ok) return promoteRes;
+    }
+  }
+
+  for (const seg of input.transcriptSegments) {
+    const insSeg = await tx.run(
+      `INSERT INTO transcript_segments
+         (segment_id, recording_id, track_role, speaker_label, start_ms, end_ms, text, revision)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        seg.segmentId,
+        seg.recordingId,
+        seg.trackRole,
+        seg.speakerLabel ?? null,
+        seg.startMs,
+        seg.endMs,
+        seg.text,
+        seg.revision,
+      ],
+    );
+    if (!insSeg.ok) return insSeg;
+  }
+
+  for (const device of input.devices) {
+    const insDev = await insertDeviceRecordRow(tx, device);
+    if (!insDev.ok) return insDev;
+  }
+
+  for (const op of input.syncOps) {
+    const insOp = await insertSyncOpRow(tx, op);
+    if (!insOp.ok) return insOp;
+  }
+
+  return ok(undefined);
 }

@@ -27,6 +27,8 @@ export {
   type BlobTransitionEvent,
   type BlobVerified,
   type CryptoHashAdapter,
+  type ExclusiveBlobStore,
+  type ExclusiveRestoreHandle,
   type PutBlobInput,
   type QuarantineReason,
   type WaveformError,
@@ -93,6 +95,7 @@ export {
   type RecordingRecord,
   type RecordingSource,
   type RecordingTrack,
+  type RestoreTransactionError,
   type RestoreVaultSnapshotInput,
   type SqlAdapter,
   type SqlError,
@@ -107,6 +110,7 @@ export {
   type VaultRepository,
   type VaultRepositoryError,
   type VaultRepositoryOptions,
+  type VaultRestoreContext,
   type VaultSnapshot,
 } from "./db/index";
 export {

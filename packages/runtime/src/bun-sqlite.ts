@@ -36,13 +36,34 @@ function toSqlError(cause: unknown): SqlError {
   };
 }
 
+const scopedQueues = new Map<string, Promise<void>>();
+
 export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
   const db = new Database(dbPath, { create: true });
-  let queueTail: Promise<void> = Promise.resolve();
+  const scopeKey =
+    dbPath === ":memory:" || dbPath === ""
+      ? undefined
+      : canonicalScopePath(dbPath);
+  let localQueueTail: Promise<void> = Promise.resolve();
 
   function enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = queueTail.then(task, task);
-    queueTail = run.then(
+    if (scopeKey !== undefined) {
+      const prev = scopedQueues.get(scopeKey) ?? Promise.resolve();
+      const run = prev.then(task, task);
+      const tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      scopedQueues.set(scopeKey, tail);
+      void tail.finally(() => {
+        if (scopedQueues.get(scopeKey) === tail) {
+          scopedQueues.delete(scopeKey);
+        }
+      });
+      return run;
+    }
+    const run = localQueueTail.then(task, task);
+    localQueueTail = run.then(
       () => undefined,
       () => undefined,
     );
@@ -220,7 +241,7 @@ export function createBunSqliteAdapter(dbPath: string): SqlAdapter {
     },
   };
 
-  return dbPath === ":memory:" || dbPath === ""
+  return scopeKey === undefined
     ? adapterBase
-    : { ...adapterBase, lockScopeKey: canonicalScopePath(dbPath) };
+    : { ...adapterBase, lockScopeKey: scopeKey };
 }

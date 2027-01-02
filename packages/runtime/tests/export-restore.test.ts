@@ -1005,4 +1005,213 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       rmSync(targetDir, { recursive: true, force: true });
     }
   });
+
+  test("coordinates failing restore rollback and pre-existing writer across separate Bun SQLite and FS instances on the same root", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-race-src-"));
+    const targetDir1 = mkdtempSync(join(tmpdir(), "cominutes-race-dst1-"));
+    const targetDir2 = mkdtempSync(join(tmpdir(), "cominutes-race-dst2-"));
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const blob1Bytes = new TextEncoder().encode("OggS-bun-race-blob-01");
+      const blob2Bytes = new TextEncoder().encode("OggS-bun-race-blob-02");
+      const blob1 = await src.blobStore.putBlob({ chunks: [blob1Bytes] });
+      const blob2 = await src.blobStore.putBlob({ chunks: [blob2Bytes] });
+      expect(blob1.ok && blob2.ok).toBe(true);
+      if (!blob1.ok || !blob2.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(blob1.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (await src.repository.recordBlob(blob2.value, 1_700_000_000_100)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-bun-archive",
+            title: "Bun race archive",
+            source: "desktop_macos",
+            durationMs: 2500,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-bun-archive",
+            trackRole: "local_mic",
+            blobId: blob1.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-bun-archive",
+            trackRole: "system_audio",
+            blobId: blob2.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      const firstEntry = exported.value.payload.blobs[0];
+      expect(firstEntry).toBeDefined();
+      if (firstEntry === undefined) return;
+      const firstBytes =
+        firstEntry.blobId === blob1.value.blobId ? blob1Bytes : blob2Bytes;
+
+      const dstWriter = openDiskVault(targetDir1);
+      const dstRestoreSql = createBunSqliteAdapter(
+        join(targetDir1, "vault.sqlite"),
+      );
+      const dstRestoreRepo = createVaultRepository(dstRestoreSql);
+      const baseRestoreFs = createBunBlobFsAdapter(targetDir1);
+      let promoteCalls = 0;
+      let writerPromise: Promise<void> | undefined;
+      let restoreTempSeq = 0;
+      const restoreBlobStore = createBlobStore({
+        fs: {
+          ...baseRestoreFs,
+          async promoteExclusive(from, to) {
+            promoteCalls++;
+            if (promoteCalls === 1) {
+              return baseRestoreFs.promoteExclusive(from, to);
+            }
+            writerPromise = (async () => {
+              const put = await dstWriter.blobStore.putBlob({
+                chunks: [firstBytes],
+              });
+              expect(put.ok).toBe(true);
+              if (!put.ok) return;
+              expect(
+                (
+                  await dstWriter.repository.recordBlob(
+                    put.value,
+                    1_700_000_050_000,
+                  )
+                ).ok,
+              ).toBe(true);
+              expect(
+                (
+                  await dstWriter.repository.createRecording({
+                    recordingId: "rec-bun-writer",
+                    title: "Bun ordinary writer",
+                    source: "desktop_macos",
+                    durationMs: 1800,
+                    createdAtMs: 1_700_000_050_000,
+                  })
+                ).ok,
+              ).toBe(true);
+              expect(
+                (
+                  await dstWriter.repository.attachTrack({
+                    recordingId: "rec-bun-writer",
+                    trackRole: "local_mic",
+                    blobId: put.value.blobId,
+                  })
+                ).ok,
+              ).toBe(true);
+            })();
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            return err({
+              kind: "io-error",
+              path: to,
+              message: "injected second promote error",
+            });
+          },
+        },
+        hash: dstWriter.crypto,
+        nextTempName: () => `tmp-bun-restore-${++restoreTempSeq}`,
+      });
+
+      try {
+        expect((await dstWriter.repository.initialize()).ok).toBe(true);
+        const res1 = await restoreVault(exported.value, {
+          blobStore: restoreBlobStore,
+          repository: dstRestoreRepo,
+          hash: dstWriter.crypto,
+          restoredAtMs: 1_700_000_060_000,
+        });
+        expect(res1.ok).toBe(false);
+        expect(writerPromise).toBeDefined();
+        await writerPromise;
+
+        const loadedWriterRec =
+          await dstWriter.repository.getRecording("rec-bun-writer");
+        expect(loadedWriterRec.ok).toBe(true);
+        if (!loadedWriterRec.ok) return;
+        expect(loadedWriterRec.value.tracks.length).toBe(1);
+        expect(
+          await dstWriter.blobStore.getVerifiedBlob(firstEntry.blobId),
+        ).toEqual(ok(firstBytes));
+      } finally {
+        dstRestoreSql.close();
+        dstWriter.sql.close();
+      }
+
+      const dst2 = openDiskVault(targetDir2);
+      const dst2Restore = openDiskVault(targetDir2);
+      try {
+        expect((await dst2.repository.initialize()).ok).toBe(true);
+        const prePut = await dst2.blobStore.putBlob({ chunks: [firstBytes] });
+        expect(prePut.ok).toBe(true);
+        if (!prePut.ok) return;
+
+        const [restoreRes2, writerCommitOk] = await Promise.all([
+          restoreVault(exported.value, {
+            blobStore: dst2Restore.blobStore,
+            repository: dst2Restore.repository,
+            hash: dst2Restore.crypto,
+            restoredAtMs: 1_700_000_070_000,
+          }),
+          (async () => {
+            const recBlob = await dst2.repository.recordBlob(
+              prePut.value,
+              1_700_000_065_000,
+            );
+            if (!recBlob.ok) return false;
+            const recCreated = await dst2.repository.createRecording({
+              recordingId: "rec-pre-writer",
+              title: "Pre-existing writer",
+              source: "desktop_macos",
+              durationMs: 1000,
+              createdAtMs: 1_700_000_065_000,
+            });
+            if (!recCreated.ok) return false;
+            const attached = await dst2.repository.attachTrack({
+              recordingId: "rec-pre-writer",
+              trackRole: "local_mic",
+              blobId: prePut.value.blobId,
+            });
+            return attached.ok;
+          })(),
+        ]);
+
+        expect(restoreRes2).toEqual(err({ kind: "target-vault-not-empty" }));
+        expect(writerCommitOk).toBe(true);
+        expect(await dst2.blobStore.getVerifiedBlob(firstEntry.blobId)).toEqual(
+          ok(firstBytes),
+        );
+      } finally {
+        dst2Restore.sql.close();
+        dst2.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetDir1, { recursive: true, force: true });
+      rmSync(targetDir2, { recursive: true, force: true });
+    }
+  });
 });
