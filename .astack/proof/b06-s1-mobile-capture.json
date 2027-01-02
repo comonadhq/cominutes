@@ -1,0 +1,309 @@
+{
+  "version": 1,
+  "change": "b06-s1-mobile-capture",
+  "base": "6d697379c0f1165c3fb03c512a1ac363ef47df80",
+  "scope": [
+    {
+      "path": ".astack/proof-coverage.json",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": ".astack/proof/b06-s1-mobile-capture.json",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": ".astack/proof/b07-s1-people-voiceprints.json",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/App.tsx",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/app.json",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/package.json",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/src/pairing/index.ts",
+      "obligation": "PAIR1"
+    },
+    {
+      "path": "apps/mobile/src/recording/node-lease.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/recording/node-storage.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/recording/opus.ts",
+      "obligation": "OPUS1"
+    },
+    {
+      "path": "apps/mobile/src/recording/staging.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/recording/state-machine.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/recording/supervisor.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/recording/types.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/runtime/default-runtime.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/runtime/local-storage.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/runtime/preview-encoder.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/runtime/sha256.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/src/screens/index.tsx",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/src/screens/view-models.ts",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/src/theme/index.ts",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/tests/capture-fixture.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/tests/capture-worker.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/tests/default-app.test.ts",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/tests/opus.test.ts",
+      "obligation": "OPUS1"
+    },
+    {
+      "path": "apps/mobile/tests/orphan.test.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/tests/recording-recovery.test.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/tests/recovery-worker.ts",
+      "obligation": "I4.3"
+    },
+    {
+      "path": "apps/mobile/tests/shell.test.ts",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "apps/mobile/tests/synthetic-opus.ts",
+      "obligation": "OPUS1"
+    },
+    {
+      "path": "apps/mobile/tests/theme-and-screens.test.ts",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "bun.lock",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "docs/b06-s1-spec.md",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "tests/b06-s1.test.ts",
+      "obligation": "MOBILE1"
+    },
+    {
+      "path": "tests/proof-types.ts",
+      "obligation": "I4.3"
+    }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/mobile/src/recording/supervisor.ts",
+      "symbol": "createMobileCaptureSupervisor"
+    },
+    "terms": [
+      "Vault owner",
+      "Vault Hub",
+      "DesignTokens",
+      "LocalOnly",
+      "BlobId"
+    ],
+    "invariants": [
+      {
+        "name": "LocalOnly audio stays off cloud workers.",
+        "modelRef": "LocalOnlyAudioNeverInCloud"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-clients-voiceprints-and-people.md",
+        "decision": "D3"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D1"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": ["MOBILE1", "OPUS1", "PAIR1", "I4.3", "LOCALONLY-1"]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "MobileLevels",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MobileLevels"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "waveformBars",
+        "from": "MobileLevels",
+        "to": "MobileLevels",
+        "link": {
+          "path": "apps/mobile/src/screens/view-models.ts",
+          "symbol": "waveformBars"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["waveformBars", "waveformBars"],
+        "op": "o"
+      }
+    ],
+    "equality": "Two waveforms have the same length and equal levels at each position.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b06-waveform"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b06-waveform"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:b06-waveform"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "The supervisor checks each Opus chunk and seals the recording in the local vault.",
+    "callersKnow": [
+      "The flush interval cannot exceed two seconds.",
+      "Recovery keeps sealed chunks in order.",
+      "New recordings use LocalOnly visibility and inference."
+    ],
+    "deletionTest": "Without the supervisor, each caller must coordinate the encoder, storage and session recovery.",
+    "alternatives": [
+      {
+        "name": "Save audio only when recording stops.",
+        "rejectedBecause": "A crash would lose every chunk."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canCloudWorkerReceive"
+        },
+        "modelAction": "SendCloudAudio"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        },
+        "modelAction": "SendMirror"
+      }
+    ],
+    "omitted": [
+      "The model covers cloud and mirror access under the recovered recording policies. Tests cover storage, Opus parsing, pairing and display."
+    ]
+  },
+  "model": {
+    "module": "formal/LocalOnlyBarrier.tla",
+    "config": "formal/LocalOnlyBarrier.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two stage policies for audio and text across generations 1 to 3",
+      "Four visibility values",
+      "In-flight cloud dispatches and weak-fairness downgrade draining"
+    ],
+    "fairness": [
+      "WF_vars(CancelInFlightCloudLease)",
+      "WF_vars(MirrorApplyTombstone)"
+    ],
+    "invariants": [
+      "TypeOK",
+      "NoForbiddenAudioCommit",
+      "NoForbiddenTextCommit",
+      "NoPostDowngradeDispatch",
+      "LocalOnlyAudioNeverInCloud",
+      "LocalOnlyTextNeverInCloud",
+      "LocalOnlyOrHubMcpNeverMirrored",
+      "PendingDowngradeConsistent",
+      "LocalOnlyBarrier"
+    ],
+    "properties": ["TombstoneEventuallyDrains", "CloudCancelEventuallyDrains"]
+  },
+  "negative": {
+    "file": "formal/LocalOnlyBarrier.tla",
+    "action": "SendCloudAudio",
+    "original": "/\\ audioPolicy = \"CloudAllowed\"",
+    "replacement": "/\\ TRUE",
+    "defect": "LocalOnly audio can dispatch to a cloud worker.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoPostDowngradeDispatch"
+    }
+  },
+  "limits": [
+    "LocalOnlyBarrier checks three policy generations. It does not model flush timing or recovery.",
+    "The recovery test uses synthetic audio and a file adapter. The Expo preview uses memory.",
+    "The composition laws cover waveform levels."
+  ]
+}

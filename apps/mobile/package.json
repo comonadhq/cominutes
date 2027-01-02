@@ -10,7 +10,9 @@
     "lint": "oxlint --deny-warnings ."
   },
   "dependencies": {
+    "@cominutes/contracts": "workspace:*",
     "@cominutes/core": "workspace:*",
+    "@cominutes/ui": "workspace:*",
     "expo": "catalog:",
     "react": "catalog:",
     "react-native": "catalog:"
