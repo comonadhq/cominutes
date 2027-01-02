@@ -82,7 +82,7 @@ test("PNG publication is exclusive, bounded, private and reverified on every med
     await rm(path);
     expect((await read(url)).status).toBe(404);
   } finally {
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -254,7 +254,7 @@ test("live moments attach on seal with frame timestamps, events and owner notes"
     expect(left.ok && left.value.length).toBe(4);
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -330,7 +330,7 @@ test.each(["crash", "attachment error", "missing_sealed_event"])(
         expect(services.capture.getState().status).toBe("Failed");
         expect(services.capture.activeTokenFor(sessionId)).toBeUndefined();
       }
-      services.close();
+      await services.close();
       services = await open();
       const recovered = await services.capture.recoverInterruptedSessions();
       expect(
@@ -359,7 +359,7 @@ test.each(["crash", "attachment error", "missing_sealed_event"])(
         value: [],
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(dir, { recursive: true, force: true });
     }
   },
@@ -369,6 +369,7 @@ test("boot protects floating HUD across Spaces, hides it for snapshots and dispo
   const dir = await mkdtemp(join(tmpdir(), "cm-windows-"));
   const calls: string[] = [];
   const keys = new Map<string, () => void>();
+  const quitDone = Promise.withResolvers<void>();
   const quit: Array<(event: { preventDefault(): void }) => void> = [];
   function windowFor(view: string): RecordingWindow {
     let visible = false,
@@ -424,7 +425,7 @@ test("boot protects floating HUD across Spaces, hides it for snapshots and dispo
   const boot = await bootDesktopApp({
     app: {
       requestSingleInstanceLock: () => true,
-      quit() {},
+      quit: () => quitDone.resolve(),
       async whenReady() {},
       getPath: () => dir,
       on(
@@ -522,6 +523,7 @@ test("boot protects floating HUD across Spaces, hides it for snapshots and dispo
   } finally {
     await boot.services.capture.simulateCrashForTest();
     for (const listener of quit) listener({ preventDefault() {} });
+    await quitDone.promise;
     await rm(dir, { recursive: true, force: true });
   }
   expect(keys.size).toBe(0);
@@ -694,7 +696,7 @@ test("HUD Snap, draw cancel and transcript cards seek both audio tracks and open
     });
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -737,7 +739,7 @@ test("an unsaved frame cannot be reused by a later session", async () => {
     ).toBe(false);
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -809,7 +811,7 @@ test("PNG cleanup preserves shared moments and denies unreferenced media", async
     expect((await read()).status).toBe(404);
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -854,7 +856,7 @@ test("late snapshots cannot follow a reused session ID even at the same timestam
   } finally {
     pending.resolve();
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -884,7 +886,7 @@ test("SQLite notes with 4097 emoji remain readable after sealing", async () => {
     expect(moments.value).toMatchObject([{ kind: "quick_note", noteText }]);
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -918,7 +920,7 @@ test("live notes count Unicode code points at the SQLite limit", async () => {
     });
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -954,7 +956,7 @@ test("deletion and a fresh start remove stale staged moments", async () => {
     });
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -963,6 +965,7 @@ async function bootForQuit(
   dir: string,
   timeoutMs: number,
   snapshot: Promise<void> = Promise.resolve(),
+  onError: (message: string) => void = console.error,
 ) {
   const quit = Promise.withResolvers<void>();
   const listeners: Array<(e: { preventDefault(): void }) => void> = [];
@@ -997,6 +1000,7 @@ async function bootForQuit(
       return { png, width: 1, height: 1, sourceLabel: "Display" };
     },
     quitShutdownTimeoutMs: timeoutMs,
+    onError,
     createServices: (opts) =>
       createDesktopServices({
         ...opts,
@@ -1019,6 +1023,53 @@ async function bootForQuit(
     },
   };
 }
+
+test.each(["resolve", "reject"])(
+  "before-quit waits for async vault close and reports failures (%s)",
+  async (outcome) => {
+    const dir = await mkdtemp(join(tmpdir(), "cm-quit-close-"));
+    const events: string[] = [];
+    const boot = await bootForQuit(dir, 2000, undefined, (message) =>
+      events.push(message),
+    );
+    const quit = boot.quit.then(() => events.push("quit"));
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const close = boot.services.close;
+    const delayed = spyOn(boot.services, "close").mockImplementation(
+      async () => {
+        started.resolve();
+        await release.promise;
+        await close();
+        events.push("closed");
+        if (outcome === "reject") throw new Error("synthetic close failure");
+      },
+    );
+    try {
+      const { api } = createInProcessPreloadApi(boot.services);
+      expect((await api.capture.start(start)).ok).toBe(true);
+      expect(boot.requestQuit()).toBe(true);
+      await started.promise;
+      release.resolve();
+      await quit;
+      expect(events).toEqual(
+        outcome === "reject"
+          ? [
+              "closed",
+              "[cominutes:desktop] vault close on quit failed: synthetic close failure",
+              "quit",
+            ]
+          : ["closed", "quit"],
+      );
+      expect(delayed).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      delayed.mockRestore();
+      await boot.services.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 function pngChunk(type: string, payload: Buffer) {
   const chunk = Buffer.alloc(12 + payload.length);
@@ -1084,7 +1135,7 @@ test("a paused startup sweep cannot remove a concurrent recording's PNG", async 
     if (!locked) await saving;
     release.resolve();
     const second = await opening;
-    second.close();
+    await second.close();
     expect((await saving).ok).toBe(true);
     expect((await api.capture.stop()).ok).toBe(true);
     expect(await writer.metadata.listMoments(recordingId)).toMatchObject({
@@ -1100,7 +1151,7 @@ test("a paused startup sweep cannot remove a concurrent recording's PNG", async 
     release.resolve();
     sql.close();
     await writer.capture.simulateCrashForTest();
-    writer.close();
+    await writer.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1473,7 +1524,7 @@ test("deleting another recording keeps the PNG pinned by a pending save", async 
       value: [{ image_blob_id: id }],
     });
     expect(await second.images.read(id)).toEqual({ ok: true, value: png });
-    second.close();
+    await second.close();
     release.resolve();
     expect((await saving).ok).toBe(true);
     delayed.mockRestore();
@@ -1485,9 +1536,9 @@ test("deleting another recording keeps the PNG pinned by a pending save", async 
     });
   } finally {
     release.resolve();
-    second.close();
+    await second.close();
     await writer.capture.simulateCrashForTest();
-    writer.close();
+    await writer.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1541,10 +1592,10 @@ test("quit after the first unlink drains all 24 recording images before SQLite c
       });
       expect(readdirSync(folder)).toEqual([]);
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1583,16 +1634,16 @@ test("open removes orphan PNGs and keeps staged and sealed images", async () => 
     const staged = await save(2);
     expect((await services.images.put(taggedPng(3))).ok).toBe(true);
     const concurrent = await open();
-    concurrent.close();
+    await concurrent.close();
     expect(readdirSync(join(dir, "vault", "moments"))).toHaveLength(3);
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     services = await open();
     expect(readdirSync(join(dir, "vault", "moments")).sort()).toEqual(
       [sealed, staged].sort(),
     );
   } finally {
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1627,7 +1678,7 @@ test("closing the vault cancels publication before it can write to closed SQLite
     release.resolve();
     delayed.mockRestore();
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1688,12 +1739,12 @@ test("a late publication cannot remove an identical PNG sealed after quit", asyn
       );
       expect(await reopened.images.read(id)).toEqual({ ok: true, value: png });
     } finally {
-      reopened.close();
+      await reopened.close();
     }
   } finally {
     release.resolve();
     delayed.mockRestore();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1761,10 +1812,10 @@ test.each(["new", "shared", "persistence"])(
         ).toEqual({ ok: true, value: [] });
         expect(readdirSync(join(dir, "vault", "moments"))).toHaveLength(count);
       } finally {
-        reopened.close();
+        await reopened.close();
       }
     } finally {
-      services.close();
+      await services.close();
       await rm(dir, { recursive: true, force: true });
     }
   },
@@ -1806,11 +1857,11 @@ test.each(["finish", "timeout"])(
           await Bun.file(join(dir, "vault", "moments", id + ".png")).exists(),
         ).toBe(mode === "finish");
       } finally {
-        reopened.close();
+        await reopened.close();
       }
     } finally {
       pending.resolve();
-      boot.services.close();
+      await boot.services.close();
       await rm(dir, { recursive: true, force: true });
     }
   },
@@ -2442,7 +2493,7 @@ test("annotations reject oversized and noncanonical base64 before decoding", asy
     }
   } finally {
     await services.capture.simulateCrashForTest();
-    services.close();
+    await services.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

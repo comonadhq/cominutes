@@ -299,7 +299,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(Reflect.get(audio, "currentTime")).toBe(0.1);
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -659,7 +659,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).not.toBeNull();
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -888,7 +888,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(Reflect.get(sysAudio, "paused")).toBe(false);
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1102,7 +1102,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).toBe("8250");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1236,7 +1236,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(Reflect.get(sysAudio, "paused")).toBe(false);
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1393,7 +1393,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(Reflect.get(sysAudio, "currentTime")).toBe(5.044);
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1558,7 +1558,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(Reflect.get(sysAudio, "currentTime")).toBe(2);
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1658,7 +1658,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         }
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1795,7 +1795,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         );
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -1915,7 +1915,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       if (services.capture.hasActiveOrPendingCapture()) {
         await services.capture.simulateCrashForTest();
       }
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2013,7 +2013,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(demoLoaderCalls).toBe(1);
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2238,7 +2238,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(getPadValue()).toBe("Fresh Alpha After Race");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2379,7 +2379,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).toBe("false");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2520,7 +2520,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).toContain("Disk failed");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2620,7 +2620,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(miniSlot.container.textContent ?? "").toContain("REC 00:01");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2845,7 +2845,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).toBe("false");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -2997,7 +2997,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).toBe("false");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -3129,7 +3129,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         ).not.toBeNull();
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -3266,7 +3266,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(getTitle()).toBe("Meeting Alpha Refreshed");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -3517,7 +3517,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         );
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -3913,7 +3913,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(getPadStatus()).toBe("Saved");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -4098,7 +4098,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         );
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -4246,7 +4246,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         }
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -4461,7 +4461,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         expect(observedPrompts[1]).toContain("Draft whose save fails");
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -4811,7 +4811,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         );
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -5048,7 +5048,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
         }
       });
     } finally {
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -5373,7 +5373,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       });
     } finally {
       process.off("unhandledRejection", onUnhandledRejection);
-      services.close();
+      await services.close();
       await rm(workDir, { recursive: true, force: true });
     }
   });
@@ -5601,7 +5601,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       });
     } finally {
       gate.resolve();
-      services.close();
+      await services.close();
       await rm(userDataDir, { recursive: true, force: true });
     }
   });
@@ -5786,7 +5786,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
               ...inner,
               close() {
                 events.push("vault:close");
-                inner.close();
+                return inner.close();
               },
             };
           },
@@ -5973,7 +5973,7 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
               );
           }
         } finally {
-          reopened.close();
+          await reopened.close();
         }
       } finally {
         process.off("unhandledRejection", onUnhandledRejection);

@@ -246,11 +246,13 @@ export async function bootDesktopApp(
     }
   };
 
-  const closeServicesOnce = (services: DesktopRuntimeServices): void => {
+  const closeServicesOnce = async (
+    services: DesktopRuntimeServices,
+  ): Promise<void> => {
     if (servicesClosed) return;
     servicesClosed = true;
     try {
-      services.close();
+      await services.close();
     } catch (cause) {
       logError(
         `[cominutes:desktop] vault close on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -283,7 +285,7 @@ export async function bootDesktopApp(
             disposeShellChrome();
             void servicesRef.moments.shutdownForQuit();
             void servicesRef.capture.shutdownForQuit();
-            closeServicesOnce(servicesRef);
+            void closeServicesOnce(servicesRef);
             return;
           }
           event.preventDefault();
@@ -311,7 +313,7 @@ export async function bootDesktopApp(
               );
             } finally {
               await rendererFlush;
-              closeServicesOnce(servicesRef);
+              await closeServicesOnce(servicesRef);
               disposeShellChrome();
               shutdownState = "done";
               deps.app.quit();
@@ -347,7 +349,7 @@ export async function bootDesktopApp(
             } finally {
               disposeShellChrome();
               if (resolvedServices !== undefined) {
-                closeServicesOnce(resolvedServices);
+                await closeServicesOnce(resolvedServices);
               }
               shutdownState = "done";
               deps.app.quit();
@@ -620,7 +622,7 @@ export async function bootDesktopApp(
       await shutdownPromise;
     } else {
       disposeShellChrome();
-      closeServicesOnce(services);
+      await closeServicesOnce(services);
     }
     return { status: "quitting" };
   }

@@ -151,7 +151,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       );
       expect(importedAudioOnly.ok).toBe(true);
 
-      session1.close();
+      await session1.close();
 
       const session2 = await createDesktopServices({
         userDataDir,
@@ -199,7 +199,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           ]);
         }
       } finally {
-        session2.close();
+        await session2.close();
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -334,7 +334,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           );
         }
       } finally {
-        services.close();
+        await services.close();
       }
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -362,7 +362,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           expect(scanRes.error.kind).toBe("plaud-cli-not-configured");
         }
       } finally {
-        services.close();
+        await services.close();
       }
 
       const cwdDir = join(workDir, "cwd");
@@ -404,7 +404,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           expect(bareScan.error.kind).toBe("plaud-cli-not-configured");
         }
       } finally {
-        servicesBareEnv.close();
+        await servicesBareEnv.close();
       }
     } finally {
       process.chdir(prevCwd);
@@ -1405,7 +1405,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         },
       });
       if (dupResult.status === "started") {
-        dupResult.services.close();
+        await dupResult.services.close();
       }
 
       expect(dupResult).toEqual({ status: "duplicate-instance" });
@@ -1634,7 +1634,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
               ...services,
               close() {
                 events.push("vault:close");
-                services.close();
+                return services.close();
               },
             };
           },
@@ -1894,7 +1894,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
             close() {
               closeCalls += 1;
               events.push("vault:close");
-              inner.close();
+              return inner.close();
             },
           };
         },
@@ -1971,7 +1971,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           expect(persisted.value.tracks).toHaveLength(2);
         }
       } finally {
-        verifyRecServices.close();
+        await verifyRecServices.close();
       }
 
       const stoppingHarness = await createControlledBootHarness({
@@ -2026,7 +2026,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           expect(persisted.value.tracks).toHaveLength(2);
         }
       } finally {
-        verifyStoppingServices.close();
+        await verifyStoppingServices.close();
       }
 
       const startingHarness = await createControlledBootHarness({
@@ -2078,7 +2078,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           expect(persisted.value.tracks).toHaveLength(2);
         }
       } finally {
-        verifyStartingServices.close();
+        await verifyStartingServices.close();
       }
 
       const idleHarness = await createControlledBootHarness({
@@ -3198,7 +3198,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
             ...real,
             close() {
               closeCalls += 1;
-              real.close();
+              return real.close();
             },
           };
         },
