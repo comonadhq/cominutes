@@ -57,6 +57,41 @@ function isTrackAtOrPastEnd(
   );
 }
 
+function isTrackEndedForResume(
+  role: TrackRole,
+  el: HTMLAudioElement,
+  targetSec: number,
+  endedRoles: ReadonlySet<TrackRole>,
+): boolean {
+  return endedRoles.has(role) || el.ended || isTrackAtOrPastEnd(el, targetSec);
+}
+
+function resolveLivePauseSeconds(
+  entries: readonly (readonly [TrackRole, HTMLAudioElement])[],
+  endedRoles: ReadonlySet<TrackRole>,
+): number | undefined {
+  let activeMax: number | undefined;
+  let unfinishedMax: number | undefined;
+  let allMax: number | undefined;
+  for (const [role, el] of entries) {
+    if (!Number.isFinite(el.currentTime)) continue;
+    if (allMax === undefined || el.currentTime > allMax) {
+      allMax = el.currentTime;
+    }
+    if (!endedRoles.has(role) && !el.ended) {
+      if (unfinishedMax === undefined || el.currentTime > unfinishedMax) {
+        unfinishedMax = el.currentTime;
+      }
+      if (!el.paused) {
+        if (activeMax === undefined || el.currentTime > activeMax) {
+          activeMax = el.currentTime;
+        }
+      }
+    }
+  }
+  return activeMax ?? unfinishedMax ?? allMax;
+}
+
 function labelForTrack(role: TrackRole): string {
   switch (role) {
     case "local_mic":
@@ -97,12 +132,18 @@ export function PlaybackBar({
   const lastSeekNonceRef = useRef<number | undefined>(undefined);
   const lastReportedTimeMsRef = useRef<number | undefined>(undefined);
   const safeDuration = Math.max(0, durationMs);
+  const safeDurationRef = useRef(safeDuration);
+  safeDurationRef.current = safeDuration;
   const safeCurrent = Math.min(safeDuration, Math.max(0, currentTimeMs));
   const safeCurrentRef = useRef(safeCurrent);
   safeCurrentRef.current = safeCurrent;
   const tracksKey = tracks
     .map((track) => `${track.trackRole}:${track.blobId}`)
     .join("|");
+  const prevPlaybackStateRef = useRef<{
+    readonly isPlaying: boolean;
+    readonly tracksKey: string;
+  }>({ isPlaying: false, tracksKey });
 
   const isTrackFinished = (role: TrackRole): boolean => {
     if (endedRolesRef.current.has(role)) return true;
@@ -171,32 +212,38 @@ export function PlaybackBar({
   }, [mutedRoles, playbackRate, tracksKey]);
 
   useEffect(() => {
-    const entries = Array.from(audioRefs.current.entries());
+    const prev = prevPlaybackStateRef.current;
+    prevPlaybackStateRef.current = { isPlaying, tracksKey };
+    const mountedEntries = Array.from(audioRefs.current.entries());
     if (!isPlaying) {
-      for (const [, el] of entries) {
+      const liveSec =
+        prev.isPlaying && prev.tracksKey === tracksKey
+          ? resolveLivePauseSeconds(mountedEntries, endedRolesRef.current)
+          : undefined;
+      for (const [, el] of mountedEntries) {
         pauseAudioElement(el);
+      }
+      if (liveSec !== undefined) {
+        const liveMs = Math.min(
+          safeDurationRef.current,
+          Math.max(0, Math.round(liveSec * 1_000)),
+        );
+        if (liveMs !== safeCurrentRef.current) {
+          reportTimeMsRef.current(liveMs);
+        }
       }
       return;
     }
-    if (entries.length === 0) {
+    if (mountedEntries.length === 0) {
       return;
     }
     const targetSec = safeCurrentRef.current / 1_000;
-    const isTrackDoneAtPosition = (
-      role: TrackRole,
-      el: HTMLAudioElement,
-    ): boolean => {
-      if (Number.isFinite(el.duration) && el.duration > 0) {
-        return isTrackAtOrPastEnd(el, targetSec);
-      }
-      return endedRolesRef.current.has(role) || el.ended;
-    };
-    const allFinished = entries.every(([role, el]) =>
-      isTrackDoneAtPosition(role, el),
+    const allMountedFinished = mountedEntries.every(([role, el]) =>
+      isTrackEndedForResume(role, el, targetSec, endedRolesRef.current),
     );
-    if (allFinished) {
+    if (allMountedFinished) {
       endedRolesRef.current.clear();
-      for (const [, el] of entries) {
+      for (const [, el] of mountedEntries) {
         try {
           el.currentTime = 0;
         } catch {
@@ -204,27 +251,17 @@ export function PlaybackBar({
         }
       }
       reportTimeMsRef.current(0);
-      for (const [, el] of entries) {
+      for (const [, el] of mountedEntries) {
         playAudioElement(el);
       }
       return;
     }
-    for (const [role, el] of entries) {
-      if (isTrackDoneAtPosition(role, el)) {
+    for (const [role, el] of mountedEntries) {
+      if (isTrackEndedForResume(role, el, targetSec, endedRolesRef.current)) {
         endedRolesRef.current.add(role);
         pauseAudioElement(el);
       } else {
         endedRolesRef.current.delete(role);
-        if (
-          !Number.isFinite(el.currentTime) ||
-          Math.abs(el.currentTime - targetSec) > 0.002
-        ) {
-          try {
-            el.currentTime = targetSec;
-          } catch {
-            void 0;
-          }
-        }
         playAudioElement(el);
       }
     }
@@ -253,7 +290,7 @@ export function PlaybackBar({
       safeDuration,
       Math.max(0, Math.round(maxSec * 1_000)),
     );
-    if (finalMs > safeCurrent) {
+    if (finalMs > safeCurrentRef.current) {
       reportTimeMs(finalMs);
     }
     onEnded?.();

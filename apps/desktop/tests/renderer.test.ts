@@ -259,6 +259,69 @@ function callAudioPause(audio: unknown): void {
   Reflect.apply(pauseFn, audio, []);
 }
 
+function configurePlaybackMedia(
+  win: Window,
+  audio: unknown,
+  durationSec: number,
+): {
+  readonly playCount: () => number;
+  readonly finishAtEnd: () => void;
+} {
+  if (typeof audio !== "object" || audio === null) {
+    throw new Error("Expected audio element");
+  }
+  const origPlay: unknown = Reflect.get(audio, "play");
+  if (typeof origPlay !== "function") {
+    throw new Error("Expected audio.play function");
+  }
+  const dispatchEvent: unknown = Reflect.get(audio, "dispatchEvent");
+  if (typeof dispatchEvent !== "function") {
+    throw new Error("Expected audio.dispatchEvent function");
+  }
+  let currentTime = 0;
+  let ended = false;
+  let playCalls = 0;
+  Object.defineProperty(audio, "duration", {
+    configurable: true,
+    get: () => durationSec,
+  });
+  Object.defineProperty(audio, "currentTime", {
+    configurable: true,
+    get: () => currentTime,
+    set: (next: number) => {
+      currentTime = Math.min(durationSec, Math.max(0, next));
+      if (currentTime < durationSec) {
+        ended = false;
+      }
+    },
+  });
+  Object.defineProperty(audio, "ended", {
+    configurable: true,
+    get: () => ended,
+  });
+  Object.defineProperty(audio, "play", {
+    configurable: true,
+    writable: true,
+    value: () => {
+      playCalls += 1;
+      if (ended) {
+        currentTime = 0;
+        ended = false;
+      }
+      return Reflect.apply(origPlay, audio, []);
+    },
+  });
+  return {
+    playCount: () => playCalls,
+    finishAtEnd: () => {
+      currentTime = durationSec;
+      ended = true;
+      callAudioPause(audio);
+      Reflect.apply(dispatchEvent, audio, [new win.Event("ended")]);
+    },
+  };
+}
+
 function setControlValue(win: Window, element: unknown, value: string): void {
   if (
     element === null ||
@@ -1228,6 +1291,462 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
             .querySelector('[data-slot="playback-offset-ms"]')
             ?.getAttribute("data-current-ms"),
         ).toBe("8250");
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("PlaybackBar replays both tracks from zero after end despite Ogg Opus duration discrepancy", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-playback-opus-replay-"),
+    );
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+    });
+
+    try {
+      const micOgg = buildSyntheticOggOpus({
+        trackRole: "local_mic",
+        channelCount: 1,
+        frameCount: 15,
+        serial: 0x5151,
+      });
+      const micBlob = await services.blobStore.putBlob({ chunks: [micOgg] });
+      expect(micBlob.ok).toBe(true);
+      if (!micBlob.ok) return;
+
+      const sysOgg = buildSyntheticOggOpus({
+        trackRole: "system_audio",
+        channelCount: 1,
+        frameCount: 30,
+        serial: 0x5152,
+      });
+      const sysBlob = await services.blobStore.putBlob({ chunks: [sysOgg] });
+      expect(sysBlob.ok).toBe(true);
+      if (!sysBlob.ok) return;
+
+      await services.vault.recordBlob(micBlob.value, 1_760_000_005_000);
+      await services.vault.recordBlob(sysBlob.value, 1_760_000_005_000);
+
+      await services.vault.createRecording({
+        recordingId: "rec-playback-opus-replay",
+        title: "Opus Discrepancy Replay",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_000_005_000,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-opus-replay",
+        trackRole: "local_mic",
+        blobId: micBlob.value.blobId,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-opus-replay",
+        trackRole: "system_audio",
+        blobId: sysBlob.value.blobId,
+      });
+
+      const inProcess = createInProcessPreloadApi(services);
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("playback-opus-replay-root");
+        await slot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () => slot.container.querySelectorAll("audio").length === 2,
+          "dual-track audio elements mounted",
+        );
+
+        const dualAudios = Array.from(slot.container.querySelectorAll("audio"));
+        const micAudio = dualAudios[0];
+        const sysAudio = dualAudios[1];
+        expect(micAudio).toBeDefined();
+        expect(sysAudio).toBeDefined();
+        if (micAudio === undefined || sysAudio === undefined) return;
+
+        const micCtl = configurePlaybackMedia(dom.window, micAudio, 5.0065);
+        const sysCtl = configurePlaybackMedia(dom.window, sysAudio, 10.0065);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(micCtl.playCount()).toBe(1);
+        expect(sysCtl.playCount()).toBe(1);
+
+        await dom.flush(() => {
+          micCtl.finishAtEnd();
+        });
+        await dom.flush(() => {
+          sysCtl.finishAtEnd();
+        });
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("false");
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("10000");
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("true");
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("0");
+        expect(Reflect.get(micAudio, "currentTime")).toBe(0);
+        expect(Reflect.get(sysAudio, "currentTime")).toBe(0);
+        expect(micCtl.playCount()).toBe(2);
+        expect(sysCtl.playCount()).toBe(2);
+        expect(Reflect.get(micAudio, "paused")).toBe(false);
+        expect(Reflect.get(sysAudio, "paused")).toBe(false);
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("PlaybackBar syncs live clock on pause after mic end with stale timeupdate and does not restart finished mic on resume", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-playback-stale-pause-"),
+    );
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+    });
+
+    try {
+      const micOgg = buildSyntheticOggOpus({
+        trackRole: "local_mic",
+        channelCount: 1,
+        frameCount: 15,
+        serial: 0x5161,
+      });
+      const micBlob = await services.blobStore.putBlob({ chunks: [micOgg] });
+      expect(micBlob.ok).toBe(true);
+      if (!micBlob.ok) return;
+
+      const sysOgg = buildSyntheticOggOpus({
+        trackRole: "system_audio",
+        channelCount: 1,
+        frameCount: 30,
+        serial: 0x5162,
+      });
+      const sysBlob = await services.blobStore.putBlob({ chunks: [sysOgg] });
+      expect(sysBlob.ok).toBe(true);
+      if (!sysBlob.ok) return;
+
+      await services.vault.recordBlob(micBlob.value, 1_760_000_006_000);
+      await services.vault.recordBlob(sysBlob.value, 1_760_000_006_000);
+
+      await services.vault.createRecording({
+        recordingId: "rec-playback-stale-pause",
+        title: "Stale Timeupdate Pause",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_000_006_000,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-stale-pause",
+        trackRole: "local_mic",
+        blobId: micBlob.value.blobId,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-stale-pause",
+        trackRole: "system_audio",
+        blobId: sysBlob.value.blobId,
+      });
+
+      const inProcess = createInProcessPreloadApi(services);
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("playback-stale-pause-root");
+        await slot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () => slot.container.querySelectorAll("audio").length === 2,
+          "dual-track audio elements mounted",
+        );
+
+        const dualAudios = Array.from(slot.container.querySelectorAll("audio"));
+        const micAudio = dualAudios[0];
+        const sysAudio = dualAudios[1];
+        expect(micAudio).toBeDefined();
+        expect(sysAudio).toBeDefined();
+        if (micAudio === undefined || sysAudio === undefined) return;
+
+        const micCtl = configurePlaybackMedia(dom.window, micAudio, 5.0065);
+        const sysCtl = configurePlaybackMedia(dom.window, sysAudio, 10.0065);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(micCtl.playCount()).toBe(1);
+        expect(sysCtl.playCount()).toBe(1);
+
+        await dom.flush(() => {
+          Reflect.set(micAudio, "currentTime", 4.855);
+          Reflect.set(sysAudio, "currentTime", 4.855);
+          micAudio.dispatchEvent(new dom.window.Event("timeupdate"));
+        });
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("4855");
+
+        await dom.flush(() => {
+          micCtl.finishAtEnd();
+          Reflect.set(sysAudio, "currentTime", 5.044);
+        });
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("true");
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("4855");
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Pause playback"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("false");
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("5044");
+        expect(Reflect.get(sysAudio, "paused")).toBe(true);
+        expect(Reflect.get(sysAudio, "currentTime")).toBe(5.044);
+        expect(Reflect.get(micAudio, "paused")).toBe(true);
+        expect(Reflect.get(micAudio, "ended")).toBe(true);
+        expect(Reflect.get(micAudio, "currentTime")).toBe(5.0065);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(micCtl.playCount()).toBe(1);
+        expect(Reflect.get(micAudio, "paused")).toBe(true);
+        expect(Reflect.get(micAudio, "ended")).toBe(true);
+        expect(Reflect.get(micAudio, "currentTime")).toBe(5.0065);
+        expect(sysCtl.playCount()).toBe(2);
+        expect(Reflect.get(sysAudio, "paused")).toBe(false);
+        expect(Reflect.get(sysAudio, "currentTime")).toBe(5.044);
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("PlaybackBar seeks backward onto an ended shorter track while paused and resumes both tracks", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-playback-seek-back-ended-"),
+    );
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+    });
+
+    try {
+      const micOgg = buildSyntheticOggOpus({
+        trackRole: "local_mic",
+        channelCount: 1,
+        frameCount: 15,
+        serial: 0x5171,
+      });
+      const micBlob = await services.blobStore.putBlob({ chunks: [micOgg] });
+      expect(micBlob.ok).toBe(true);
+      if (!micBlob.ok) return;
+
+      const sysOgg = buildSyntheticOggOpus({
+        trackRole: "system_audio",
+        channelCount: 1,
+        frameCount: 30,
+        serial: 0x5172,
+      });
+      const sysBlob = await services.blobStore.putBlob({ chunks: [sysOgg] });
+      expect(sysBlob.ok).toBe(true);
+      if (!sysBlob.ok) return;
+
+      await services.vault.recordBlob(micBlob.value, 1_760_000_007_000);
+      await services.vault.recordBlob(sysBlob.value, 1_760_000_007_000);
+
+      await services.vault.createRecording({
+        recordingId: "rec-playback-seek-back-ended",
+        title: "Seek Backward After Mic End",
+        source: "desktop_macos",
+        durationMs: 10_000,
+        createdAtMs: 1_760_000_007_000,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-seek-back-ended",
+        trackRole: "local_mic",
+        blobId: micBlob.value.blobId,
+      });
+      await services.vault.attachTrack({
+        recordingId: "rec-playback-seek-back-ended",
+        trackRole: "system_audio",
+        blobId: sysBlob.value.blobId,
+      });
+      await services.vault.upsertTranscriptSegments(
+        "rec-playback-seek-back-ended",
+        [
+          {
+            segmentId: "seg-back-2s",
+            trackRole: "local_mic",
+            speakerLabel: "Vault Owner",
+            startMs: 2_000,
+            endMs: 3_000,
+            text: "Earlier mic line",
+            revision: 1,
+          },
+        ],
+      );
+
+      const inProcess = createInProcessPreloadApi(services);
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("playback-seek-back-ended-root");
+        await slot.render(
+          createElement(DesktopApp, {
+            api: inProcess.api,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () => slot.container.querySelectorAll("audio").length === 2,
+          "dual-track audio elements mounted",
+        );
+
+        const dualAudios = Array.from(slot.container.querySelectorAll("audio"));
+        const micAudio = dualAudios[0];
+        const sysAudio = dualAudios[1];
+        expect(micAudio).toBeDefined();
+        expect(sysAudio).toBeDefined();
+        if (micAudio === undefined || sysAudio === undefined) return;
+
+        const micCtl = configurePlaybackMedia(dom.window, micAudio, 5.0065);
+        const sysCtl = configurePlaybackMedia(dom.window, sysAudio, 10.0065);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.flush(() => {
+          Reflect.set(micAudio, "currentTime", 4.855);
+          Reflect.set(sysAudio, "currentTime", 4.855);
+          micAudio.dispatchEvent(new dom.window.Event("timeupdate"));
+        });
+        await dom.flush(() => {
+          micCtl.finishAtEnd();
+          Reflect.set(sysAudio, "currentTime", 5.044);
+        });
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Pause playback"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("5044");
+
+        const seg2s = slot.container.querySelector(
+          '[data-word-start-ms="2000"]',
+        );
+        expect(seg2s).not.toBeNull();
+        await dom.flush(() => {
+          seg2s?.dispatchEvent(
+            new dom.window.MouseEvent("click", { bubbles: true }),
+          );
+        });
+        expect(
+          slot.container
+            .querySelector('[data-slot="playback-offset-ms"]')
+            ?.getAttribute("data-current-ms"),
+        ).toBe("2000");
+        expect(Reflect.get(micAudio, "currentTime")).toBe(2);
+        expect(Reflect.get(sysAudio, "currentTime")).toBe(2);
+        expect(Reflect.get(micAudio, "ended")).toBe(false);
+        expect(micCtl.playCount()).toBe(1);
+        expect(sysCtl.playCount()).toBe(1);
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector('[aria-label="Play recording"]')
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        expect(
+          slot.container
+            .querySelector('[data-component="playback-bar"]')
+            ?.getAttribute("data-playing"),
+        ).toBe("true");
+        expect(micCtl.playCount()).toBe(2);
+        expect(sysCtl.playCount()).toBe(2);
+        expect(Reflect.get(micAudio, "paused")).toBe(false);
+        expect(Reflect.get(sysAudio, "paused")).toBe(false);
+        expect(Reflect.get(micAudio, "currentTime")).toBe(2);
+        expect(Reflect.get(sysAudio, "currentTime")).toBe(2);
       });
     } finally {
       services.close();
