@@ -1351,7 +1351,6 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
 
     try {
       const dupCalls: string[] = [];
-      const dupListeners: Record<string, Array<() => void>> = {};
       const dupApp: DesktopAppLike = {
         requestSingleInstanceLock() {
           dupCalls.push("requestSingleInstanceLock");
@@ -1367,11 +1366,8 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
           dupCalls.push("getPath");
           return userDataDir;
         },
-        on(event, listener) {
+        on(event) {
           dupCalls.push(`on:${event}`);
-          const list = dupListeners[event] ?? [];
-          list.push(listener);
-          dupListeners[event] = list;
         },
       };
       const dupIpc: IpcMainLike = {
@@ -1412,7 +1408,10 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
       await rm(stagedSessionDir, { recursive: true, force: true });
 
       const primaryOrder: string[] = [];
-      const primaryListeners: Record<string, Array<() => void>> = {};
+      const secondInstanceListeners: Array<() => void> = [];
+      const beforeQuitListeners: Array<
+        (ev: { preventDefault(): void }) => void
+      > = [];
       let releaseWhenReady: (() => void) | undefined;
       const whenReadyGate = new Promise<void>((resolveReady) => {
         releaseWhenReady = resolveReady;
@@ -1434,11 +1433,18 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         getPath() {
           return userDataDir;
         },
-        on(event, listener) {
+        on(
+          event: "second-instance" | "before-quit",
+          listener: (ev: { preventDefault(): void }) => void,
+        ) {
           primaryOrder.push(`on:${event}`);
-          const list = primaryListeners[event] ?? [];
-          list.push(listener);
-          primaryListeners[event] = list;
+          if (event === "second-instance") {
+            secondInstanceListeners.push(() => {
+              listener({ preventDefault() {} });
+            });
+          } else {
+            beforeQuitListeners.push(listener);
+          }
         },
       };
 
@@ -1479,7 +1485,7 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         "whenReady:enter",
       ]);
 
-      for (const listener of primaryListeners["second-instance"] ?? []) {
+      for (const listener of secondInstanceListeners) {
         listener();
       }
       expect(primaryWin.getFocusCalls()).toBe(0);
@@ -1510,29 +1516,453 @@ describe("Durable node:sqlite desktop vault, summaries, transcription queue and 
         expect(primaryWin.getRestoreCalls()).toBe(0);
 
         primaryWin.setMinimized(true);
-        for (const listener of primaryListeners["second-instance"] ?? []) {
+        for (const listener of secondInstanceListeners) {
           listener();
         }
         expect(primaryWin.getRestoreCalls()).toBe(1);
         expect(primaryWin.getFocusCalls()).toBe(2);
 
-        for (const listener of primaryListeners["second-instance"] ?? []) {
+        for (const listener of secondInstanceListeners) {
           listener();
         }
         expect(primaryWin.getRestoreCalls()).toBe(1);
         expect(primaryWin.getFocusCalls()).toBe(3);
 
         primaryWin.setDestroyed(true);
-        for (const listener of primaryListeners["second-instance"] ?? []) {
+        for (const listener of secondInstanceListeners) {
           listener();
         }
         expect(primaryWin.getRestoreCalls()).toBe(1);
         expect(primaryWin.getFocusCalls()).toBe(3);
       } finally {
-        for (const listener of primaryListeners["before-quit"] ?? []) {
-          listener();
+        for (const listener of beforeQuitListeners) {
+          listener({ preventDefault() {} });
         }
       }
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("bootDesktopApp defers before-quit to seal Recording, Starting, and in-flight stopRecording captures before closing SQLite once", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-boot-quit-"));
+
+    const makeFakeWindow = (): DesktopWindowLike => ({
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      restore() {},
+      focus() {},
+      async loadFile() {},
+      async loadURL() {},
+      webContents: {
+        isDestroyed: () => false,
+        send() {},
+        on() {},
+      },
+    });
+
+    const createControlledBootHarness = async (options: {
+      readonly caseName: string;
+      readonly pauseStart?: boolean;
+      readonly pauseStop?: boolean;
+      readonly quitShutdownTimeoutMs?: number;
+    }) => {
+      const userDataDir = join(workDir, options.caseName, "user-data");
+      const events: string[] = [];
+      let closeCalls = 0;
+      let quitCalls = 0;
+      const beforeQuitListeners: Array<
+        (event: { preventDefault(): void }) => void
+      > = [];
+      let resolveQuitDone: (() => void) | undefined;
+      const quitDone = new Promise<void>((resolveGate) => {
+        resolveQuitDone = resolveGate;
+      });
+      const requitPreventDefaults: boolean[] = [];
+
+      const dispatchBeforeQuit = (): { readonly prevented: boolean } => {
+        let prevented = false;
+        const ev = {
+          preventDefault() {
+            prevented = true;
+          },
+        };
+        for (const listener of beforeQuitListeners) {
+          listener(ev);
+        }
+        return { prevented };
+      };
+
+      const fakeApp: DesktopAppLike = {
+        requestSingleInstanceLock: () => true,
+        quit() {
+          quitCalls += 1;
+          events.push("app:quit");
+          const requit = dispatchBeforeQuit();
+          requitPreventDefaults.push(requit.prevented);
+          resolveQuitDone?.();
+        },
+        async whenReady() {},
+        getPath: () => userDataDir,
+        on(
+          event: "second-instance" | "before-quit",
+          listener: (ev: { preventDefault(): void }) => void,
+        ) {
+          if (event === "before-quit") {
+            beforeQuitListeners.push(listener);
+          }
+        },
+      };
+
+      let markStartEntered: (() => void) | undefined;
+      const startEntered = new Promise<void>((resolveGate) => {
+        markStartEntered = resolveGate;
+      });
+      let releaseStart: (() => void) | undefined;
+      const startGate = new Promise<void>((resolveGate) => {
+        releaseStart = resolveGate;
+      });
+
+      let markStopEntered: (() => void) | undefined;
+      const stopEntered = new Promise<void>((resolveGate) => {
+        markStopEntered = resolveGate;
+      });
+      let releaseStop: (() => void) | undefined;
+      const stopGate = new Promise<void>((resolveGate) => {
+        releaseStop = resolveGate;
+      });
+
+      const booted = await bootDesktopApp({
+        app: fakeApp,
+        ipcMain: { handle() {} },
+        safeStorage: fakeSafeStorage,
+        resourcesPath: join(workDir, "empty-resources"),
+        rendererHtmlPath: join(workDir, "missing-index.html"),
+        createMainWindow: makeFakeWindow,
+        ...(options.quitShutdownTimeoutMs !== undefined
+          ? { quitShutdownTimeoutMs: options.quitShutdownTimeoutMs }
+          : {}),
+        async createServices(serviceOptions) {
+          const inner = await createDesktopServices({
+            ...serviceOptions,
+            platform: "linux",
+            disableFfmpeg: true,
+            nowMs: () => 40_000,
+            captureRunner: {
+              async start(req) {
+                events.push("runner:start:enter");
+                markStartEntered?.();
+                if (options.pauseStart === true) {
+                  await startGate;
+                }
+                req.onEvent({
+                  type: "ready",
+                  sessionId: req.sessionId,
+                  mode: req.mode,
+                  flushIntervalMs: req.flushIntervalMs,
+                  timestampMs: 40_000,
+                });
+                events.push("runner:start:ready");
+                return ok({
+                  async stopAndSeal() {
+                    events.push("stopAndSeal:enter");
+                    markStopEntered?.();
+                    if (options.pauseStop === true) {
+                      await stopGate;
+                    }
+                    const micPath = join(req.sessionDir, "local_mic.ogg");
+                    const sysPath = join(req.sessionDir, "system_audio.ogg");
+                    const micOgg = buildSyntheticOggOpus({
+                      trackRole: "local_mic",
+                      channelCount: 1,
+                      frameCount: 50,
+                    });
+                    const sysOgg = buildSyntheticOggOpus({
+                      trackRole: "system_audio",
+                      channelCount: 2,
+                      frameCount: 50,
+                    });
+                    await writeFile(micPath, micOgg);
+                    await writeFile(sysPath, sysOgg);
+                    events.push("stopAndSeal:done");
+                    return ok({
+                      type: "sealed",
+                      sessionId: req.sessionId,
+                      durationMs: 1_000,
+                      tracks: [
+                        {
+                          trackRole: "local_mic",
+                          filePath: micPath,
+                          byteLength: micOgg.byteLength,
+                          durationMs: 1_000,
+                          sampleRate: 48_000,
+                          channelCount: 1,
+                          waveformPeaks: [0.5],
+                        },
+                        {
+                          trackRole: "system_audio",
+                          filePath: sysPath,
+                          byteLength: sysOgg.byteLength,
+                          durationMs: 1_000,
+                          sampleRate: 48_000,
+                          channelCount: 2,
+                          waveformPeaks: [0.4],
+                        },
+                      ],
+                      recovered: false,
+                      discardedTempFiles: 0,
+                      discardedCorruptSegments: 0,
+                      timestampMs: 41_000,
+                    });
+                  },
+                  async killAbruptly() {
+                    events.push("killAbruptly");
+                  },
+                });
+              },
+              async recover() {
+                return err({
+                  kind: "helper-error",
+                  code: "no_recoverable_segments",
+                  message: "none",
+                });
+              },
+            },
+          });
+          return {
+            ...inner,
+            close() {
+              closeCalls += 1;
+              events.push("vault:close");
+              inner.close();
+            },
+          };
+        },
+      });
+      if (booted.status !== "started") {
+        throw new Error("Expected desktop boot to start");
+      }
+      return {
+        userDataDir,
+        services: booted.services,
+        events,
+        getCloseCalls: () => closeCalls,
+        getQuitCalls: () => quitCalls,
+        requitPreventDefaults,
+        dispatchBeforeQuit,
+        quitDone,
+        startEntered,
+        releaseStart: () => releaseStart?.(),
+        stopEntered,
+        releaseStop: () => releaseStop?.(),
+      };
+    };
+
+    try {
+      const recHarness = await createControlledBootHarness({
+        caseName: "quit-while-recording",
+        pauseStop: true,
+      });
+      const startedRec = await recHarness.services.capture.startRecording({
+        sessionId: "sess-quit-recording",
+        title: "Active Meeting On Quit",
+        flushIntervalMs: 1_000,
+      });
+      expect(startedRec.ok).toBe(true);
+      expect(recHarness.services.capture.getState().status).toBe("Recording");
+
+      const firstQuit = recHarness.dispatchBeforeQuit();
+      expect(firstQuit.prevented).toBe(true);
+      await recHarness.stopEntered;
+      expect(recHarness.getCloseCalls()).toBe(0);
+      expect(recHarness.getQuitCalls()).toBe(0);
+
+      const secondQuitWhileStopping = recHarness.dispatchBeforeQuit();
+      expect(secondQuitWhileStopping.prevented).toBe(true);
+      expect(recHarness.getCloseCalls()).toBe(0);
+
+      recHarness.releaseStop();
+      await recHarness.quitDone;
+
+      expect(recHarness.getCloseCalls()).toBe(1);
+      expect(recHarness.getQuitCalls()).toBe(1);
+      expect(recHarness.requitPreventDefaults).toEqual([false]);
+      expect(recHarness.events).toEqual([
+        "runner:start:enter",
+        "runner:start:ready",
+        "stopAndSeal:enter",
+        "stopAndSeal:done",
+        "vault:close",
+        "app:quit",
+      ]);
+
+      const verifyRecServices = await createDesktopServices({
+        userDataDir: recHarness.userDataDir,
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+      });
+      try {
+        const persisted = await verifyRecServices.vault.getRecording(
+          "capture:sess-quit-recording",
+        );
+        expect(persisted.ok).toBe(true);
+        if (persisted.ok) {
+          expect(persisted.value.title).toBe("Active Meeting On Quit");
+          expect(persisted.value.tracks).toHaveLength(2);
+        }
+      } finally {
+        verifyRecServices.close();
+      }
+
+      const stoppingHarness = await createControlledBootHarness({
+        caseName: "quit-while-stopping",
+        pauseStop: true,
+      });
+      expect(
+        (
+          await stoppingHarness.services.capture.startRecording({
+            sessionId: "sess-quit-stopping",
+            title: "Stopping Meeting On Quit",
+            flushIntervalMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const inFlightStop = stoppingHarness.services.capture.stopRecording();
+      await stoppingHarness.stopEntered;
+
+      const quitDuringStop = stoppingHarness.dispatchBeforeQuit();
+      expect(quitDuringStop.prevented).toBe(true);
+      expect(stoppingHarness.getCloseCalls()).toBe(0);
+
+      stoppingHarness.releaseStop();
+      const stopResult = await inFlightStop;
+      await stoppingHarness.quitDone;
+
+      expect(stopResult.ok).toBe(true);
+      expect(stoppingHarness.getCloseCalls()).toBe(1);
+      expect(stoppingHarness.getQuitCalls()).toBe(1);
+      expect(stoppingHarness.requitPreventDefaults).toEqual([false]);
+      expect(stoppingHarness.events).toEqual([
+        "runner:start:enter",
+        "runner:start:ready",
+        "stopAndSeal:enter",
+        "stopAndSeal:done",
+        "vault:close",
+        "app:quit",
+      ]);
+
+      const verifyStoppingServices = await createDesktopServices({
+        userDataDir: stoppingHarness.userDataDir,
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+      });
+      try {
+        const persisted = await verifyStoppingServices.vault.getRecording(
+          "capture:sess-quit-stopping",
+        );
+        expect(persisted.ok).toBe(true);
+        if (persisted.ok) {
+          expect(persisted.value.tracks).toHaveLength(2);
+        }
+      } finally {
+        verifyStoppingServices.close();
+      }
+
+      const startingHarness = await createControlledBootHarness({
+        caseName: "quit-while-starting",
+        pauseStart: true,
+      });
+      const inFlightStart = startingHarness.services.capture.startRecording({
+        sessionId: "sess-quit-starting",
+        title: "Starting Meeting On Quit",
+        flushIntervalMs: 1_000,
+      });
+      await startingHarness.startEntered;
+      expect(startingHarness.services.capture.getState().status).toBe(
+        "Starting",
+      );
+
+      const quitDuringStart = startingHarness.dispatchBeforeQuit();
+      expect(quitDuringStart.prevented).toBe(true);
+      expect(startingHarness.getCloseCalls()).toBe(0);
+
+      startingHarness.releaseStart();
+      const startResult = await inFlightStart;
+      await startingHarness.quitDone;
+
+      expect(startResult.ok).toBe(true);
+      expect(startingHarness.getCloseCalls()).toBe(1);
+      expect(startingHarness.getQuitCalls()).toBe(1);
+      expect(startingHarness.requitPreventDefaults).toEqual([false]);
+      expect(startingHarness.events).toEqual([
+        "runner:start:enter",
+        "runner:start:ready",
+        "stopAndSeal:enter",
+        "stopAndSeal:done",
+        "vault:close",
+        "app:quit",
+      ]);
+
+      const verifyStartingServices = await createDesktopServices({
+        userDataDir: startingHarness.userDataDir,
+        safeStorage: fakeSafeStorage,
+        disableFfmpeg: true,
+      });
+      try {
+        const persisted = await verifyStartingServices.vault.getRecording(
+          "capture:sess-quit-starting",
+        );
+        expect(persisted.ok).toBe(true);
+        if (persisted.ok) {
+          expect(persisted.value.tracks).toHaveLength(2);
+        }
+      } finally {
+        verifyStartingServices.close();
+      }
+
+      const idleHarness = await createControlledBootHarness({
+        caseName: "quit-while-idle",
+      });
+      const idleQuit = idleHarness.dispatchBeforeQuit();
+      expect(idleQuit.prevented).toBe(false);
+      expect(idleHarness.getCloseCalls()).toBe(1);
+      expect(idleHarness.getQuitCalls()).toBe(0);
+
+      const idleQuitRepeat = idleHarness.dispatchBeforeQuit();
+      expect(idleQuitRepeat.prevented).toBe(false);
+      expect(idleHarness.getCloseCalls()).toBe(1);
+
+      const hungHarness = await createControlledBootHarness({
+        caseName: "quit-hung-helper",
+        pauseStop: true,
+        quitShutdownTimeoutMs: 40,
+      });
+      expect(
+        (
+          await hungHarness.services.capture.startRecording({
+            sessionId: "sess-quit-hung",
+            title: "Hung Helper On Quit",
+            flushIntervalMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+      const hungQuit = hungHarness.dispatchBeforeQuit();
+      expect(hungQuit.prevented).toBe(true);
+      await hungHarness.stopEntered;
+      await hungHarness.quitDone;
+      expect(hungHarness.getCloseCalls()).toBe(1);
+      expect(hungHarness.getQuitCalls()).toBe(1);
+      expect(hungHarness.requitPreventDefaults).toEqual([false]);
+      expect(hungHarness.events).toEqual([
+        "runner:start:enter",
+        "runner:start:ready",
+        "stopAndSeal:enter",
+        "killAbruptly",
+        "vault:close",
+        "app:quit",
+      ]);
+      hungHarness.releaseStop();
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

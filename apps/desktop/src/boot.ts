@@ -12,13 +12,20 @@ import {
   type StartupRecoveryWebContentsLike,
 } from "./runtime-services";
 
+export interface BeforeQuitEventLike {
+  preventDefault(): void;
+}
+
 export interface DesktopAppLike {
   requestSingleInstanceLock(): boolean;
   quit(): void;
   whenReady(): Promise<void>;
   getPath(name: "userData"): string;
   on(event: "second-instance", listener: () => void): unknown;
-  on(event: "before-quit", listener: () => void): unknown;
+  on(
+    event: "before-quit",
+    listener: (event: BeforeQuitEventLike) => void,
+  ): unknown;
 }
 
 export interface DesktopWindowLike {
@@ -42,7 +49,10 @@ export type DesktopBootDeps = {
   readonly registerIpcHandlers?: typeof registerDesktopIpcHandlers;
   readonly rendererHtmlExists?: (filePath: string) => boolean;
   readonly onError?: (message: string) => void;
+  readonly quitShutdownTimeoutMs?: number;
 };
+
+type QuitShutdownState = "idle" | "shutting-down" | "done";
 
 export type DesktopBootResult =
   | { readonly status: "duplicate-instance" }
@@ -103,8 +113,49 @@ export async function bootDesktopApp(
     },
   });
   registerIpcFn(deps.ipcMain, services);
-  deps.app.on("before-quit", () => {
-    services.close();
+  let shutdownState: QuitShutdownState = "idle";
+  deps.app.on("before-quit", (event) => {
+    switch (shutdownState) {
+      case "done":
+        return;
+      case "shutting-down":
+        event.preventDefault();
+        return;
+      case "idle": {
+        if (!services.capture.hasActiveOrPendingCapture()) {
+          shutdownState = "done";
+          void services.capture.shutdownForQuit();
+          services.close();
+          return;
+        }
+        event.preventDefault();
+        shutdownState = "shutting-down";
+        void (async () => {
+          try {
+            await services.capture.shutdownForQuit(deps.quitShutdownTimeoutMs);
+          } catch (cause) {
+            logError(
+              `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+            );
+          } finally {
+            try {
+              services.close();
+            } catch (cause) {
+              logError(
+                `[cominutes:desktop] vault close on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+              );
+            }
+            shutdownState = "done";
+            deps.app.quit();
+          }
+        })();
+        return;
+      }
+      default: {
+        const unhandled: never = shutdownState;
+        return unhandled;
+      }
+    }
   });
 
   const recovery = await services.capture.recoverInterruptedSessions();

@@ -77,12 +77,14 @@ export type DesktopCaptureSupervisorDeps = {
 export type DesktopCaptureSupervisor = {
   readonly getState: () => CaptureLifecycleState;
   readonly getStartupRecovery: () => StartupRecoveryState;
+  readonly hasActiveOrPendingCapture: () => boolean;
   readonly startRecording: (
     input: StartRecordingInput,
   ) => Promise<Result<CaptureLifecycleState, CaptureSupervisorError>>;
   readonly stopRecording: () => Promise<
     Result<SealedCaptureOutcome, CaptureSupervisorError>
   >;
+  readonly shutdownForQuit: (timeoutMs?: number) => Promise<void>;
   readonly simulateCrashForTest: () => Promise<void>;
   readonly recoverInterruptedSessions: () => Promise<
     Result<CaptureRecoverySummary, CaptureSupervisorError>
@@ -91,6 +93,7 @@ export type DesktopCaptureSupervisor = {
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const MAX_POSIX_PID = 0x7fff_ffff;
+const DEFAULT_QUIT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const sharedLiveSessionsByRoot = new Map<string, Set<string>>();
 const sharedRecoveringSessionsByRoot = new Map<string, Set<string>>();
@@ -273,10 +276,18 @@ export function createDesktopCaptureSupervisor(
   const isProcessAlive = deps.isProcessAlive ?? defaultIsProcessAlive;
   let state: CaptureLifecycleState = { status: "Idle" };
   let activeHandle: ActiveCaptureHandle | undefined;
+  let stoppingHandle: ActiveCaptureHandle | undefined;
   let lastRecoveryState: StartupRecoveryState = { status: "pending" };
   const liveSessionIds = new Map<string, string>();
   const recoveringSessionIds = new Set<string>();
   let stoppingSessionId: string | undefined;
+  let inFlightStart:
+    Promise<Result<CaptureLifecycleState, CaptureSupervisorError>> | undefined;
+  let inFlightStop:
+    Promise<Result<SealedCaptureOutcome, CaptureSupervisorError>> | undefined;
+  let shuttingDown = false;
+  let shutdownTimedOut = false;
+  let inFlightShutdown: Promise<void> | undefined;
 
   function currentState(): CaptureLifecycleState {
     return state;
@@ -477,113 +488,128 @@ export function createDesktopCaptureSupervisor(
     });
   }
 
-  return {
-    getState(): CaptureLifecycleState {
-      return state;
-    },
+  function hasActiveOrPendingCapture(): boolean {
+    return (
+      state.status === "Starting" ||
+      state.status === "Recording" ||
+      inFlightStart !== undefined ||
+      inFlightStop !== undefined
+    );
+  }
 
-    getStartupRecovery(): StartupRecoveryState {
-      return lastRecoveryState;
-    },
-
-    async startRecording(
-      input: StartRecordingInput,
-    ): Promise<Result<CaptureLifecycleState, CaptureSupervisorError>> {
-      if (stoppingSessionId !== undefined) {
-        return err({
-          kind: "already-recording",
-          sessionId: stoppingSessionId,
-        });
-      }
-      if (state.status === "Starting" || state.status === "Recording") {
-        return err({
-          kind: "already-recording",
-          sessionId: state.sessionId,
-        });
-      }
-
-      const sessionId = input.sessionId.trim();
-      if (
-        !SAFE_SESSION_ID_RE.test(sessionId) ||
-        sessionId === "." ||
-        sessionId === ".."
-      ) {
-        return err({
-          kind: "invalid-input",
-          message:
-            "sessionId must be 1-128 alphanumeric, dot, underscore, or dash characters and must not be '.' or '..'",
-        });
-      }
-      const title = input.title.trim();
-      if (title.length === 0) {
-        return err({
-          kind: "invalid-input",
-          message: "Recording title must not be empty",
-        });
-      }
-      const flushIntervalMs =
-        input.flushIntervalMs ?? MAX_CAPTURE_FLUSH_INTERVAL_MS;
-      if (
-        !Number.isInteger(flushIntervalMs) ||
-        flushIntervalMs < 1 ||
-        flushIntervalMs > MAX_CAPTURE_FLUSH_INTERVAL_MS
-      ) {
-        return err({
-          kind: "invalid-flush-interval",
-          flushIntervalMs,
-        });
-      }
-
-      const runnerRes = resolveCaptureRunner();
-      if (!runnerRes.ok) return runnerRes;
-
-      const previousState = state;
-      const reserved = transitionCaptureState(state, {
-        kind: "reserve-start",
-        sessionId,
+  async function startRecording(
+    input: StartRecordingInput,
+  ): Promise<Result<CaptureLifecycleState, CaptureSupervisorError>> {
+    if (shuttingDown) {
+      return err({
+        kind: "helper-error",
+        code: "shutting_down",
+        message: "Capture supervisor is shutting down",
       });
-      if (!reserved.ok) return reserved;
-      state = reserved.value;
+    }
+    if (stoppingSessionId !== undefined) {
+      return err({
+        kind: "already-recording",
+        sessionId: stoppingSessionId,
+      });
+    }
+    if (state.status === "Starting" || state.status === "Recording") {
+      return err({
+        kind: "already-recording",
+        sessionId: state.sessionId,
+      });
+    }
 
-      const initialRootKey = canonicalScopePath(deps.stagingRootDir);
-      if (
-        recoveringSessionIds.has(sessionId) ||
-        liveSessionIds.has(sessionId) ||
-        hasSharedSession(
-          sharedRecoveringSessionsByRoot,
-          initialRootKey,
-          sessionId,
-        ) ||
-        hasSharedSession(sharedLiveSessionsByRoot, initialRootKey, sessionId)
-      ) {
-        state = previousState;
-        return err({
-          kind: "storage-error",
-          message: `Capture session ${sessionId} is currently active or being recovered`,
-        });
-      }
-
-      const mode = input.mode ?? "auto";
-      const startedAtMs = nowMs();
-      const sessionDir = join(deps.stagingRootDir, sessionId);
-
-      const recordingStateRes = transitionCaptureState(state, {
-        kind: "start",
-        sessionId,
-        sessionDir,
-        title,
-        mode,
-        startedAtMs,
+    const sessionId = input.sessionId.trim();
+    if (
+      !SAFE_SESSION_ID_RE.test(sessionId) ||
+      sessionId === "." ||
+      sessionId === ".."
+    ) {
+      return err({
+        kind: "invalid-input",
+        message:
+          "sessionId must be 1-128 alphanumeric, dot, underscore, or dash characters and must not be '.' or '..'",
+      });
+    }
+    const title = input.title.trim();
+    if (title.length === 0) {
+      return err({
+        kind: "invalid-input",
+        message: "Recording title must not be empty",
+      });
+    }
+    const flushIntervalMs =
+      input.flushIntervalMs ?? MAX_CAPTURE_FLUSH_INTERVAL_MS;
+    if (
+      !Number.isInteger(flushIntervalMs) ||
+      flushIntervalMs < 1 ||
+      flushIntervalMs > MAX_CAPTURE_FLUSH_INTERVAL_MS
+    ) {
+      return err({
+        kind: "invalid-flush-interval",
         flushIntervalMs,
-        platform: deps.platform,
       });
-      if (!recordingStateRes.ok) {
-        state = previousState;
-        return recordingStateRes;
-      }
+    }
 
-      registerLiveSession(sessionId, initialRootKey);
-      let handedOffToRecording = false;
+    const runnerRes = resolveCaptureRunner();
+    if (!runnerRes.ok) return runnerRes;
+
+    const previousState = state;
+    const reserved = transitionCaptureState(state, {
+      kind: "reserve-start",
+      sessionId,
+    });
+    if (!reserved.ok) return reserved;
+    state = reserved.value;
+
+    const initialRootKey = canonicalScopePath(deps.stagingRootDir);
+    if (
+      recoveringSessionIds.has(sessionId) ||
+      liveSessionIds.has(sessionId) ||
+      hasSharedSession(
+        sharedRecoveringSessionsByRoot,
+        initialRootKey,
+        sessionId,
+      ) ||
+      hasSharedSession(sharedLiveSessionsByRoot, initialRootKey, sessionId)
+    ) {
+      state = previousState;
+      return err({
+        kind: "storage-error",
+        message: `Capture session ${sessionId} is currently active or being recovered`,
+      });
+    }
+
+    const mode = input.mode ?? "auto";
+    const startedAtMs = nowMs();
+    const sessionDir = join(deps.stagingRootDir, sessionId);
+
+    const recordingStateRes = transitionCaptureState(state, {
+      kind: "start",
+      sessionId,
+      sessionDir,
+      title,
+      mode,
+      startedAtMs,
+      flushIntervalMs,
+      platform: deps.platform,
+    });
+    if (!recordingStateRes.ok) {
+      state = previousState;
+      return recordingStateRes;
+    }
+
+    registerLiveSession(sessionId, initialRootKey);
+    let handedOffToRecording = false;
+    let startSettled = false;
+    let startTask:
+      | Promise<Result<CaptureLifecycleState, CaptureSupervisorError>>
+      | undefined;
+
+    startTask = (async (): Promise<
+      Result<CaptureLifecycleState, CaptureSupervisorError>
+    > => {
       try {
         let existingRecording: Awaited<
           ReturnType<VaultRepository["getRecording"]>
@@ -611,6 +637,13 @@ export function createDesktopCaptureSupervisor(
           return err({
             kind: "storage-error",
             message: `Vault lookup failed for session ${sessionId}: ${existingRecording.error.kind}`,
+          });
+        }
+        if (shutdownTimedOut) {
+          return err({
+            kind: "helper-error",
+            code: "shutdown_timeout",
+            message: "Capture shutdown timed out before recording started",
           });
         }
 
@@ -713,6 +746,16 @@ export function createDesktopCaptureSupervisor(
           });
         }
 
+        if (shutdownTimedOut) {
+          await unlink(metaPath).catch(() => undefined);
+          await rmdir(sessionDir).catch(() => undefined);
+          return err({
+            kind: "helper-error",
+            code: "shutdown_timeout",
+            message: "Capture shutdown timed out before recording started",
+          });
+        }
+
         let bufferedFlushes = 0;
         let bufferedVu: CaptureTelemetryEvent | undefined;
         let bufferedTerminalError:
@@ -802,6 +845,15 @@ export function createDesktopCaptureSupervisor(
           return started;
         }
 
+        if (shutdownTimedOut) {
+          await started.value.killAbruptly().catch(() => undefined);
+          return err({
+            kind: "helper-error",
+            code: "shutdown_timeout",
+            message: "Capture shutdown timed out before recording started",
+          });
+        }
+
         if (bufferedTerminalError !== undefined) {
           if (state.status === "Starting" && state.sessionId === sessionId) {
             const failed = transitionCaptureState(state, {
@@ -848,33 +900,58 @@ export function createDesktopCaptureSupervisor(
           }
           releaseLiveSession(sessionId);
         }
+        startSettled = true;
+        if (inFlightStart === startTask) {
+          inFlightStart = undefined;
+        }
       }
-    },
+    })();
 
-    async stopRecording(): Promise<
+    if (!startSettled) {
+      inFlightStart = startTask;
+    }
+    return startTask;
+  }
+
+  async function stopRecording(): Promise<
+    Result<SealedCaptureOutcome, CaptureSupervisorError>
+  > {
+    if (state.status === "Failed") {
+      return err({
+        kind: "helper-error",
+        code: state.code,
+        message: state.message,
+      });
+    }
+    if (state.status !== "Recording" || activeHandle === undefined) {
+      return err({
+        kind: "invalid-transition",
+        from: state.status,
+        event: "seal",
+      });
+    }
+    const recordingSnapshot = state;
+    const handle = activeHandle;
+    activeHandle = undefined;
+    stoppingHandle = handle;
+    stoppingSessionId = recordingSnapshot.sessionId;
+
+    let stopSettled = false;
+    let stopTask:
+      Promise<Result<SealedCaptureOutcome, CaptureSupervisorError>> | undefined;
+
+    stopTask = (async (): Promise<
       Result<SealedCaptureOutcome, CaptureSupervisorError>
-    > {
-      if (state.status === "Failed") {
-        return err({
-          kind: "helper-error",
-          code: state.code,
-          message: state.message,
-        });
-      }
-      if (state.status !== "Recording" || activeHandle === undefined) {
-        return err({
-          kind: "invalid-transition",
-          from: state.status,
-          event: "seal",
-        });
-      }
-      const recordingSnapshot = state;
-      const handle = activeHandle;
-      activeHandle = undefined;
-      stoppingSessionId = recordingSnapshot.sessionId;
-
+    > => {
       try {
         const sealedRes = await handle.stopAndSeal();
+        if (shutdownTimedOut) {
+          return err({
+            kind: "helper-error",
+            code: "shutdown_timeout",
+            message: "Capture shutdown timed out before sealing completed",
+          });
+        }
         const postSealState = currentState();
         if (
           postSealState.status === "Failed" &&
@@ -968,12 +1045,110 @@ export function createDesktopCaptureSupervisor(
         });
         return ok(ingested.value);
       } finally {
+        if (stoppingHandle === handle) {
+          stoppingHandle = undefined;
+        }
         if (stoppingSessionId === recordingSnapshot.sessionId) {
           stoppingSessionId = undefined;
         }
         releaseLiveSession(recordingSnapshot.sessionId);
+        stopSettled = true;
+        if (inFlightStop === stopTask) {
+          inFlightStop = undefined;
+        }
       }
+    })();
+
+    if (!stopSettled) {
+      inFlightStop = stopTask;
+    }
+    return stopTask;
+  }
+
+  async function drainForQuit(): Promise<void> {
+    if (inFlightStart !== undefined) {
+      await inFlightStart.catch(() => undefined);
+    }
+    if (shutdownTimedOut) {
+      return;
+    }
+    if (inFlightStop !== undefined) {
+      await inFlightStop.catch(() => undefined);
+      return;
+    }
+    if (state.status === "Recording" && activeHandle !== undefined) {
+      await stopRecording().catch(() => undefined);
+    }
+  }
+
+  function shutdownForQuit(
+    timeoutMs: number = DEFAULT_QUIT_SHUTDOWN_TIMEOUT_MS,
+  ): Promise<void> {
+    shuttingDown = true;
+    if (inFlightShutdown !== undefined) {
+      return inFlightShutdown;
+    }
+    if (shutdownTimedOut || !hasActiveOrPendingCapture()) {
+      return Promise.resolve();
+    }
+    const effectiveTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFAULT_QUIT_SHUTDOWN_TIMEOUT_MS;
+
+    let shutdownSettled = false;
+    let shutdownTask: Promise<void> | undefined;
+    shutdownTask = (async (): Promise<void> => {
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const timeoutPromise = new Promise<void>((resolveTimeout) => {
+        timeoutHandle = setTimeout(() => {
+          timedOut = true;
+          resolveTimeout();
+        }, effectiveTimeoutMs);
+      });
+      try {
+        await Promise.race([drainForQuit(), timeoutPromise]);
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
+        if (timedOut) {
+          shutdownTimedOut = true;
+          const hungHandle = activeHandle ?? stoppingHandle;
+          if (hungHandle !== undefined) {
+            void hungHandle.killAbruptly().catch(() => undefined);
+          }
+        }
+        shutdownSettled = true;
+        if (inFlightShutdown === shutdownTask) {
+          inFlightShutdown = undefined;
+        }
+      }
+    })();
+
+    if (!shutdownSettled) {
+      inFlightShutdown = shutdownTask;
+    }
+    return shutdownTask;
+  }
+
+  return {
+    getState(): CaptureLifecycleState {
+      return state;
     },
+
+    getStartupRecovery(): StartupRecoveryState {
+      return lastRecoveryState;
+    },
+
+    hasActiveOrPendingCapture,
+
+    startRecording,
+
+    stopRecording,
+
+    shutdownForQuit,
 
     async simulateCrashForTest(): Promise<void> {
       const crashedSessionId =

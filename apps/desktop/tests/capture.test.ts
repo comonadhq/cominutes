@@ -3913,6 +3913,146 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("shutdownForQuit reports active/pending capture state, seals Starting/Recording/stopping sessions, rejects post-shutdown starts, and bounds hung helpers by timeoutMs", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-shutdown-"));
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+    try {
+      let releaseHungStop: (() => void) | undefined;
+      const hungStopGate = new Promise<void>((resolveGate) => {
+        releaseHungStop = resolveGate;
+      });
+      let killAbruptlyCalls = 0;
+
+      const hungStopRunner: CaptureProcessRunner = {
+        async start(req) {
+          req.onEvent({
+            type: "ready",
+            sessionId: req.sessionId,
+            mode: req.mode,
+            flushIntervalMs: req.flushIntervalMs,
+            timestampMs: 25_000,
+          });
+          return ok({
+            async stopAndSeal() {
+              await hungStopGate;
+              return err({
+                kind: "helper-error",
+                code: "aborted",
+                message: "stopped after timeout",
+              });
+            },
+            async killAbruptly() {
+              killAbruptlyCalls += 1;
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return recoverNativeSegSessionDir(sessionDir);
+        },
+      };
+
+      const stagingHungStop = join(workDir, "staging-hung-stop");
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingHungStop,
+        platform: "linux",
+        runner: hungStopRunner,
+        nowMs: () => 25_000,
+      });
+
+      expect(supervisor.hasActiveOrPendingCapture()).toBe(false);
+      expect(
+        (
+          await supervisor.startRecording({
+            sessionId: "sess-hung-stop",
+            title: "Hung Stop Helper",
+            flushIntervalMs: 1_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(supervisor.hasActiveOrPendingCapture()).toBe(true);
+
+      await supervisor.shutdownForQuit(40);
+      expect(killAbruptlyCalls).toBe(1);
+      expect(existsSync(join(stagingHungStop, "sess-hung-stop"))).toBe(true);
+
+      const postShutdownStart = await supervisor.startRecording({
+        sessionId: "sess-after-quit",
+        title: "Blocked After Quit",
+        flushIntervalMs: 1_000,
+      });
+      expect(postShutdownStart.ok).toBe(false);
+      if (!postShutdownStart.ok) {
+        expect(postShutdownStart.error.kind).toBe("helper-error");
+        if (postShutdownStart.error.kind === "helper-error") {
+          expect(postShutdownStart.error.code).toBe("shutting_down");
+        }
+      }
+
+      releaseHungStop?.();
+      await Bun.sleep(10);
+
+      let markHungStartEntered: (() => void) | undefined;
+      const hungStartEntered = new Promise<void>((resolveGate) => {
+        markHungStartEntered = resolveGate;
+      });
+      let releaseHungStart: (() => void) | undefined;
+      const hungStartGate = new Promise<void>((resolveGate) => {
+        releaseHungStart = resolveGate;
+      });
+      let lateStartKilled = 0;
+
+      const hungStartRunner: CaptureProcessRunner = {
+        async start() {
+          markHungStartEntered?.();
+          await hungStartGate;
+          return ok({
+            async stopAndSeal() {
+              return err({
+                kind: "helper-error",
+                code: "unused",
+                message: "unused",
+              });
+            },
+            async killAbruptly() {
+              lateStartKilled += 1;
+            },
+          });
+        },
+        async recover(sessionDir) {
+          return recoverNativeSegSessionDir(sessionDir);
+        },
+      };
+
+      const startTimeoutSupervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: join(workDir, "staging-hung-start"),
+        platform: "linux",
+        runner: hungStartRunner,
+        nowMs: () => 26_000,
+      });
+
+      const hungStartPromise = startTimeoutSupervisor.startRecording({
+        sessionId: "sess-hung-start",
+        title: "Hung Start Helper",
+        flushIntervalMs: 1_000,
+      });
+      await hungStartEntered;
+      expect(startTimeoutSupervisor.hasActiveOrPendingCapture()).toBe(true);
+
+      await startTimeoutSupervisor.shutdownForQuit(40);
+      releaseHungStart?.();
+      const lateStartRes = await hungStartPromise;
+      expect(lateStartRes.ok).toBe(false);
+      expect(lateStartKilled).toBe(1);
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 
