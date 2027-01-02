@@ -1744,6 +1744,8 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
       if (!audioPass.ok) return;
       expect(audioPass.value.errors).toEqual([]);
       expect(audioPass.value.imported).toBe(1);
+      expect(audioPass.value.meetings).toHaveLength(1);
+      expect(audioPass.value.meetings[0]?.durationMs).toBe(10_000);
 
       const afterAudio = await fixture.vault.getRecording(recordingId);
       expect(afterAudio.ok).toBe(true);
@@ -1757,6 +1759,9 @@ describe("Plaud Cloud Export Importer (extracted dir, single ZIP, multi-part ZIP
       expect(staleTranscript.ok).toBe(true);
       if (!staleTranscript.ok) return;
       expect(staleTranscript.value.errors).toEqual([]);
+      expect(staleTranscript.value.imported).toBe(1);
+      expect(staleTranscript.value.meetings).toHaveLength(1);
+      expect(staleTranscript.value.meetings[0]?.durationMs).toBe(10_000);
 
       const afterStale = await fixture.vault.getRecording(recordingId);
       expect(afterStale.ok).toBe(true);

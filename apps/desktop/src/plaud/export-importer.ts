@@ -1297,6 +1297,7 @@ export function createPlaudExportImporter(
                   const normalizedEndMs = normalizeDurationMs(seg.endMs);
                   if (
                     !hasVerifiedAudioDuration &&
+                    (!recordingAlreadyExists || existingDurationMs === 0) &&
                     normalizedEndMs > audioDurationMs
                   ) {
                     audioDurationMs = normalizedEndMs;
@@ -1359,6 +1360,7 @@ export function createPlaudExportImporter(
               transcriptsImported += 1;
             }
 
+            let reportedDurationMs = normalizeDurationMs(audioDurationMs);
             const newlyEstimatedTranscriptDuration =
               recordingAlreadyExists &&
               audioBlobId === undefined &&
@@ -1390,6 +1392,12 @@ export function createPlaudExportImporter(
                   message: `Failed to update recording duration: ${updatedDuration.error}`,
                 });
                 continue;
+              }
+              const refreshed = await deps.vault.getRecording(recordingId);
+              if (refreshed.ok) {
+                reportedDurationMs = normalizeDurationMs(
+                  refreshed.value.durationMs,
+                );
               }
             }
 
@@ -1441,7 +1449,7 @@ export function createPlaudExportImporter(
               title: bucket.meetingFolder,
               audioStatus,
               blobId: audioBlobId,
-              durationMs: Math.max(0, audioDurationMs),
+              durationMs: reportedDurationMs,
               transcriptSegmentCount:
                 allSegments.length > 0
                   ? allSegments.length
