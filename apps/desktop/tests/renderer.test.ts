@@ -3653,4 +3653,241 @@ describe("B04/S2 Renderer playback sync, word timings, scratchpad debounce, cros
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("renaming fallback Vault Owner in UI scopes updates to local_mic and leaves explicit Vault Owner on system_audio untouched", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-ui-cross-track-"));
+    let clock = 1_760_560_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+    });
+
+    try {
+      await services.vault.createRecording({
+        recordingId: "rec-ui-ct-a",
+        title: "Cross-Track Isolated UI",
+        source: "desktop_macos",
+        durationMs: 8_000,
+        createdAtMs: 1_760_560_002_000,
+      });
+      await services.vault.upsertTranscriptSegments("rec-ui-ct-a", [
+        {
+          segmentId: "seg-ui-cta-mic",
+          trackRole: "local_mic",
+          startMs: 0,
+          endMs: 4_000,
+          text: "Unlabeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ui-cta-sys",
+          trackRole: "system_audio",
+          speakerLabel: "Vault Owner",
+          startMs: 4_000,
+          endMs: 8_000,
+          text: "Explicit Vault Owner line on system audio.",
+          revision: 1,
+        },
+      ]);
+
+      await services.vault.createRecording({
+        recordingId: "rec-ui-ct-b",
+        title: "Cross-Track Mixed Same Track UI",
+        source: "desktop_macos",
+        durationMs: 12_000,
+        createdAtMs: 1_760_560_001_000,
+      });
+      await services.vault.upsertTranscriptSegments("rec-ui-ct-b", [
+        {
+          segmentId: "seg-ui-ctb-mic-unlabeled",
+          trackRole: "local_mic",
+          startMs: 0,
+          endMs: 4_000,
+          text: "Unlabeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ui-ctb-mic-explicit",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 4_000,
+          endMs: 8_000,
+          text: "Explicit Vault Owner line on local mic.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ui-ctb-sys-explicit",
+          trackRole: "system_audio",
+          speakerLabel: "Vault Owner",
+          startMs: 8_000,
+          endMs: 12_000,
+          text: "Explicit Vault Owner line on system audio.",
+          revision: 1,
+        },
+      ]);
+
+      const inProcess = createInProcessPreloadApi(services);
+      const origRename = inProcess.api.recordings.renameSpeaker;
+      const observedCounts: number[] = [];
+      const wrappedApi = {
+        ...inProcess.api,
+        recordings: {
+          ...inProcess.api.recordings,
+          renameSpeaker: async (req: Parameters<typeof origRename>[0]) => {
+            const res = await origRename(req);
+            if (res.ok) {
+              observedCounts.push(res.value.updatedSegments);
+            }
+            return res;
+          },
+        },
+      };
+
+      await withRendererDom("http://localhost:3000/", async (dom) => {
+        const slot = dom.createSlot("ui-cross-track-root");
+        const renameFallbackOwnerTo = async (
+          nextName: string,
+        ): Promise<void> => {
+          const trigger = slot.container.querySelector(
+            '[aria-label="Identify speaker Vault Owner"]',
+          );
+          expect(trigger).not.toBeNull();
+          const popover = trigger?.closest(
+            '[data-component="speaker-chip-popover"]',
+          );
+          expect(popover).not.toBeNull();
+          await dom.flush(() => {
+            trigger?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+          });
+          await dom.waitFor(
+            () =>
+              popover?.querySelector(
+                'input[aria-label="Speaker display name"]',
+              ) !== null,
+            "speaker rename popover opened",
+          );
+          const input = popover?.querySelector(
+            'input[aria-label="Speaker display name"]',
+          );
+          await dom.flush(() => {
+            setControlValue(dom.window, input, nextName);
+          });
+          const saveBtn = Array.from(
+            popover?.querySelectorAll("button") ?? [],
+          ).find((btn) => (btn.textContent ?? "").trim() === "Save");
+          expect(saveBtn).toBeDefined();
+          await dom.flush(() => {
+            saveBtn?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+          });
+        };
+
+        await slot.render(
+          createElement(DesktopApp, {
+            api: wrappedApi,
+            initialView: "workspace",
+          }),
+        );
+        await dom.waitFor(
+          () =>
+            slot.container.querySelector(
+              '[aria-label="Identify speaker Vault Owner"]',
+            ) !== null,
+          "Cross-Track Isolated UI loaded",
+        );
+
+        await renameFallbackOwnerTo("Alice");
+        await dom.waitFor(
+          () =>
+            observedCounts.length === 1 &&
+            slot.container.querySelector(
+              '[aria-label="Identify speaker Alice"]',
+            ) !== null,
+          "Alice chip rendered for rec-ui-ct-a",
+          1_500,
+        );
+        expect(observedCounts[0]).toBe(1);
+        expect(
+          slot.container.querySelector(
+            '[aria-label="Identify speaker Vault Owner"]',
+          ),
+        ).not.toBeNull();
+
+        const segsA =
+          await services.vault.listTranscriptSegments("rec-ui-ct-a");
+        expect(segsA.ok).toBe(true);
+        if (segsA.ok) {
+          const byId = new Map(segsA.value.map((seg) => [seg.segmentId, seg]));
+          expect(byId.get("seg-ui-cta-mic")?.speakerLabel).toBe("Alice");
+          expect(byId.get("seg-ui-cta-sys")?.speakerLabel).toBe("Vault Owner");
+        }
+
+        await dom.flush(() => {
+          slot.container
+            .querySelector(
+              '[aria-label="Open meeting Cross-Track Mixed Same Track UI"]',
+            )
+            ?.dispatchEvent(
+              new dom.window.MouseEvent("click", { bubbles: true }),
+            );
+        });
+        await dom.waitFor(
+          () =>
+            Reflect.get(
+              slot.container.querySelector('[aria-label="Meeting title"]') ??
+                {},
+              "value",
+            ) === "Cross-Track Mixed Same Track UI",
+          "switched to Cross-Track Mixed Same Track UI",
+        );
+
+        await renameFallbackOwnerTo("Alice");
+        await dom.waitFor(
+          () =>
+            observedCounts.length === 2 &&
+            slot.container.querySelector(
+              '[aria-label="Identify speaker Alice"]',
+            ) !== null,
+          "Alice chip rendered for rec-ui-ct-b",
+          1_500,
+        );
+        expect(observedCounts[1]).toBe(2);
+        expect(
+          slot.container.querySelector(
+            '[aria-label="Identify speaker Vault Owner"]',
+          ),
+        ).not.toBeNull();
+
+        const segsB =
+          await services.vault.listTranscriptSegments("rec-ui-ct-b");
+        expect(segsB.ok).toBe(true);
+        if (segsB.ok) {
+          const byId = new Map(segsB.value.map((seg) => [seg.segmentId, seg]));
+          expect(byId.get("seg-ui-ctb-mic-unlabeled")?.speakerLabel).toBe(
+            "Alice",
+          );
+          expect(byId.get("seg-ui-ctb-mic-explicit")?.speakerLabel).toBe(
+            "Alice",
+          );
+          expect(byId.get("seg-ui-ctb-sys-explicit")?.speakerLabel).toBe(
+            "Vault Owner",
+          );
+        }
+      });
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

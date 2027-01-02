@@ -1066,8 +1066,12 @@ export function createDemoPreloadApi(options?: {
           const isUnlabeled =
             seg.speakerLabel === undefined ||
             seg.speakerLabel.trim().length === 0;
+          const matchesTrack =
+            payload.unlabeledTrackRole === undefined ||
+            seg.trackRole === payload.unlabeledTrackRole;
           const matchesPrevious =
             payload.previousSpeakerLabel !== undefined &&
+            matchesTrack &&
             seg.speakerLabel === payload.previousSpeakerLabel;
           const matchesUnlabeledRole =
             payload.unlabeledTrackRole !== undefined &&

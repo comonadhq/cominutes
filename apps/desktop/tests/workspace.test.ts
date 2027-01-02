@@ -4349,4 +4349,152 @@ describe("B04/S2 Desktop workspace IPC, scratchpad, media protocol, worker engin
       await rm(workDir, { recursive: true, force: true });
     }
   });
+
+  test("renameSpeaker scopes fallback previousSpeakerLabel with unlabeledTrackRole strictly to that track", async () => {
+    const workDir = await mkdtemp(
+      join(tmpdir(), "cominutes-rename-cross-track-"),
+    );
+    let clock = 1_760_620_000_000;
+    const tick = (): number => {
+      clock += 100;
+      return clock;
+    };
+
+    const services = await createDesktopServices({
+      userDataDir: workDir,
+      safeStorage: makeFakeSafeStorage(),
+      platform: "darwin",
+      disableFfmpeg: true,
+      nowMs: tick,
+    });
+
+    try {
+      const table = createDesktopIpcHandlerTable(services);
+
+      await services.vault.createRecording({
+        recordingId: "rec-cross-track-1",
+        title: "Cross-Track Explicit Label Isolation",
+        source: "desktop_macos",
+        durationMs: 8_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-cross-track-1", [
+        {
+          segmentId: "seg-ct1-mic-unlabeled",
+          trackRole: "local_mic",
+          startMs: 0,
+          endMs: 3_000,
+          text: "Unlabeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ct1-sys-owner",
+          trackRole: "system_audio",
+          speakerLabel: "Vault Owner",
+          startMs: 3_000,
+          endMs: 6_000,
+          text: "Explicit Vault Owner line on system audio.",
+          revision: 1,
+        },
+      ]);
+
+      const renamedIsolated = await table[IPC_CHANNELS.recordingsRenameSpeaker](
+        {
+          recordingId: "rec-cross-track-1",
+          previousSpeakerLabel: "Vault Owner",
+          unlabeledTrackRole: "local_mic",
+          newSpeakerLabel: "Alice",
+        },
+      );
+      expect(renamedIsolated).toEqual({
+        ok: true,
+        value: {
+          recordingId: "rec-cross-track-1",
+          updatedSegments: 1,
+        },
+      });
+
+      const segs1 =
+        await services.vault.listTranscriptSegments("rec-cross-track-1");
+      expect(segs1.ok).toBe(true);
+      if (segs1.ok) {
+        const byId = new Map(segs1.value.map((seg) => [seg.segmentId, seg]));
+        expect(byId.get("seg-ct1-mic-unlabeled")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ct1-sys-owner")?.speakerLabel).toBe("Vault Owner");
+      }
+
+      await services.vault.createRecording({
+        recordingId: "rec-cross-track-2",
+        title: "Same-Track Mixed Unlabeled and Explicit Fallback",
+        source: "desktop_macos",
+        durationMs: 12_000,
+        createdAtMs: tick(),
+      });
+      await services.vault.upsertTranscriptSegments("rec-cross-track-2", [
+        {
+          segmentId: "seg-ct2-mic-unlabeled",
+          trackRole: "local_mic",
+          startMs: 0,
+          endMs: 3_000,
+          text: "Unlabeled local mic line.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ct2-mic-owner",
+          trackRole: "local_mic",
+          speakerLabel: "Vault Owner",
+          startMs: 3_000,
+          endMs: 6_000,
+          text: "Explicit Vault Owner line on local mic.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ct2-mic-bob",
+          trackRole: "local_mic",
+          speakerLabel: "Bob",
+          startMs: 6_000,
+          endMs: 9_000,
+          text: "Explicit Bob line on local mic.",
+          revision: 1,
+        },
+        {
+          segmentId: "seg-ct2-sys-owner",
+          trackRole: "system_audio",
+          speakerLabel: "Vault Owner",
+          startMs: 9_000,
+          endMs: 12_000,
+          text: "Explicit Vault Owner line on system audio.",
+          revision: 1,
+        },
+      ]);
+
+      const renamedMixed = await table[IPC_CHANNELS.recordingsRenameSpeaker]({
+        recordingId: "rec-cross-track-2",
+        previousSpeakerLabel: "Vault Owner",
+        unlabeledTrackRole: "local_mic",
+        newSpeakerLabel: "Alice",
+      });
+      expect(renamedMixed).toEqual({
+        ok: true,
+        value: {
+          recordingId: "rec-cross-track-2",
+          updatedSegments: 2,
+        },
+      });
+
+      const segs2 =
+        await services.vault.listTranscriptSegments("rec-cross-track-2");
+      expect(segs2.ok).toBe(true);
+      if (segs2.ok) {
+        const byId = new Map(segs2.value.map((seg) => [seg.segmentId, seg]));
+        expect(byId.get("seg-ct2-mic-unlabeled")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ct2-mic-owner")?.speakerLabel).toBe("Alice");
+        expect(byId.get("seg-ct2-mic-bob")?.speakerLabel).toBe("Bob");
+        expect(byId.get("seg-ct2-sys-owner")?.speakerLabel).toBe("Vault Owner");
+      }
+    } finally {
+      services.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

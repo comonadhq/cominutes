@@ -725,11 +725,13 @@ export function createDesktopMetadataStore(
           `UPDATE transcript_segments
            SET speaker_label = ?
            WHERE recording_id = ?
+             AND track_role = ?
              AND (
                speaker_label = ?
-               OR ((speaker_label IS NULL OR TRIM(speaker_label) = '') AND track_role = ?)
+               OR speaker_label IS NULL
+               OR TRIM(speaker_label) = ''
              )`,
-          [nextLabel, recordingId, previousSpeakerLabel, unlabeledTrackRole],
+          [nextLabel, recordingId, unlabeledTrackRole, previousSpeakerLabel],
         );
         return res.ok ? ok({ updatedSegments: res.value.changes }) : res;
       }
