@@ -2304,6 +2304,47 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       canonicalScopePath("\\\\server\\share\\missing\\vault", offlineUncDeps),
     );
 
+    const passthroughUncDeps = {
+      pathMod: win32,
+      cwd: () => "C:\\vault",
+      lstatSync: () => {
+        throw new Error("ENOENT");
+      },
+      readlinkSync: () => {
+        throw new Error("ENOENT");
+      },
+      realpathNative: (target: string) => target,
+    };
+    expect(
+      canonicalScopePath(
+        "\\\\SERVER\\Share\\missing\\vault",
+        passthroughUncDeps,
+      ),
+    ).toBe(
+      canonicalScopePath(
+        "\\\\server\\share\\missing\\vault",
+        passthroughUncDeps,
+      ),
+    );
+    expect(
+      canonicalScopePath(
+        "\\\\SERVER\\Share\\missing\\vault",
+        passthroughUncDeps,
+      ),
+    ).toBe("\\\\server\\share\\missing\\vault");
+
+    const hiddenEnv: Record<string, string | undefined> = {};
+    Object.defineProperty(hiddenEnv, "=D:", {
+      value: "D:\\work",
+      enumerable: false,
+    });
+    expect(
+      canonicalScopePath("D:vault.sqlite", {
+        ...crossDriveDeps,
+        env: hiddenEnv,
+      }),
+    ).toBe("D:\\work\\vault.sqlite");
+
     const backingDir = mkdtempSync(join(tmpdir(), "cominutes-unc-barrier-"));
     try {
       const crypto = createNodeCryptoAdapter();

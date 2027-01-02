@@ -49,8 +49,11 @@ function normalizeWin32Root(rawRoot: string): string {
       ? `${drive}:\\`
       : `${drive}:${slashesFixed.slice(2)}`;
   }
-  if (isUncRoot(slashesFixed) && !slashesFixed.endsWith("\\")) {
-    return `${slashesFixed}\\`;
+  if (isUncRoot(slashesFixed)) {
+    const withTrailing = slashesFixed.endsWith("\\")
+      ? slashesFixed
+      : `${slashesFixed}\\`;
+    return withTrailing.toLowerCase();
   }
   return slashesFixed;
 }
@@ -104,9 +107,18 @@ function lookupDriveCwd(
   driveLetter: string,
   env: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
-  const wanted = `=${driveLetter.toUpperCase()}:`;
+  const upperKey = `=${driveLetter.toUpperCase()}:`;
+  const directUpper = env[upperKey];
+  if (typeof directUpper === "string" && directUpper.length > 0) {
+    return directUpper;
+  }
+  const lowerKey = `=${driveLetter.toLowerCase()}:`;
+  const directLower = env[lowerKey];
+  if (typeof directLower === "string" && directLower.length > 0) {
+    return directLower;
+  }
   for (const key of Object.keys(env)) {
-    if (key.toUpperCase() === wanted) {
+    if (key.toUpperCase() === upperKey) {
       const value = env[key];
       if (typeof value === "string" && value.length > 0) {
         return value;
