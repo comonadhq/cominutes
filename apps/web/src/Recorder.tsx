@@ -250,6 +250,7 @@ export function Recorder() {
     open("idle");
   }
   const drawing = panel === "draw";
+  const empty = strokes.length === 0;
   function addStroke(stroke: Stroke) {
     edit((items) => [...items, stroke]);
   }
@@ -329,17 +330,16 @@ export function Recorder() {
             <button onClick={() => addStroke(annotation(tool, center))}>
               Add sample annotation
             </button>
-            <button
-              disabled={!strokes.length}
-              onClick={() => edit(strokes.slice(0, -1))}
-            >
+            <button disabled={empty} onClick={() => edit(strokes.slice(0, -1))}>
               Undo
             </button>
-            <button disabled={!strokes.length} onClick={() => edit([])}>
+            <button disabled={empty} onClick={() => edit([])}>
               Clear
             </button>
             <button
               className="primary"
+              disabled={empty}
+              aria-describedby={empty ? "save-hint" : undefined}
               onClick={() => {
                 pin("Annotated slide", strokes);
                 edit([]);
@@ -351,6 +351,11 @@ export function Recorder() {
               On the slide, move with the arrow keys. Press Enter or Space to
               draw with the selected tool.
             </p>
+            {empty && (
+              <p className="hint w-full" id="save-hint">
+                Draw at least one stroke to save an annotated slide.
+              </p>
+            )}
           </div>
         ) : panel === "bookmark" ? (
           <div className="controls">

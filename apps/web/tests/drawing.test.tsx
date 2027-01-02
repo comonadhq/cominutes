@@ -47,3 +47,24 @@ test("draw mode lets a keyboard user aim, draw, undo, clear and save a slide", a
   expect(saved?.getAttribute("aria-label")).toContain("Rectangle");
   expect(saved?.tabIndex).toBe(-1);
 });
+
+test("Save to Transcript requires a stroke even after undo or clear", async () => {
+  await mount(<Recorder />);
+  await click("Draw on Screen");
+  const save = button("Save to Transcript");
+  const hint = "Draw at least one stroke to save an annotated slide";
+  expect(save.disabled).toBe(true);
+  expect(page()).toContain(hint);
+  await click("Save to Transcript");
+  expect(page()).not.toContain("Annotated slide");
+  for (const action of ["Undo", "Clear"]) {
+    await click("Add sample annotation");
+    expect(save.disabled).toBe(false);
+    expect(page()).not.toContain(hint);
+    await click(action);
+    expect(save.disabled).toBe(true);
+    expect(page()).toContain(hint);
+  }
+  await click("Capture Screenshot");
+  expect(document.querySelector("ol li")?.textContent).toContain("Screenshot");
+});
