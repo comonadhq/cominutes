@@ -85,6 +85,10 @@ export type DesktopCaptureSupervisor = {
 
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 
+function recordingIdForSession(sessionId: string): string {
+  return `capture:${sessionId}`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -271,7 +275,7 @@ export function createDesktopCaptureSupervisor(
       });
     }
 
-    const recordingId = `capture:${input.sessionId}`;
+    const recordingId = recordingIdForSession(input.sessionId);
     const existing = await deps.vault.getRecording(recordingId);
     if (!existing.ok) {
       if (existing.error.kind !== "not-found") {
@@ -411,6 +415,35 @@ export function createDesktopCaptureSupervisor(
       if (!recordingStateRes.ok) {
         state = previousState;
         return recordingStateRes;
+      }
+
+      let existingRecording: Awaited<
+        ReturnType<VaultRepository["getRecording"]>
+      >;
+      try {
+        existingRecording = await deps.vault.getRecording(
+          recordingIdForSession(sessionId),
+        );
+      } catch (cause) {
+        state = previousState;
+        return err({
+          kind: "storage-error",
+          message: `Failed to check vault for existing session ${sessionId}: ${cause instanceof Error ? cause.message : String(cause)}`,
+        });
+      }
+      if (existingRecording.ok) {
+        state = previousState;
+        return err({
+          kind: "storage-error",
+          message: `Capture recording already exists for session ${sessionId}; choose a new sessionId`,
+        });
+      }
+      if (existingRecording.error.kind !== "not-found") {
+        state = previousState;
+        return err({
+          kind: "storage-error",
+          message: `Vault lookup failed for session ${sessionId}: ${existingRecording.error.kind}`,
+        });
       }
 
       try {

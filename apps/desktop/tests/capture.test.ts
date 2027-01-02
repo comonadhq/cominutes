@@ -2168,6 +2168,246 @@ describe("DesktopCaptureSupervisor and Ogg Opus crash recovery", () => {
     }
   });
 
+  test("rejects startRecording when sessionId already belongs to a completed or recovered recording while preserving idempotent crash recovery", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "cominutes-cap-reuse-vault-"));
+    const stagingDir = join(workDir, "staging");
+    const fixture = await createTestVaultFixture(join(workDir, "vault"));
+
+    try {
+      const innerRunner = createSyntheticTestCaptureRunner(() => 10_000);
+      let startCalls = 0;
+      const countingRunner: CaptureProcessRunner = {
+        async start(req) {
+          startCalls += 1;
+          return innerRunner.start(req);
+        },
+        async recover(sessionDir) {
+          return innerRunner.recover(sessionDir);
+        },
+      };
+
+      const supervisor = createDesktopCaptureSupervisor({
+        blobStore: fixture.blobStore,
+        vault: fixture.vault,
+        stagingRootDir: stagingDir,
+        platform: "linux",
+        runner: countingRunner,
+        nowMs: () => 10_000,
+      });
+
+      const firstStart = await supervisor.startRecording({
+        sessionId: "sess-completed-1",
+        title: "Completed Meeting",
+        flushIntervalMs: 2_000,
+      });
+      expect(firstStart.ok).toBe(true);
+
+      const firstSealed = await supervisor.stopRecording();
+      expect(firstSealed.ok).toBe(true);
+      if (!firstSealed.ok) return;
+      expect(startCalls).toBe(1);
+      expect(existsSync(join(stagingDir, "sess-completed-1"))).toBe(false);
+
+      const sealedState = supervisor.getState();
+      expect(sealedState.status).toBe("Sealed");
+
+      const originalRec = await fixture.vault.getRecording(
+        "capture:sess-completed-1",
+      );
+      expect(originalRec.ok).toBe(true);
+      if (!originalRec.ok) return;
+      expect(originalRec.value.title).toBe("Completed Meeting");
+      expect(originalRec.value.durationMs).toBe(2_000);
+      expect(originalRec.value.tracks).toHaveLength(2);
+      const originalTrackRefs = originalRec.value.tracks.map((track) => ({
+        trackRole: track.trackRole,
+        blobId: track.blobId,
+      }));
+
+      const reusedCompleted = await supervisor.startRecording({
+        sessionId: "sess-completed-1",
+        title: "Reused",
+        flushIntervalMs: 500,
+      });
+      expect(reusedCompleted.ok).toBe(false);
+      if (!reusedCompleted.ok) {
+        expect(reusedCompleted.error.kind).toBe("storage-error");
+      }
+      expect(startCalls).toBe(1);
+      expect(existsSync(join(stagingDir, "sess-completed-1"))).toBe(false);
+      expect(supervisor.getState()).toEqual(sealedState);
+
+      const afterCompletedReuse = await fixture.vault.getRecording(
+        "capture:sess-completed-1",
+      );
+      expect(afterCompletedReuse.ok).toBe(true);
+      if (!afterCompletedReuse.ok) return;
+      expect(afterCompletedReuse.value.title).toBe("Completed Meeting");
+      expect(afterCompletedReuse.value.durationMs).toBe(2_000);
+      expect(
+        afterCompletedReuse.value.tracks.map((track) => ({
+          trackRole: track.trackRole,
+          blobId: track.blobId,
+        })),
+      ).toEqual(originalTrackRefs);
+
+      const crashedStart = await supervisor.startRecording({
+        sessionId: "sess-recovered-1",
+        title: "Recovered Meeting",
+        flushIntervalMs: 1_000,
+      });
+      expect(crashedStart.ok).toBe(true);
+      await supervisor.simulateCrashForTest();
+      expect(startCalls).toBe(2);
+      expect(existsSync(join(stagingDir, "sess-recovered-1"))).toBe(true);
+
+      const recoveredRes = await supervisor.recoverInterruptedSessions();
+      expect(recoveredRes.ok).toBe(true);
+      if (!recoveredRes.ok) return;
+      expect(recoveredRes.value.failed).toEqual([]);
+      expect(recoveredRes.value.recovered).toHaveLength(1);
+      expect(existsSync(join(stagingDir, "sess-recovered-1"))).toBe(false);
+
+      const recoveredRec = await fixture.vault.getRecording(
+        "capture:sess-recovered-1",
+      );
+      expect(recoveredRec.ok).toBe(true);
+      if (!recoveredRec.ok) return;
+      const recoveredDurationMs = recoveredRec.value.durationMs;
+      const recoveredTrackRefs = recoveredRec.value.tracks.map((track) => ({
+        trackRole: track.trackRole,
+        blobId: track.blobId,
+      }));
+
+      const reusedRecovered = await supervisor.startRecording({
+        sessionId: "sess-recovered-1",
+        title: "Reused After Recovery",
+        flushIntervalMs: 500,
+      });
+      expect(reusedRecovered.ok).toBe(false);
+      if (!reusedRecovered.ok) {
+        expect(reusedRecovered.error.kind).toBe("storage-error");
+      }
+      expect(startCalls).toBe(2);
+      expect(existsSync(join(stagingDir, "sess-recovered-1"))).toBe(false);
+      expect(supervisor.getState()).toEqual({ status: "Idle" });
+
+      const afterRecoveredReuse = await fixture.vault.getRecording(
+        "capture:sess-recovered-1",
+      );
+      expect(afterRecoveredReuse.ok).toBe(true);
+      if (!afterRecoveredReuse.ok) return;
+      expect(afterRecoveredReuse.value.title).toBe("Recovered Meeting");
+      expect(afterRecoveredReuse.value.durationMs).toBe(recoveredDurationMs);
+      expect(
+        afterRecoveredReuse.value.tracks.map((track) => ({
+          trackRole: track.trackRole,
+          blobId: track.blobId,
+        })),
+      ).toEqual(recoveredTrackRefs);
+
+      const partialCreate = await fixture.vault.createRecording({
+        recordingId: "capture:sess-partial-vault-1",
+        title: "Partially Persisted Crash",
+        source: "desktop_linux",
+        policy: DEFAULT_RECORDING_POLICY,
+        durationMs: 1_000,
+        createdAtMs: 8_000,
+      });
+      expect(partialCreate.ok).toBe(true);
+
+      const partialDir = join(stagingDir, "sess-partial-vault-1");
+      await mkdir(join(partialDir, "segments", "local_mic"), {
+        recursive: true,
+      });
+      await mkdir(join(partialDir, "segments", "system_audio"), {
+        recursive: true,
+      });
+      await writeFile(
+        join(partialDir, "desktop-session.json"),
+        JSON.stringify({
+          sessionId: "sess-partial-vault-1",
+          title: "Partially Persisted Crash",
+          platform: "linux",
+          startedAtMs: 8_000,
+        }),
+      );
+      await writeFile(
+        join(partialDir, "segments", "local_mic", "seg-000001.json"),
+        JSON.stringify({
+          trackRole: "local_mic",
+          sequence: 1,
+          frameCount: 50,
+          peaks: [0.3, 0.5],
+        }),
+      );
+      await writeFile(
+        join(partialDir, "segments", "system_audio", "seg-000001.json"),
+        JSON.stringify({
+          trackRole: "system_audio",
+          sequence: 1,
+          frameCount: 50,
+          peaks: [0.2, 0.4],
+        }),
+      );
+
+      const partialRecovered = await supervisor.recoverInterruptedSessions();
+      expect(partialRecovered.ok).toBe(true);
+      if (!partialRecovered.ok) return;
+      expect(partialRecovered.value.failed).toEqual([]);
+      expect(partialRecovered.value.recovered).toHaveLength(1);
+      expect(partialRecovered.value.recovered[0]?.recordingId).toBe(
+        "capture:sess-partial-vault-1",
+      );
+      expect(existsSync(partialDir)).toBe(false);
+
+      const partialRec = await fixture.vault.getRecording(
+        "capture:sess-partial-vault-1",
+      );
+      expect(partialRec.ok).toBe(true);
+      if (!partialRec.ok) return;
+      expect(partialRec.value.title).toBe("Partially Persisted Crash");
+      expect(partialRec.value.tracks).toHaveLength(2);
+      for (const track of partialRec.value.tracks) {
+        const blob = await fixture.blobStore.getVerifiedBlob(track.blobId);
+        expect(blob.ok).toBe(true);
+        if (blob.ok) {
+          expect(verifyOggOpusBytes(blob.value).ok).toBe(true);
+        }
+      }
+
+      const closedFixture = await createTestVaultFixture(
+        join(workDir, "closed-vault"),
+      );
+      closedFixture.close();
+      const closedStagingDir = join(workDir, "closed-staging");
+      const closedSupervisor = createDesktopCaptureSupervisor({
+        blobStore: closedFixture.blobStore,
+        vault: closedFixture.vault,
+        stagingRootDir: closedStagingDir,
+        platform: "linux",
+        runner: countingRunner,
+        nowMs: () => 11_000,
+      });
+
+      const closedVaultStart = await closedSupervisor.startRecording({
+        sessionId: "sess-vault-err",
+        title: "Closed Vault",
+        flushIntervalMs: 500,
+      });
+      expect(closedVaultStart.ok).toBe(false);
+      if (!closedVaultStart.ok) {
+        expect(closedVaultStart.error.kind).toBe("storage-error");
+      }
+      expect(startCalls).toBe(2);
+      expect(existsSync(closedStagingDir)).toBe(false);
+      expect(closedSupervisor.getState()).toEqual({ status: "Idle" });
+    } finally {
+      fixture.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
   test("capture platform, telemetry, and Ogg Opus arrows satisfy exact structural equality and id-left law [control:capture-ogg-contract]", () => {
     const id = <T>(x: T): T => x;
 
