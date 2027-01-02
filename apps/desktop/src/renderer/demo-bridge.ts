@@ -1,3 +1,4 @@
+import { liveUnavailable } from "../moment-contract";
 import {
   DEFAULT_RECORDING_POLICY,
   err,
@@ -767,6 +768,24 @@ export function createDemoPreloadApi(options?: {
   }
 
   return {
+    moments: {
+      captureScreenshot: async () => liveUnavailable(),
+      captureScreenForDraw: async () => liveUnavailable(),
+      saveAnnotatedScreenshot: async () => liveUnavailable(),
+      addQuickNote: async () => liveUnavailable(),
+      addBookmark: async () => liveUnavailable(),
+      addActionMarker: async () => liveUnavailable(),
+      listMoments: async () => liveUnavailable(),
+      deleteMoment: async () => liveUnavailable(),
+      copyMomentImage: async () => liveUnavailable(),
+      onMomentAdded: () => () => {},
+    },
+    hud: {
+      setHudContentProtection: async () => liveUnavailable(),
+      resizeHud: async () => liveUnavailable(),
+      openDrawOverlay: async () => liveUnavailable(),
+      closeDrawOverlay: async () => liveUnavailable(),
+    },
     version: "0.1.0-demo",
     capture: {
       async getState() {

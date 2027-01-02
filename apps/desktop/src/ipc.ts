@@ -1,3 +1,5 @@
+import { liveUnavailable } from "./moment-contract";
+import type { createLiveMoments } from "./live-moments";
 import type {
   WireRecordingPolicy,
   WireSearchQuery,
@@ -232,6 +234,7 @@ export type DesktopWorkspaceService = {
 };
 
 export type DesktopIpcServices = {
+  readonly live?: ReturnType<typeof createLiveMoments>;
   readonly capture: DesktopCaptureSupervisor;
   readonly plaud: PlaudDesktopBridge;
   readonly credentials: DesktopCredentialStore;
@@ -257,6 +260,35 @@ export function createDesktopIpcHandlerTable(
   services: DesktopIpcServices,
 ): DesktopIpcHandlerTable {
   return {
+    [IPC_CHANNELS.captureScreenshot]: (payload) =>
+      services.live?.handlers.captureScreenshot(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.captureScreenForDraw]: (payload) =>
+      services.live?.handlers.captureScreenForDraw(payload) ??
+      liveUnavailable(),
+    [IPC_CHANNELS.saveAnnotatedScreenshot]: (payload) =>
+      services.live?.handlers.saveAnnotatedScreenshot(payload) ??
+      liveUnavailable(),
+    [IPC_CHANNELS.addQuickNote]: (payload) =>
+      services.live?.handlers.addQuickNote(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.addBookmark]: (payload) =>
+      services.live?.handlers.addBookmark(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.addActionMarker]: (payload) =>
+      services.live?.handlers.addActionMarker(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.listMoments]: (payload) =>
+      services.live?.handlers.listMoments(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.deleteMoment]: (payload) =>
+      services.live?.handlers.deleteMoment(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.copyMomentImage]: (payload) =>
+      services.live?.handlers.copyMomentImage(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.setHudContentProtection]: (payload) =>
+      services.live?.handlers.setHudContentProtection(payload) ??
+      liveUnavailable(),
+    [IPC_CHANNELS.resizeHud]: (payload) =>
+      services.live?.handlers.resizeHud(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.openDrawOverlay]: (payload) =>
+      services.live?.handlers.openDrawOverlay(payload) ?? liveUnavailable(),
+    [IPC_CHANNELS.closeDrawOverlay]: (payload) =>
+      services.live?.handlers.closeDrawOverlay(payload) ?? liveUnavailable(),
     [IPC_CHANNELS.captureGetState]: () => services.capture.getState(),
 
     [IPC_CHANNELS.captureGetStartupRecovery]: () =>
@@ -541,6 +573,20 @@ export function createDesktopIpcHandlerTable(
 }
 
 const ALL_INVOKE_CHANNELS: readonly DesktopIpcInvokeChannel[] = [
+  IPC_CHANNELS.captureScreenshot,
+  IPC_CHANNELS.captureScreenForDraw,
+  IPC_CHANNELS.saveAnnotatedScreenshot,
+  IPC_CHANNELS.addQuickNote,
+  IPC_CHANNELS.addBookmark,
+  IPC_CHANNELS.addActionMarker,
+  IPC_CHANNELS.listMoments,
+  IPC_CHANNELS.deleteMoment,
+  IPC_CHANNELS.copyMomentImage,
+  IPC_CHANNELS.setHudContentProtection,
+  IPC_CHANNELS.resizeHud,
+  IPC_CHANNELS.openDrawOverlay,
+  IPC_CHANNELS.closeDrawOverlay,
+
   IPC_CHANNELS.captureGetState,
   IPC_CHANNELS.captureGetStartupRecovery,
   IPC_CHANNELS.captureStart,

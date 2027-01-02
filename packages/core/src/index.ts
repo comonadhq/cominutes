@@ -428,3 +428,4 @@ export {
 } from "./assistant/index";
 export * from "./people";
 export * from "./voiceprints";
+export * from "./moments/index";

@@ -1,0 +1,367 @@
+{
+  "version": 1,
+  "change": "b04-s3-live-hud",
+  "base": "7829fb0db88a5474871aa4096243e95b2bd1b860",
+  "scope": [
+    {
+      "path": ".astack/proof-coverage.json",
+      "obligation": "HUD1"
+    },
+    {
+      "path": ".astack/proof/b04-s3-live-hud.json",
+      "obligation": "HUD1"
+    },
+    {
+      "path": ".astack/proof/web-site.json",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/boot.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/capture/screen-snapshot.ts",
+      "obligation": "PNG1"
+    },
+    {
+      "path": "apps/desktop/src/capture/supervisor.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/db/desktop-store.ts",
+      "obligation": "PIN1"
+    },
+    {
+      "path": "apps/desktop/src/db/moments.ts",
+      "obligation": "PIN1"
+    },
+    {
+      "path": "apps/desktop/src/in-process-api.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/ipc-contract.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/ipc.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/live-moments.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/main.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/media-protocol.ts",
+      "obligation": "PNG1"
+    },
+    {
+      "path": "apps/desktop/src/moment-contract.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/preload.ts",
+      "obligation": "SESSION1"
+    },
+    {
+      "path": "apps/desktop/src/recording-windows.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/App.tsx",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/bootstrap.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/components/MomentTimeline.tsx",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/components/RecordingHudView.tsx",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/components/ScreenDrawOverlay.tsx",
+      "obligation": "DRAW1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/demo-bridge.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/index.html",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/renderer/styles.css",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/src/runtime-services.ts",
+      "obligation": "PIN1"
+    },
+    {
+      "path": "apps/desktop/src/shared-constants.ts",
+      "obligation": "PNG1"
+    },
+    {
+      "path": "apps/desktop/src/worker-engine.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "apps/desktop/tests/fixtures/crash-moment-writer.ts",
+      "obligation": "PIN1"
+    },
+    {
+      "path": "apps/desktop/tests/moments-hud.test.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/tests/persistence.test.ts",
+      "obligation": "PIN1"
+    },
+    {
+      "path": "apps/desktop/tests/renderer-dom.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "apps/desktop/tests/renderer.test.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "docs/b04-s3-spec.md",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "packages/core/src/index.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "packages/core/src/moments/index.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "packages/core/src/moments/schema.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "packages/core/src/moments/timeline.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "packages/core/src/moments/types.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "packages/core/tests/moments.test.ts",
+      "obligation": "TIMELINE1"
+    },
+    {
+      "path": "tests/b04-s3.test-d.ts",
+      "obligation": "DRAW1"
+    },
+    {
+      "path": "tests/b04-s3.test.ts",
+      "obligation": "HUD1"
+    },
+    {
+      "path": "tests/proof-types.ts",
+      "obligation": "PNG1"
+    }
+  ],
+  "domain": {
+    "context": "CoMinutes",
+    "glossary": "CONTEXT.md",
+    "aggregate": {
+      "path": "apps/desktop/src/live-moments.ts",
+      "symbol": "createLiveMoments"
+    },
+    "terms": ["Vault owner", "Minutes", "InferencePolicy", "LocalOnly"],
+    "invariants": [
+      {
+        "name": "LocalOnly text stays off cloud workers.",
+        "modelRef": "LocalOnlyTextNeverInCloud"
+      }
+    ],
+    "adrs": [
+      {
+        "file": "docs/adr/0004-clients-voiceprints-and-people.md",
+        "decision": "D1"
+      },
+      {
+        "file": "docs/adr/0008-ui-architecture-search-and-five-doors.md",
+        "decision": "D3"
+      }
+    ],
+    "controls": {
+      "matrix": ".astack/proof-coverage.json",
+      "criteria": [
+        "HUD1",
+        "SESSION1",
+        "PNG1",
+        "PIN1",
+        "TIMELINE1",
+        "DRAW1",
+        "LOCALONLY-1"
+      ]
+    }
+  },
+  "category": {
+    "carrier": {
+      "kind": "pure"
+    },
+    "objects": [
+      {
+        "name": "MomentPng",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MomentPng"
+        }
+      },
+      {
+        "name": "MomentImageId",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MomentImageId"
+        }
+      },
+      {
+        "name": "MomentImageUrl",
+        "link": {
+          "path": "tests/proof-types.ts",
+          "symbol": "MomentImageUrl"
+        }
+      }
+    ],
+    "arrows": [
+      {
+        "name": "momentImageId",
+        "from": "MomentPng",
+        "to": "MomentImageId",
+        "link": {
+          "path": "apps/desktop/src/capture/screen-snapshot.ts",
+          "symbol": "momentImageId"
+        },
+        "effects": []
+      },
+      {
+        "name": "momentImageUrl",
+        "from": "MomentImageId",
+        "to": "MomentImageUrl",
+        "link": {
+          "path": "apps/desktop/src/shared-constants.ts",
+          "symbol": "momentImageUrl"
+        },
+        "effects": []
+      }
+    ],
+    "composites": [
+      {
+        "arrows": ["momentImageUrl", "momentImageId"],
+        "op": "o"
+      }
+    ],
+    "equality": "Equal PNG bytes give the same digest and the same local media URL.",
+    "laws": [
+      {
+        "law": "id-left",
+        "status": "witnessed",
+        "witness": "control:b04-s3-image"
+      },
+      {
+        "law": "id-right",
+        "status": "witnessed",
+        "witness": "control:b04-s3-image"
+      },
+      {
+        "law": "assoc",
+        "status": "witnessed",
+        "witness": "control:b04-s3-image"
+      }
+    ],
+    "typedWitness": "tests/proof-types.ts"
+  },
+  "abstraction": {
+    "hides": "The recorder binds each moment to a session token and protects the PNG until the vault saves the reference.",
+    "callersKnow": [
+      "The HUD requests content protection by default.",
+      "A drawing keeps the capture time of its frame.",
+      "The transcript orders moments by offset."
+    ],
+    "deletionTest": "Without live moments, each command must track session changes and manage image pins.",
+    "alternatives": [
+      {
+        "name": "Use the recording ID alone.",
+        "rejectedBecause": "A later session can reuse the ID before a screenshot arrives."
+      }
+    ],
+    "relation": [
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canCloudWorkerReceive"
+        },
+        "modelAction": "SendCloudText"
+      },
+      {
+        "concrete": {
+          "path": "packages/core/src/policy/index.ts",
+          "symbol": "canMirrorReceive"
+        },
+        "modelAction": "SendMirror"
+      }
+    ],
+    "omitted": [
+      "The policy model covers text for Minutes and mirror access. Contract tests cover capture, storage and display."
+    ]
+  },
+  "model": {
+    "module": "formal/LocalOnlyBarrier.tla",
+    "config": "formal/LocalOnlyBarrier.cfg",
+    "dependencies": [],
+    "bounds": [
+      "Two stage policies for audio and text across generations 1 to 3",
+      "Four visibility values",
+      "In-flight cloud dispatches and weak-fairness downgrade draining"
+    ],
+    "fairness": [
+      "WF_vars(CancelInFlightCloudLease)",
+      "WF_vars(MirrorApplyTombstone)"
+    ],
+    "invariants": [
+      "TypeOK",
+      "NoForbiddenAudioCommit",
+      "NoForbiddenTextCommit",
+      "NoPostDowngradeDispatch",
+      "LocalOnlyAudioNeverInCloud",
+      "LocalOnlyTextNeverInCloud",
+      "LocalOnlyOrHubMcpNeverMirrored",
+      "PendingDowngradeConsistent",
+      "LocalOnlyBarrier"
+    ],
+    "properties": ["TombstoneEventuallyDrains", "CloudCancelEventuallyDrains"]
+  },
+  "negative": {
+    "file": "formal/LocalOnlyBarrier.tla",
+    "action": "SendCloudText",
+    "original": "/\\ textPolicy = \"CloudAllowed\"",
+    "replacement": "/\\ TRUE",
+    "defect": "A cloud worker can receive LocalOnly text.",
+    "expect": {
+      "kind": "invariant",
+      "name": "NoPostDowngradeDispatch"
+    }
+  },
+  "limits": [
+    "The policy model covers three generations. It does not model session tokens or file recovery.",
+    "The HUD test observes the protection request. Screen sharing software can ignore it.",
+    "The overlay test uses a synthetic canvas and a local vault."
+  ]
+}

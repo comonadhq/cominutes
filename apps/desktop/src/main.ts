@@ -1,5 +1,10 @@
+import { electronSnapshotProvider } from "./capture/screen-snapshot";
 import {
   app,
+  ClipboardItem,
+  clipboard,
+  desktopCapturer,
+  screen,
   BrowserWindow,
   dialog,
   globalShortcut,
@@ -77,7 +82,57 @@ export function createMiniRecorderWindow(): BrowserWindow {
 
 if (process.env.COMINUTES_DESKTOP_BOOT !== "0") {
   let activeMainBrowserWindow: BrowserWindow | undefined;
+  const activeDisplay = () =>
+    screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  let capturedDisplay: Electron.Display | undefined;
+  const snapshot = electronSnapshotProvider(desktopCapturer, () =>
+    String(activeDisplay().id),
+  );
   void bootDesktopApp({
+    screenSnapshotProvider(displayId) {
+      capturedDisplay = activeDisplay();
+      return snapshot(displayId ?? String(capturedDisplay.id));
+    },
+    async copyImage(png) {
+      await clipboard.write([
+        new ClipboardItem({
+          "image/png": new Blob([Uint8Array.from(png)], { type: "image/png" }),
+        }),
+      ]);
+    },
+    createRecordingWindow(view) {
+      const overlay = view === "draw-overlay";
+      const display = overlay
+        ? (capturedDisplay ?? activeDisplay())
+        : activeDisplay();
+      const { x, y, width } = display.workArea;
+      const bounds = overlay
+        ? display.bounds
+        : {
+            x: x + Math.round((width - 540) / 2),
+            y: y + 16,
+            width: 540,
+            height: 96,
+          };
+      return new BrowserWindow({
+        ...bounds,
+        title: overlay ? "CoMinutes Drawing" : "CoMinutes Recording",
+        show: false,
+        frame: false,
+        transparent: true,
+        backgroundColor: "#00000000",
+        skipTaskbar: true,
+        alwaysOnTop: true,
+        hasShadow: false,
+        resizable: false,
+        maximizable: false,
+        minimizable: false,
+        fullscreenable: false,
+        movable: !overlay,
+        enableLargerThanScreen: overlay,
+        webPreferences: createSecureWebPreferences(join(here, "preload.js")),
+      });
+    },
     app,
     ipcMain,
     safeStorage,

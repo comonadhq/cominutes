@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  formatMomentsForMinutesContext,
   authoritativeProviderLocality,
   blobRelativePath,
   err,
@@ -1573,6 +1574,20 @@ export function createDesktopWorkerEngine(
         });
       }
 
+      const moments = await deps.metadata.listMoments(request.recordingId);
+      if (!moments.ok)
+        return err({ kind: "storage-error", message: moments.error.message });
+      const notes = scratchpadRes.value?.markdownText ?? "";
+      const context = formatMomentsForMinutesContext(
+        moments.value.filter(
+          (m) =>
+            m.kind !== "quick_note" ||
+            !notes.includes(formatMomentsForMinutesContext([m])),
+        ),
+      );
+      const scratchpadNotes = [notes, context]
+        .filter((text) => text.trim())
+        .join("\n");
       const stageSegments: TranscriptSegment[] = currentSegments.map((seg) => ({
         segmentId: seg.segmentId,
         recordingId: seg.recordingId,
@@ -1606,10 +1621,7 @@ export function createDesktopWorkerEngine(
           stage: "Minutes",
           recordingId: request.recordingId,
           segments: stageSegments,
-          ...(scratchpadRes.value !== undefined &&
-          scratchpadRes.value.markdownText.trim().length > 0
-            ? { scratchpadNotes: scratchpadRes.value.markdownText }
-            : {}),
+          ...(scratchpadNotes ? { scratchpadNotes } : {}),
           ...(chosenModelId !== undefined ? { modelId: chosenModelId } : {}),
         },
       );

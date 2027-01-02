@@ -1,3 +1,10 @@
+import {
+  recordingWindows,
+  type RecordingView,
+  type RecordingWindow,
+} from "./recording-windows";
+import type { MomentEvent } from "./moment-contract";
+import type { ScreenSnapshotProvider } from "./capture/screen-snapshot";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { CaptureTelemetryEvent } from "./capture/types";
@@ -47,7 +54,7 @@ export interface DesktopWebContentsLike {
   isDestroyed(): boolean;
   send(
     channel: string,
-    payload: CaptureTelemetryEvent | BeforeQuitFlushIpcPayload,
+    payload: CaptureTelemetryEvent | BeforeQuitFlushIpcPayload | MomentEvent,
   ): void;
   on(event: "did-finish-load" | "destroyed", listener: () => void): unknown;
   removeListener?(event: "destroyed", listener: () => void): unknown;
@@ -94,6 +101,9 @@ export type DesktopBootDeps = {
   readonly safeStorage: SafeStorageAdapter;
   readonly resourcesPath: string;
   readonly rendererHtmlPath: string;
+  readonly createRecordingWindow?: (view: RecordingView) => RecordingWindow;
+  readonly screenSnapshotProvider?: ScreenSnapshotProvider;
+  readonly copyImage?: (png: Uint8Array) => Promise<void>;
   readonly createMainWindow: () => DesktopWindowLike;
   readonly createMiniRecorderWindow?: () => MiniRecorderWindowLike;
   readonly protocol?: DesktopProtocolLike;
@@ -171,6 +181,13 @@ export async function bootDesktopApp(
     deps.onError ?? ((message: string) => console.error(message));
   const pickPlaudExportSource = deps.pickPlaudExportSource;
 
+  const floating = deps.createRecordingWindow
+    ? recordingWindows(
+        deps.createRecordingWindow,
+        deps.rendererHtmlPath,
+        logError,
+      )
+    : undefined;
   let shutdownState: QuitShutdownState = "idle";
   const isQuitting = (): boolean => shutdownState !== "idle";
 
@@ -218,6 +235,7 @@ export async function bootDesktopApp(
     if (chromeDisposed) return;
     chromeDisposed = true;
     removeFlushListeners?.();
+    floating?.dispose();
     trayController?.dispose();
     if (deps.globalShortcut !== undefined) {
       try {
@@ -228,15 +246,72 @@ export async function bootDesktopApp(
     }
   };
 
-  const closeServicesOnce = (services: DesktopRuntimeServices): void => {
+  const logQuitError = (step: string, cause: unknown): void => {
+    logError(
+      `[cominutes:desktop] ${step} on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  };
+
+  const shutdownMoments = async (services: DesktopRuntimeServices) => {
+    try {
+      await services.moments.shutdownForQuit(deps.quitShutdownTimeoutMs);
+    } catch (cause) {
+      logQuitError("moment shutdown", cause);
+    }
+  };
+
+  const shutdownCapture = async (services: DesktopRuntimeServices) => {
+    try {
+      await services.capture.shutdownForQuit(deps.quitShutdownTimeoutMs);
+    } catch (cause) {
+      logQuitError("capture shutdown", cause);
+    }
+  };
+
+  const waitForClose = async (closing: Promise<void>) => {
+    try {
+      await closing;
+    } catch (cause) {
+      logQuitError("vault close", cause);
+    }
+  };
+
+  const closeServicesOnce = (
+    services: DesktopRuntimeServices,
+  ): void | Promise<void> => {
     if (servicesClosed) return;
     servicesClosed = true;
     try {
-      services.close();
+      const result = services.close();
+      if (
+        typeof result === "object" &&
+        result !== null &&
+        typeof result.then === "function"
+      ) {
+        return waitForClose(result);
+      }
     } catch (cause) {
-      logError(
-        `[cominutes:desktop] vault close on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      logQuitError("vault close", cause);
+    }
+  };
+
+  const finishQuit = (): void => {
+    disposeShellChrome();
+    shutdownState = "done";
+    deps.app.quit();
+  };
+
+  const shutdownServices = async (
+    services: DesktopRuntimeServices,
+    rendererFlush?: Promise<void>,
+  ) => {
+    try {
+      await shutdownMoments(services);
+      await shutdownCapture(services);
+    } finally {
+      await rendererFlush;
+      await closeServicesOnce(services);
+      finishQuit();
     }
   };
 
@@ -258,75 +333,44 @@ export async function bootDesktopApp(
             readyFlushWebContents.has(win.webContents);
           if (
             !needsRendererFlush &&
+            !servicesRef.moments.hasPendingMomentWork() &&
             !servicesRef.capture.hasActiveOrPendingCapture()
           ) {
-            shutdownState = "done";
-            disposeShellChrome();
-            void servicesRef.capture.shutdownForQuit();
-            closeServicesOnce(servicesRef);
+            shutdownState = "shutting-down";
+            void shutdownMoments(servicesRef);
+            void shutdownCapture(servicesRef);
+            const closing = closeServicesOnce(servicesRef);
+            if (closing === undefined) {
+              shutdownState = "done";
+              disposeShellChrome();
+              return;
+            }
+            event.preventDefault();
+            shutdownPromise = closing.then(finishQuit);
             return;
           }
           event.preventDefault();
           shutdownState = "shutting-down";
-          shutdownPromise = (async () => {
-            const rendererFlush = needsRendererFlush
-              ? flushRendererBeforeQuit(
-                  deps.ipcMain,
-                  win,
-                  deps.beforeQuitFlushTimeoutMs ?? 2_000,
-                ).catch(() => {
-                  logError("[cominutes:desktop] renderer flush on quit failed");
-                })
-              : undefined;
-            try {
-              await servicesRef.capture.shutdownForQuit(
-                deps.quitShutdownTimeoutMs,
-              );
-            } catch (cause) {
-              logError(
-                `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-              );
-            } finally {
-              await rendererFlush;
-              closeServicesOnce(servicesRef);
-              disposeShellChrome();
-              shutdownState = "done";
-              deps.app.quit();
-            }
-          })();
+          const rendererFlush = needsRendererFlush
+            ? flushRendererBeforeQuit(
+                deps.ipcMain,
+                win,
+                deps.beforeQuitFlushTimeoutMs ?? 2_000,
+              ).catch(() => {
+                logError("[cominutes:desktop] renderer flush on quit failed");
+              })
+            : undefined;
+          shutdownPromise = shutdownServices(servicesRef, rendererFlush);
           return;
         }
 
         if (servicesPromise !== undefined) {
           event.preventDefault();
           shutdownState = "shutting-down";
-          const pendingServices = servicesPromise;
-          shutdownPromise = (async () => {
-            let resolvedServices: DesktopRuntimeServices | undefined;
-            try {
-              resolvedServices = await pendingServices;
-            } catch {
-              resolvedServices = undefined;
-            }
-            try {
-              if (resolvedServices !== undefined) {
-                await resolvedServices.capture.shutdownForQuit(
-                  deps.quitShutdownTimeoutMs,
-                );
-              }
-            } catch (cause) {
-              logError(
-                `[cominutes:desktop] capture shutdown on quit failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-              );
-            } finally {
-              disposeShellChrome();
-              if (resolvedServices !== undefined) {
-                closeServicesOnce(resolvedServices);
-              }
-              shutdownState = "done";
-              deps.app.quit();
-            }
-          })();
+          shutdownPromise = servicesPromise.then(
+            (services) => shutdownServices(services),
+            finishQuit,
+          );
           return;
         }
 
@@ -542,7 +586,29 @@ export async function bootDesktopApp(
     return { status: "quitting" };
   }
 
+  function broadcast(
+    channel: string,
+    event: CaptureTelemetryEvent | MomentEvent,
+  ) {
+    for (const win of [
+      mainWindow,
+      miniWindow,
+      ...(floating?.windows() ?? []),
+    ]) {
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
+        win.webContents.send(channel, event);
+    }
+  }
   const pendingServices = createServicesFn({
+    ...(floating ? { hud: floating.controls } : {}),
+    ...(deps.copyImage ? { copyImage: deps.copyImage } : {}),
+    ...(deps.screenSnapshotProvider
+      ? {
+          screenSnapshotProvider:
+            floating?.capture(deps.screenSnapshotProvider) ??
+            deps.screenSnapshotProvider,
+        }
+      : {}),
     userDataDir: deps.app.getPath("userData"),
     safeStorage: deps.safeStorage,
     resourcesPath: deps.resourcesPath,
@@ -555,32 +621,24 @@ export async function bootDesktopApp(
     openWorkspaceWindow: showWorkspace,
     onTelemetry(event) {
       trayController?.handleTelemetry(event);
-      if (
-        mainWindow !== undefined &&
-        !mainWindow.isDestroyed() &&
-        !mainWindow.webContents.isDestroyed()
-      ) {
-        mainWindow.webContents.send(IPC_CHANNELS.captureTelemetry, event);
-      }
-      if (
-        miniWindow !== undefined &&
-        !miniWindow.isDestroyed() &&
-        !miniWindow.webContents.isDestroyed()
-      ) {
-        miniWindow.webContents.send(IPC_CHANNELS.captureTelemetry, event);
-      }
+      if (!isQuitting()) floating?.telemetry(event);
+      broadcast(IPC_CHANNELS.captureTelemetry, event);
     },
   });
   servicesPromise = pendingServices;
   const services = await pendingServices;
   activeServices = services;
+  floating?.bind(services.live.closeDraw);
+  services.live.onMomentAdded((event) =>
+    broadcast(IPC_CHANNELS.momentAdded, event),
+  );
 
   if (isQuitting()) {
     if (shutdownPromise !== undefined) {
       await shutdownPromise;
     } else {
       disposeShellChrome();
-      closeServicesOnce(services);
+      await closeServicesOnce(services);
     }
     return { status: "quitting" };
   }
@@ -590,6 +648,7 @@ export async function bootDesktopApp(
       const res = await handleMediaProtocolRequest(
         { url: req.url, rangeHeader: req.headers.get("range") },
         services.blobStore,
+        services.images,
       );
       const copy = new Uint8Array(res.body.byteLength);
       copy.set(res.body);
@@ -611,6 +670,7 @@ export async function bootDesktopApp(
   if (deps.globalShortcut !== undefined) {
     try {
       deps.globalShortcut.register(MINI_RECORDER_SHORTCUT, toggleMiniRecorder);
+      floating?.shortcuts(deps.globalShortcut, services.live);
     } catch {
       void 0;
     }

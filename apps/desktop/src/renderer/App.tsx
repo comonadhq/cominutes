@@ -1,3 +1,6 @@
+import { MomentTimeline } from "./components/MomentTimeline";
+import { RecordingHudView } from "./components/RecordingHudView";
+import { ScreenDrawOverlay } from "./components/ScreenDrawOverlay";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_WIRE_RECORDING_POLICY,
@@ -64,7 +67,7 @@ import {
   minutesArtefactToDocument,
 } from "./view-models";
 
-export type DesktopAppView = "workspace" | "menubar";
+export type DesktopAppView = "workspace" | "menubar" | "hud" | "draw-overlay";
 export type DesktopInitialDrawer = "none" | "providers" | "plaud";
 
 export type DesktopAppProps = {
@@ -176,7 +179,13 @@ function MiniInlineVu({
   );
 }
 
-export function DesktopApp({
+export function DesktopApp(props: DesktopAppProps) {
+  if (props.initialView === "hud") return <RecordingHudView api={props.api} />;
+  if (props.initialView === "draw-overlay")
+    return <ScreenDrawOverlay api={props.api} />;
+  return <WorkspaceApp {...props} />;
+}
+function WorkspaceApp({
   api,
   bridge,
   initialView = "workspace",
@@ -1556,6 +1565,19 @@ export function DesktopApp({
     [activeDetail, api, currentTimeMs, loadRecordingDetail],
   );
 
+  useEffect(() => {
+    if (initialView !== "workspace") return;
+    return api.moments.onMomentAdded(({ moment }) => {
+      setActiveDetail((detail) => {
+        if (!detail || detail.recordingId !== moment.recordingId) return detail;
+        const moments = detail.moments ?? [];
+        if (moments.some((pin) => pin.momentId === moment.momentId))
+          return detail;
+        return { ...detail, moments: [...moments, moment] };
+      });
+    });
+  }, [api, initialView]);
+
   const transcriptLines = useMemo(
     () =>
       activeDetail !== undefined
@@ -2430,6 +2452,9 @@ export function DesktopApp({
                           className="cm-tabular text-[11px]"
                         >
                           {transcriptLines.length} segment(s)
+                          {activeDetail.moments?.length
+                            ? ` · ${activeDetail.moments.length} pinned`
+                            : ""}
                         </span>
                       </div>
 
@@ -2454,16 +2479,28 @@ export function DesktopApp({
                       )}
                     </div>
 
-                    <TranscriptStream
-                      lines={transcriptLines}
-                      currentTimeMs={currentTimeMs}
-                      onSeek={(offsetMs) => handleSeek(offsetMs)}
-                      onSpeakerClick={(line: TranscriptLine) => {
-                        setActiveSpeakerLabel(line.speakerLabel);
-                      }}
-                      heightPx={460}
-                      mode={theme}
-                    />
+                    {activeDetail.moments?.length ? (
+                      <MomentTimeline
+                        key={activeDetail.recordingId}
+                        lines={transcriptLines}
+                        moments={activeDetail.moments}
+                        api={api}
+                        currentTimeMs={currentTimeMs}
+                        onSeek={handleSeek}
+                        onSpeaker={setActiveSpeakerLabel}
+                      />
+                    ) : (
+                      <TranscriptStream
+                        lines={transcriptLines}
+                        currentTimeMs={currentTimeMs}
+                        onSeek={(offsetMs) => handleSeek(offsetMs)}
+                        onSpeakerClick={(line: TranscriptLine) => {
+                          setActiveSpeakerLabel(line.speakerLabel);
+                        }}
+                        heightPx={460}
+                        mode={theme}
+                      />
+                    )}
                   </div>
 
                   <div className="flex flex-col gap-3 xl:col-span-7">

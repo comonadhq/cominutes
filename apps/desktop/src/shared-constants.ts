@@ -122,3 +122,7 @@ export function isTerminalCaptureError(
 ): boolean {
   return !recoverable || TERMINAL_CAPTURE_ERROR_CODES.has(code);
 }
+
+export function momentImageUrl(id: string): string {
+  return `${MEDIA_PROTOCOL_SCHEME}://moment/${id}.png`;
+}

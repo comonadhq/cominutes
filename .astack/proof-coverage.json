@@ -12,7 +12,8 @@
     "docs/web-spec.md",
     "docs/b10-s1-spec.md",
     "docs/b07-s1-spec.md",
-    "docs/b06-s1-spec.md"
+    "docs/b06-s1-spec.md",
+    "docs/b04-s3-spec.md"
   ],
   "tests": [
     "tooling/boundaries.test.ts",
@@ -58,7 +59,8 @@
     "apps/web/tests/site.test.tsx",
     "apps/web/tests/shell.test.tsx",
     "apps/web/tests/stage.test.tsx",
-    "apps/web/tests/gpu.test.ts"
+    "apps/web/tests/gpu.test.ts",
+    "tests/b04-s3.test.ts"
   ],
   "links": [
     {
@@ -306,6 +308,30 @@
         "web-gpu-contrast",
         "web-gpu-render"
       ]
+    },
+    {
+      "criterion": "HUD1",
+      "controls": ["b04-s3-live-hud"]
+    },
+    {
+      "criterion": "SESSION1",
+      "controls": ["b04-s3-token"]
+    },
+    {
+      "criterion": "PNG1",
+      "controls": ["b04-s3-png", "b04-s3-image"]
+    },
+    {
+      "criterion": "PIN1",
+      "controls": ["b04-s3-pins"]
+    },
+    {
+      "criterion": "TIMELINE1",
+      "controls": ["b04-s3-timeline"]
+    },
+    {
+      "criterion": "DRAW1",
+      "controls": ["b04-s3-draw"]
     }
   ],
   "exemptions": [
