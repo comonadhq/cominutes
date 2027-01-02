@@ -260,12 +260,31 @@ export function createBunBlobFsAdapter(
         const destDir = dirname(toAbs.value);
         await mkdir(destDir, { recursive: true, mode: 0o700 });
         await link(fromAbs.value, toAbs.value);
+        const synced = await syncDirChecked(destDir, to);
+        if (!synced.ok) {
+          try {
+            await unlinkFile(toAbs.value);
+          } catch (unlinkErr) {
+            if (errorCode(unlinkErr) !== "ENOENT") {
+              const primaryMessage =
+                synced.error.kind === "io-error"
+                  ? synced.error.message
+                  : synced.error.kind;
+              return err({
+                kind: "io-error",
+                path: to,
+                message: `${primaryMessage}; cleanup failed: ${errorMessage(unlinkErr)}`,
+              });
+            }
+          }
+          return synced;
+        }
         try {
           await unlinkFile(fromAbs.value);
         } catch {
-          return await syncDirChecked(destDir, to);
+          return ok(undefined);
         }
-        return await syncDirChecked(destDir, to);
+        return ok(undefined);
       } catch (cause) {
         if (errorCode(cause) === "EEXIST") {
           return err({ kind: "already-exists", path: to });

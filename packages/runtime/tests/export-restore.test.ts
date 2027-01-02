@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -25,6 +26,7 @@ import {
   materializeVaultState,
   ok,
   parseBlobId,
+  restoreVault,
   restoreVaultFromJson,
   revokeDevice,
   serializeVaultArchive,
@@ -861,6 +863,142 @@ describe("On-disk Bun SQLite + FS vault export and restore parity (I2.9, A3)", (
       } finally {
         dst1.sql.close();
         dst2.sql.close();
+      }
+    } finally {
+      rmSync(sourceDir, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  test("cleans up orphaned canonical link when promoteExclusive directory fsync fails so retry succeeds cleanly", async () => {
+    const sourceDir = mkdtempSync(join(tmpdir(), "cominutes-fsync-src-"));
+    const targetDir = mkdtempSync(join(tmpdir(), "cominutes-fsync-dst-"));
+    try {
+      const src = openDiskVault(sourceDir);
+      expect((await src.repository.initialize()).ok).toBe(true);
+      const audioBytes = new TextEncoder().encode(
+        "OggS-promote-exclusive-dir-fsync-failure",
+      );
+      const stored = await src.blobStore.putBlob({ chunks: [audioBytes] });
+      expect(stored.ok).toBe(true);
+      if (!stored.ok) return;
+
+      expect(
+        (await src.repository.recordBlob(stored.value, 1_700_000_000_000)).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.createRecording({
+            recordingId: "rec-fsync-retry",
+            title: "Fsync failure recovery",
+            source: "desktop_macos",
+            durationMs: 3000,
+            createdAtMs: 1_700_000_000_000,
+          })
+        ).ok,
+      ).toBe(true);
+      expect(
+        (
+          await src.repository.attachTrack({
+            recordingId: "rec-fsync-retry",
+            trackRole: "local_mic",
+            blobId: stored.value.blobId,
+          })
+        ).ok,
+      ).toBe(true);
+
+      const exported = await exportVault({
+        blobStore: src.blobStore,
+        repository: src.repository,
+        hash: src.crypto,
+        exportedAtMs: 1_700_000_010_000,
+      });
+      expect(exported.ok).toBe(true);
+      if (!exported.ok) return;
+      src.sql.close();
+
+      let failSyncDir = true;
+      const crypto = createNodeCryptoAdapter();
+      const dstFs = createBunBlobFsAdapter(targetDir, {
+        async syncDir(): Promise<void> {
+          if (failSyncDir) {
+            throw Object.assign(new Error("dir sync EIO"), { code: "EIO" });
+          }
+        },
+      });
+      let tempSeq = 0;
+      const dstBlobStore = createBlobStore({
+        fs: dstFs,
+        hash: crypto,
+        nextTempName: () => `tmp-fsync-${++tempSeq}`,
+      });
+      const dstSql = createBunSqliteAdapter(join(targetDir, "vault.sqlite"));
+      const dstRepo = createVaultRepository(dstSql);
+
+      try {
+        const failed = await restoreVault(exported.value, {
+          blobStore: dstBlobStore,
+          repository: dstRepo,
+          hash: crypto,
+          restoredAtMs: 1_700_000_020_000,
+        });
+        expect(failed.ok).toBe(false);
+        if (failed.ok) return;
+        expect(failed.error.kind).toBe("blob-store-error");
+        if (failed.error.kind !== "blob-store-error") return;
+        expect(failed.error.error.kind).toBe("io");
+        if (failed.error.error.kind !== "io") return;
+        expect(failed.error.error.error.kind).toBe("io-error");
+        if (failed.error.error.error.kind !== "io-error") return;
+        expect(failed.error.error.error.message).toContain("dir sync EIO");
+
+        expect(await dstBlobStore.hasAnyBlobs()).toEqual(ok(false));
+        expect(
+          existsSync(join(targetDir, blobRelativePath(stored.value.blobId))),
+        ).toBe(false);
+        const tmpDir = join(targetDir, ".tmp");
+        expect(existsSync(tmpDir) ? readdirSync(tmpDir) : []).toEqual([]);
+
+        failSyncDir = false;
+        const retried = await restoreVault(exported.value, {
+          blobStore: dstBlobStore,
+          repository: dstRepo,
+          hash: crypto,
+          restoredAtMs: 1_700_000_030_000,
+        });
+        expect(retried.ok).toBe(true);
+        if (!retried.ok) return;
+        expect(retried.value.blobCount).toBe(1);
+        expect(retried.value.recordingCount).toBe(1);
+        expect(await dstBlobStore.getVerifiedBlob(stored.value.blobId)).toEqual(
+          ok(audioBytes),
+        );
+
+        const cleanupFailFs = createBunBlobFsAdapter(targetDir, {
+          async syncDir(): Promise<void> {
+            throw Object.assign(new Error("dir sync EIO"), { code: "EIO" });
+          },
+          async unlinkFile(): Promise<void> {
+            throw new Error("unlink EACCES");
+          },
+        });
+        const tmpRes = await cleanupFailFs.writeTemp("cleanup-fail-src", [
+          new TextEncoder().encode("cleanup-fail-payload"),
+        ]);
+        expect(tmpRes.ok).toBe(true);
+        if (!tmpRes.ok) return;
+        const promoteFailed = await cleanupFailFs.promoteExclusive(
+          tmpRes.value,
+          "blobs/sha256/ff/cleanup-fail-target",
+        );
+        expect(promoteFailed.ok).toBe(false);
+        if (promoteFailed.ok) return;
+        expect(promoteFailed.error.kind).toBe("io-error");
+        if (promoteFailed.error.kind !== "io-error") return;
+        expect(promoteFailed.error.message).toContain("dir sync EIO");
+        expect(promoteFailed.error.message).toContain("unlink EACCES");
+      } finally {
+        dstSql.close();
       }
     } finally {
       rmSync(sourceDir, { recursive: true, force: true });
