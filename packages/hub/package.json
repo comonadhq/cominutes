@@ -4,8 +4,12 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "type": "module",
+  "bin": {
+    "cominutes-hubd": "./src/daemon/hubd.ts"
+  },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./daemon": "./src/daemon/hubd.ts"
   },
   "scripts": {
     "build": "tsc --noEmit -p tsconfig.json",
@@ -14,6 +18,7 @@
   },
   "dependencies": {
     "@cominutes/core": "workspace:*",
+    "@cominutes/runtime": "workspace:*",
     "effect": "catalog:"
   }
 }
